@@ -112,6 +112,14 @@ func report_contact(a: Node, b: Node) -> void:
 	var sb = _session_for(b)
 	if sa != null and sa == sb:
 		return
+	if sa != null and sb != null:
+		# Colisão entre dois clashes ativos: encerra os dois de forma
+		# determinística, sem depender da ordem dos callbacks.
+		_break_session(sa, a, b)
+		_break_session(sb, b, a)
+		a.set("_clash_cooldown", COOLDOWN)
+		b.set("_clash_cooldown", COOLDOWN)
+		return
 	if sa != null:
 		_break_session(sa, a, b)
 		return
