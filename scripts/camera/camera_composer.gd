@@ -17,7 +17,7 @@ const MAX_CONTINUOUS_FOV_ADD := 7.0
 const MAX_IMPULSE_PUSH := 0.35
 const MAX_IMPULSE_FOV := 12.0
 const MAX_SHAKE := 0.5
-const IMPULSE_KIND_COUNT := 11
+const IMPULSE_KIND_COUNT := 10
 
 var profile: CameraProfile = null
 
@@ -661,15 +661,6 @@ func add_impulse(kind: String, strength: float = 1.0, data: Dictionary = {}) -> 
 			base_duration = 0.20
 			base_decay = 8.0
 			base_frequency = 26.0
-		10: # dash / dodge
-			base_fov = 1.2
-			base_yaw = 0.12
-			base_roll = 0.12
-			base_push = 0.02
-			base_shake = 0.02
-			base_duration = 0.20
-			base_decay = 9.0
-			base_frequency = 28.0
 
 	var gain := scaled_strength
 	gain *= clampf(profile.intensity, 0.0, 2.0)

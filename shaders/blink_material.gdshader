@@ -2,13 +2,13 @@ shader_type spatial;
 render_mode cull_disabled, depth_draw_opaque;
 
 // ============================================================================
-// AfterImageBlink Material (Lit / PBR) - Godot 4
-// Família 2/3: Dissolução em cacos diagonais com ALPHA_SCISSOR_THRESHOLD.
-// - Otimizado: usa 1 lookup em NoiseTexture3D celular (use_noise_tex = true)
-//   em vez de 27 loops Voronoi por vértice/fragmento.
-// - Separa direção do movimento (move_dir_world) e dissipação (dissipate_dir_world).
-// - Preserva albedo, normal map, roughness/metallic/AO maps e vertex colors
-//   de StandardMaterial3D (materiais ShaderMaterial customizados não são copiados).
+// AfterImageBlink Material (Lit / PBR) - Godot 4.7
+// Calibrado sobre o vídeo de referência AfterImageBlink (video_1.mp4):
+// - Preserva 100% da textura/albedo/normal/roughness/metallic originais
+// - Quebra a malha em lascas/lâminas alongadas com recorte seco (ALPHA_SCISSOR_THRESHOLD)
+//   projetando sombra fragmentada real no chão
+// - Camada secundária de micro-lascas (fleck_bias) que sobrevive no fim do dissolve
+// - Estritamente horizontal por padrão (streak_up_tilt = 0.0, height_shear = 0.0)
 // ============================================================================
 
 group_uniforms BaseMaterial;
@@ -37,15 +37,16 @@ group_uniforms AfterImageBlink;
 uniform vec3 dissipate_dir_world = vec3(1.0, 0.0, 0.0);
 uniform float blink_stretch : hint_range(0.0, 4.0) = 0.0;
 uniform float dissolve : hint_range(0.0, 1.0) = 0.0;
-uniform float streak_up_tilt : hint_range(-1.0, 1.5) = 0.52;
-uniform float streak_elongation : hint_range(0.1, 2.0) = 0.36;
-uniform float shard_density : hint_range(1.0, 18.0) = 5.6;
-uniform float shard_drift : hint_range(0.0, 2.5) = 0.65;
-uniform float spike_sharpness : hint_range(0.5, 4.0) = 1.65;
-uniform float directional_wipe : hint_range(0.0, 1.0) = 0.38;
-uniform float height_shear : hint_range(0.0, 1.0) = 0.22;
-uniform float edge_darken : hint_range(0.0, 0.8) = 0.22;
-uniform float noise_scale : hint_range(0.2, 12.0) = 1.15;
+uniform float streak_up_tilt : hint_range(-1.0, 1.5) = 0.0;
+uniform float streak_elongation : hint_range(0.1, 2.0) = 0.30;
+uniform float shard_density : hint_range(1.0, 18.0) = 6.2;
+uniform float shard_drift : hint_range(0.0, 2.5) = 0.55;
+uniform float spike_sharpness : hint_range(0.5, 4.0) = 1.75;
+uniform float fleck_bias : hint_range(0.0, 0.5) = 0.18;
+uniform float directional_wipe : hint_range(0.0, 1.0) = 0.42;
+uniform float height_shear : hint_range(0.0, 1.0) = 0.0;
+uniform float edge_darken : hint_range(0.0, 0.8) = 0.24;
+uniform float noise_scale : hint_range(0.2, 12.0) = 1.25;
 uniform vec3 mesh_center = vec3(0.0);
 uniform vec3 mesh_half_extents = vec3(0.5);
 uniform bool use_noise_tex = true;
@@ -91,7 +92,7 @@ void build_basis(vec3 d, out vec3 u_ax, out vec3 v_ax) {
 	v_ax = normalize(cross(d, u_ax));
 }
 
-// 1 lookup em NoiseTexture3D celular (ou fallback leve) -> cacos diagonais nítidos
+// Lascas primárias alongadas + micro-lascas pontiagudas que sobrevivem até o fim do dissolve
 vec2 aniso_shard_sample(vec3 rel, vec3 d) {
 	vec3 u_ax;
 	vec3 v_ax;
@@ -103,13 +104,16 @@ vec2 aniso_shard_sample(vec3 rel, vec3 d) {
 
 	if (use_noise_tex) {
 		float c1 = texture(noise_tex, p * 0.14).r;
-		float c2 = texture(noise_tex, p * 0.27 + vec3(0.37, 0.19, 0.61)).r;
-		float survival = clamp(c1 * 0.68 + c2 * 0.42, 0.0, 1.0);
-		return vec2(survival, c2);
+		float c2 = texture(noise_tex, p * 0.31 + vec3(0.37, 0.19, 0.61)).r;
+		float blades = clamp(c1 * 0.72 + c2 * 0.34, 0.0, 1.0);
+		float flecks = pow(c2, 2.2) * (1.0 + fleck_bias);
+		return vec2(clamp(max(blades, flecks), 0.0, 1.0), c2);
 	}
 	float n1 = vnoise3_fast(p);
-	float n2 = vnoise3_fast(p * 2.07 + vec3(7.1, -3.4, 5.2));
-	return vec2(clamp(n1 * 0.65 + n2 * 0.45, 0.0, 1.0), n2);
+	float n2 = vnoise3_fast(p * 2.35 + vec3(7.1, -3.4, 5.2));
+	float blades = clamp(n1 * 0.68 + n2 * 0.38, 0.0, 1.0);
+	float flecks = pow(n2, 2.1) * (1.0 + fleck_bias);
+	return vec2(clamp(max(blades, flecks), 0.0, 1.0), n2);
 }
 
 void vertex() {
@@ -132,18 +136,19 @@ void vertex() {
 	if (blink_stretch > 0.0001) {
 		vec2 cell = aniso_shard_sample(rel, dir);
 		float spike = pow(cell.x, spike_sharpness);
-		float per_shard_speed = 0.45 + 1.1 * cell.y;
+		float per_shard_speed = 0.40 + 1.15 * cell.y;
 
 		float ext_y = max(mesh_half_extents.y, 0.1);
 		float h_norm = clamp((rel.y + ext_y) / (2.0 * ext_y), 0.0, 1.0);
 		float shear = h_norm * height_shear;
 
 		float drift_push = dissolve * shard_drift * per_shard_speed;
-		float disp = blink_stretch * (0.14 + 1.05 * spike + shear) + drift_push;
+		float disp = blink_stretch * (0.10 + 1.12 * spike + shear) + drift_push;
 		VERTEX += dir * disp;
 
+		// Afunilamento perpendicular para criar pontas de lâmina nítidas como no vídeo 1
 		vec3 perp = rel - dir * dot(rel, dir);
-		VERTEX -= perp * (clamp(blink_stretch, 0.0, 1.8) * spike * 0.11);
+		VERTEX -= perp * (clamp(blink_stretch, 0.0, 1.8) * spike * 0.14);
 	}
 }
 
@@ -177,12 +182,12 @@ void fragment() {
 		vec3 d = length(v_dir_local) > 0.0001 ? normalize(v_dir_local) : vec3(1.0, 0.0, 0.0);
 		vec2 cell = aniso_shard_sample(v_rel_local, d);
 		float wipe_bias = (v_along_norm - 0.5) * directional_wipe;
-		float threshold = mix(-0.10, 1.08, d_amt) - wipe_bias;
+		float threshold = mix(-0.08, 1.06, d_amt) - wipe_bias;
 		float diff = cell.x - threshold;
 		if (diff < 0.0) {
 			discard;
 		}
-		float cut_edge = 1.0 - smoothstep(0.0, 0.085, diff);
+		float cut_edge = 1.0 - smoothstep(0.0, 0.075, diff);
 		alb *= mix(1.0, 1.0 - edge_darken, cut_edge);
 		if (energy_rim_strength > 0.001) {
 			cut_glow = energy_rim_color * cut_edge * energy_rim_strength;

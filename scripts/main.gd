@@ -328,6 +328,14 @@ func _unhandled_input(event: InputEvent) -> void:
 			if human.request_parry():
 				_announce("TAPA PRONTO", 0.35)
 			get_viewport().set_input_as_handled()
+		elif k.keycode == KEY_C and match_state == MatchState.PLAYING and human and human.is_human:
+			var d_dir: Vector3 = human.get_move_intent()
+			if human.request_dodge(d_dir):
+				_announce("ESQUIVA!", 0.35)
+			get_viewport().set_input_as_handled()
+		elif k.keycode == KEY_V and match_state == MatchState.PLAYING:
+			_toggle_dodge_vfx_style()
+			get_viewport().set_input_as_handled()
 		elif k.keycode == KEY_T and match_state == MatchState.PLAYING:
 			trigger_smear_all()
 			get_viewport().set_input_as_handled()
@@ -632,6 +640,19 @@ func spawn_impact_vfx(pos: Vector3, power: float) -> void:
 		puff.configure(power)
 	add_child(puff)
 
+func _set_dodge_vfx_style(style: int) -> void:
+	for p in players:
+		if is_instance_valid(p) and p.has_method("set_dodge_vfx_style"):
+			p.set_dodge_vfx_style(style)
+
+func _toggle_dodge_vfx_style() -> void:
+	var cur := 0
+	if human != null and is_instance_valid(human) and human.has_method("get_dodge_vfx_style"):
+		cur = int(human.get_dodge_vfx_style())
+	var next := 1 if cur == 0 else 0
+	_set_dodge_vfx_style(next)
+	_announce("ESQUIVA VFX: ECHO PHASE (VÍDEO 2)" if next == 1 else "ESQUIVA VFX: AFTERIMAGE BLINK (VÍDEO 1)", 1.0)
+
 func trigger_smear_all(dir: Vector3 = Vector3.ZERO) -> void:
 	if dir.length_squared() < 0.001 and camera:
 		dir = -camera.global_basis.z
@@ -761,6 +782,23 @@ func support_should_pursue(asker: Node, ball: Node) -> bool:
 			return false
 	return true
 
+## Apenas o interno mais proximo (por distancia direta, quadra aberta) persegue
+## a bola solta. Os demais cobrem/patrulham para nao empilhar na mesma bola.
+func inner_should_pursue(asker: Node, ball: Node) -> bool:
+	if asker == null or not is_instance_valid(asker):
+		return true
+	if ball == null or not is_instance_valid(ball):
+		return true
+	var target: Vector3 = ball.global_position
+	var own := asker.global_position.distance_to(target)
+	for ally in inner_team[asker.team]:
+		if ally == asker or not is_instance_valid(ally) or not ally.alive or ally.has_ball:
+			continue
+		var other := ally.global_position.distance_to(target)
+		if other < own - 0.05 or (absf(other - own) <= 0.05 and ally.index < asker.index):
+			return false
+	return true
+
 ## Solucao balistica exata para o RigidBody da bola.
 ## A bola usa gravity_scale=0.5 e linear_damp=0.25; o damping do corpo COMBINA
 ## com physics/3d/default_linear_damp (0.1 por padrao), entao o amortecimento
@@ -778,20 +816,42 @@ func support_should_pursue(asker: Node, ball: Node) -> bool:
 func compute_launch_velocity(origin: Vector3, target: Vector3, speed: float, momentum: Vector3 = Vector3.ZERO) -> Vector3:
 	var flat := Vector3(target.x - origin.x, 0, target.z - origin.z)
 	var dist := flat.length()
-	if dist < 0.05:
-		return Vector3(0, 2, 1).normalized() * speed
+	if dist < 0.15:
+		# Point-blank: solucao balistica fica instavel (T quase zero). Vai direto.
+		var direct := target - origin
+		if direct.length_squared() < 0.0001:
+			return Vector3(0.0, 1.0, 0.0) * speed
+		return direct.normalized() * speed
 	var dir := flat / dist
 	var damp := BALL_LINEAR_DAMP + float(ProjectSettings.get_setting("physics/3d/default_linear_damp", 0.1))
 	damp = maxf(damp, 0.001)
 	var g := float(ProjectSettings.get_setting("physics/3d/default_gravity", 9.8)) * BALL_GRAVITY_SCALE
 	var along := momentum.dot(dir)
 	var effective := clampf(speed + along * THROW_MOMENTUM_TRANSFER, speed * 0.55, speed * 1.45)
-	var t := dist / maxf(effective, 1.0)
+	var t := maxf(dist / maxf(effective, 1.0), 0.06)
 	var k := (1.0 - exp(-damp * t)) / damp
 	k = maxf(k, 0.02)
 	var horiz := dist / k
 	var vy := (target.y - origin.y + (g / damp) * t) / k - g / damp
 	return Vector3(dir.x * horiz, vy, dir.z * horiz)
+
+## Solucao com lead de alvo movel: itera a posicao futura usando o tempo
+## horizontal real devolvido pelo solver, em vez de distancia/velocidade nominal.
+func compute_launch_velocity_lead(origin: Vector3, target: Vector3, speed: float, momentum: Vector3 = Vector3.ZERO, target_velocity: Vector3 = Vector3.ZERO, iterations: int = 2) -> Vector3:
+	var aim := target
+	var vel := compute_launch_velocity(origin, aim, speed, momentum)
+	if target_velocity.length_squared() < 0.0001:
+		return vel
+	for _i in range(maxi(iterations, 0)):
+		var flat := Vector3(vel.x, 0.0, vel.z)
+		var hs := flat.length()
+		if hs < 0.1:
+			break
+		var dist := Vector2(aim.x - origin.x, aim.z - origin.z).length()
+		var t := dist / hs
+		aim = target + target_velocity * t
+		vel = compute_launch_velocity(origin, aim, speed, momentum)
+	return vel
 
 # ============================================================
 # fluxo
@@ -799,6 +859,9 @@ func compute_launch_velocity(origin: Vector3, target: Vector3, speed: float, mom
 func show_menu() -> void:
 	_match_id += 1
 	if hud_events: hud_events.begin_match(_match_id)
+	_end_hitstop()
+	if power_clash_director != null and power_clash_director.has_method("end_all"):
+		power_clash_director.end_all("menu")
 	match_state = MatchState.MENU
 	get_tree().paused = false
 	Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
@@ -838,9 +901,10 @@ func _reset_all() -> void:
 func start_match() -> void:
 	_match_id += 1
 	if hud_events: hud_events.begin_match(_match_id)
+	# Ordem segura (igual a _end_match): devolve hitstop antes de liberar clash.
+	_end_hitstop()
 	if power_clash_director != null and power_clash_director.has_method("end_all"):
 		power_clash_director.end_all("match_start")
-	_end_hitstop()
 	get_tree().paused = false
 	_lock_aim = false
 	time_left = MATCH_TIME
@@ -953,6 +1017,8 @@ func on_ball_hit(victim: Node, ball: Node, hit_pos: Vector3) -> void:
 		return
 	if ball.team == victim.team:
 		return
+	if victim.has_method("is_invulnerable") and bool(victim.is_invulnerable()):
+		return
 	if victim.parry_timer > 0.0 and not victim.has_ball:
 		victim.execute_parry(ball)
 		if victim == human or (human != null and is_instance_valid(human) and victim.global_position.distance_to(human.global_position) < 6.0):
@@ -969,6 +1035,8 @@ func on_ball_hit(victim: Node, ball: Node, hit_pos: Vector3) -> void:
 			_announce("CATCH! +1 ESPECIAL", 0.6)
 			_start_hitstop(12)
 			return
+		# Captura recusada (ex.: clash): a tentativa nao vira dano.
+		return
 	var hit_vel: Vector3 = ball.linear_velocity
 	var dmg: float = ball.damage
 	ball.bounce_off_hit(hit_pos, hit_vel, victim)
@@ -1505,7 +1573,7 @@ func _build_hud() -> void:
 	cpanel.add_child(cm)
 	var cv := cm.get_child(0) as VBoxContainer
 	cv.add_child(_label("WASD mover   ·   SHIFT correr   ·   MOUSE mirar   ·   LMB arremessar   ·   RMB pegar (timing)", 11, TEXT, HORIZONTAL_ALIGNMENT_CENTER, body_font))
-	cv.add_child(_label("ESPAÇO pular/invasão   ·   F tapa/parry (1 MP)   ·   Q passar   ·   E especial   ·   TAB trocar   ·   ESC pausa", 11, MUTED, HORIZONTAL_ALIGNMENT_CENTER, body_font))
+	cv.add_child(_label("ESPAÇO pular · C esquiva · V estilo smear (Blink/Echo) · F tapa (1 MP) · Q passar · E especial · TAB trocar", 11, MUTED, HORIZONTAL_ALIGNMENT_CENTER, body_font))
 
 	var ann_center := CenterContainer.new()
 	ann_center.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
@@ -1776,6 +1844,11 @@ func _build_audio() -> void:
 		var notes: Array[float] = [392.0, 329.63, 261.63, 196.0]
 		var idx := mini(int(t / 0.13), notes.size() - 1)
 		return sin(TAU * notes[idx] * t) * 0.2 * exp(-t * 5.0)
+	)
+	_add_sfx("dodge", 0.16, func(t: float) -> float:
+		var air := randf_range(-1, 1) * 0.26 * sin(minf(t / 0.16, 1.0) * PI)
+		var sweep := sin(TAU * (320.0 + 480.0 * t) * t) * 0.14 * exp(-t * 16.0)
+		return air + sweep
 	)
 
 func _add_sfx(sfx_name: String, duration: float, gen: Callable) -> void:
@@ -3046,6 +3119,11 @@ func _test_hitstop() -> void:
 func _test_human_dodge() -> void:
 	_autoplay = false
 	start_match()
+	var uargs := OS.get_cmdline_user_args()
+	if uargs.has("--dodge-style=echo"):
+		_set_dodge_vfx_style(1)
+	else:
+		_set_dodge_vfx_style(0)
 	for p in players:
 		if is_instance_valid(p) and p != human:
 			p.set_physics_process(false)
@@ -3084,7 +3162,7 @@ func _test_human_dodge() -> void:
 	human.request_dodge(get_camera_movement_basis().x)
 	await get_tree().create_timer(0.06).timeout
 	print("DODGE_TEST active=%s pos=%s hp=%.0f" % [
-		str(human._human_dodge_active), str(human.global_position), human.hp
+		str(human.dodge.human_active if human.get("dodge") != null else false), str(human.global_position), human.hp
 	])
 	await get_tree().create_timer(0.15).timeout
 	await _capture("human_dodge_mid")
@@ -3095,9 +3173,8 @@ func _test_human_dodge() -> void:
 		mate.global_position = Vector3(5.0, 0.03, -3.0)
 		mate.velocity = Vector3.ZERO
 		mate.set_physics_process(true)
-		mate._ai_dodge_dir = Vector3(-1.0, 0.0, 0.0)
-		mate._ai_dodge_timer = 0.24
-		mate._begin_dodge_visual(mate._ai_dodge_dir, 0.24)
+		if mate.get("dodge") != null:
+			mate.dodge.begin_block(Vector3(-1.0, 0.0, 0.0))
 		await get_tree().create_timer(0.15).timeout
 		await _capture("ai_dodge")
 		await get_tree().create_timer(0.35).timeout
@@ -3110,13 +3187,18 @@ func _test_human_dodge() -> void:
 		await _capture("mummy_dash")
 		await get_tree().create_timer(0.5).timeout
 		target.set_physics_process(false)
-	print("DODGE_TEST_END hp=%.0f human_pos=%s mummy_pos=%s" % [
+	var moved_ok: bool = human.global_position.distance_to(Vector3(8.0, 0.03, 0.0)) > 1.2
+	var survived_ok: bool = human.hp >= 100.0
+	var dodge_ok: bool = moved_ok and survived_ok
+	print("DODGE_TEST_END ok=%s hp=%.0f moved=%.2f human_pos=%s mummy_pos=%s" % [
+		str(dodge_ok),
 		human.hp,
+		human.global_position.distance_to(Vector3(8.0, 0.03, 0.0)),
 		str(human.global_position),
 		str(target.global_position) if target != null and is_instance_valid(target) else "",
 	])
 	await get_tree().create_timer(0.2).timeout
-	get_tree().quit()
+	get_tree().quit(0 if dodge_ok else 1)
 
 
 func _test_parry() -> void:

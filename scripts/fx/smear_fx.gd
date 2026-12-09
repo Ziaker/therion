@@ -110,17 +110,19 @@ static func _extract_base_color(mesh: MeshInstance3D) -> Color:
 		return (orig as StandardMaterial3D).albedo_color
 	return Color(0.85, 0.9, 0.95, 1.0)
 
-static func _capture_pose_mesh(mesh: MeshInstance3D) -> Mesh:
+static func _capture_pose_mesh(mesh: MeshInstance3D, bake_pose: bool = true) -> Mesh:
 	if mesh == null or mesh.mesh == null:
 		return null
-	if mesh.skin != null and mesh.has_method("bake_mesh_from_current_skeleton_pose"):
+	if not bake_pose:
+		return mesh.mesh
+	if mesh.skin != null and mesh.get_skeleton() != null and mesh.has_method("bake_mesh_from_current_skeleton_pose"):
 		var baked: ArrayMesh = mesh.bake_mesh_from_current_skeleton_pose()
 		if baked != null and baked.get_surface_count() > 0:
 			return baked
 	return mesh.mesh
 
 ## Captura snapshot imutável (malha com pose atual + global_transform + materiais) ANTES do teleporte.
-static func capture_pose_snapshots(meshes: Array) -> Array[Dictionary]:
+static func capture_pose_snapshots(meshes: Array, bake_pose: bool = true) -> Array[Dictionary]:
 	var snaps: Array[Dictionary] = []
 	for m in meshes:
 		if not (m is MeshInstance3D) or not is_instance_valid(m):
@@ -128,7 +130,7 @@ static func capture_pose_snapshots(meshes: Array) -> Array[Dictionary]:
 		var mi := m as MeshInstance3D
 		if mi.mesh == null:
 			continue
-		var baked := _capture_pose_mesh(mi)
+		var baked := _capture_pose_mesh(mi, bake_pose)
 		if baked == null:
 			continue
 		var mats: Array[Material] = []
@@ -254,11 +256,13 @@ static func apply_character_smear(
 			state["originals"].append(["surface", i, orig_ov])
 
 	var tw := mesh.create_tween()
+	tw.bind_node(mesh)
 	state["tween"] = tw
 	mesh.set_meta("smear_state", state)
 	var setter := func(v: float) -> void:
 		for sm in state["shaders"]:
-			sm.set_shader_parameter("smear_strength", v)
+			if is_instance_valid(sm):
+				sm.set_shader_parameter("smear_strength", v)
 	tw.tween_method(setter, strength, 0.0, duration).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
 	tw.tween_callback(func() -> void:
 		if is_instance_valid(mesh):
@@ -308,12 +312,16 @@ static func spawn_ghost_from_snapshot(
 			shaders.append(sm)
 
 	var tw := ghost.create_tween()
+	tw.bind_node(ghost)
 	var update_ghost := func(t: float) -> void:
+		if not is_instance_valid(ghost):
+			return
 		var cur_stretch := lerpf(strength * 0.40, strength * 1.38, ease(t, 0.55))
 		var cur_dissolve := lerpf(initial_dissolve, 1.0, ease(t, 1.25))
 		for sm in shaders:
-			sm.set_shader_parameter("blink_stretch", cur_stretch)
-			sm.set_shader_parameter("dissolve", cur_dissolve)
+			if is_instance_valid(sm):
+				sm.set_shader_parameter("blink_stretch", cur_stretch)
+				sm.set_shader_parameter("dissolve", cur_dissolve)
 	tw.tween_method(update_ghost, 0.0, 1.0, duration)
 	tw.tween_callback(func() -> void:
 		if is_instance_valid(ghost):
@@ -330,7 +338,7 @@ static func spawn_independent_shards(
 	parent_node: Node,
 	shard_count: int = 22,
 	duration: float = 0.44,
-	up_tilt: float = 0.45
+	up_tilt: float = 0.0
 ) -> MultiMeshInstance3D:
 	if parent_node == null or not is_instance_valid(parent_node) or shard_count <= 0:
 		return null
@@ -373,7 +381,10 @@ static func spawn_independent_shards(
 		scales.append(Vector3(randf_range(0.5, 1.3), randf_range(0.5, 1.2), randf_range(0.8, 2.2)))
 
 	var tw := mmi.create_tween()
+	tw.bind_node(mmi)
 	var update_shards := func(t: float) -> void:
+		if not is_instance_valid(mmi) or not is_instance_valid(mat) or not is_instance_valid(mm):
+			return
 		var e := ease(t, 0.55)
 		var shrink := 1.0 - smoothstep(0.45, 1.0, t)
 		mat.albedo_color.a = clampf(1.0 - smoothstep(0.35, 1.0, t), 0.0, 1.0)
@@ -468,14 +479,16 @@ static func apply_arrival_settle(
 			state["originals"].append(["surface", i, orig_ov])
 
 	var tw := mesh.create_tween()
+	tw.bind_node(mesh)
 	state["tween"] = tw
 	mesh.set_meta("smear_state", state)
 	var setter := func(t: float) -> void:
 		var s := lerpf(strength, 0.0, ease(t, 0.42))
-		var dis := lerpf(0.52, 0.0, ease(t, 0.55))
+		var dis := lerpf(0.60, 0.0, ease(t, 0.50))
 		for sm in state["shaders"]:
-			sm.set_shader_parameter("blink_stretch", s)
-			sm.set_shader_parameter("dissolve", dis)
+			if is_instance_valid(sm):
+				sm.set_shader_parameter("blink_stretch", s)
+				sm.set_shader_parameter("dissolve", dis)
 	tw.tween_method(setter, 0.0, 1.0, duration)
 	tw.tween_callback(func() -> void:
 		if is_instance_valid(mesh):
@@ -526,6 +539,7 @@ static func _spawn_echo_layer_ghost(
 
 	var start_origin := xf.origin
 	var tw := ghost.create_tween()
+	tw.bind_node(ghost)
 	var update_fn := func(t: float) -> void:
 		if not is_instance_valid(ghost):
 			return
@@ -597,6 +611,7 @@ static func play_echo_phase(
 		mesh.set_meta("smear_state", state)
 
 	var tw := valid_meshes[0].create_tween()
+	tw.bind_node(valid_meshes[0])
 	for mesh in valid_meshes:
 		var st: Dictionary = mesh.get_meta("smear_state")
 		st["tween"] = tw
@@ -663,7 +678,11 @@ static func spawn_ground_wake_ribbon(
 	parent_node.add_child(mi)
 
 	var tw := mi.create_tween()
-	tw.tween_method(func(v: float) -> void: mat.set_shader_parameter("progress", v), 0.0, 1.0, duration)
+	tw.bind_node(mi)
+	tw.tween_method(func(v: float) -> void:
+		if is_instance_valid(mat):
+			mat.set_shader_parameter("progress", v)
+	, 0.0, 1.0, duration)
 	tw.tween_callback(func() -> void:
 		if is_instance_valid(mi):
 			mi.queue_free()
@@ -684,7 +703,7 @@ static func play_anime_flash_step_from_snapshots(
 		"energy_rim_strength": 1.65,
 		"energy_rim_color": energy_color,
 		"shard_drift": 0.85,
-		"streak_up_tilt": 0.50,
+		"streak_up_tilt": 0.0,
 	}
 	play_afterimage_blink_from_snapshots(
 		origin_snapshots, live_meshes, start_pos, end_pos,
@@ -752,7 +771,10 @@ static func spawn_ball_afterimage(
 	ghost.material_override = mat
 
 	var tw := ghost.create_tween()
+	tw.bind_node(ghost)
 	var update_fn := func(t: float) -> void:
+		if not is_instance_valid(ghost) or not is_instance_valid(mat):
+			return
 		mat.set_shader_parameter("blink_stretch", lerpf(strength * 0.45, strength * 1.35, ease(t, 0.55)))
 		mat.set_shader_parameter("dissolve", lerpf(0.22, 1.0, ease(t, 1.25)))
 	tw.tween_method(update_fn, 0.0, 1.0, duration)
@@ -790,4 +812,289 @@ static func apply_ball_burst_fx(
 		0.18
 	)
 
+# ============================================================================
+# DODGE REFERENCE API — Vídeo 1 (AfterImageBlink) e Vídeo 2 (Echo Phase)
+# Reproduz fielmente os efeitos dos vídeos de referência no dodge de qualquer
+# personagem (modelo esquelético GLB ou bloco low-poly), preservando textura/cor
+# original, sombra recortada no chão e limpeza garantida.
+# ============================================================================
 
+## Vídeo 1 (AfterImageBlink) — Origem:
+## Congela a pose atual na origem, estica em lâminas horizontais recortadas
+## (com sombra fragmentada no chão) e dissolve até restarem micro-lascas no ar.
+## Retorna Array[Node] dos nós criados para limpeza segura em reset_for_match().
+static func play_dodge_afterimage_origin(
+	meshes: Array,
+	move_dir: Vector3,
+	parent_node: Node = null,
+	duration: float = 0.48,
+	strength: float = 1.15,
+	opts: Dictionary = {},
+	bake_pose: bool = true
+) -> Array[Node]:
+	var spawned: Array[Node] = []
+	var valid: Array[MeshInstance3D] = []
+	for m in meshes:
+		if m is MeshInstance3D and is_instance_valid(m) and m.mesh != null:
+			valid.append(m)
+	if valid.is_empty():
+		return spawned
+
+	var host := _resolve_host(valid[0], parent_node)
+	if host == null:
+		return spawned
+
+	var flat_dir := Vector3(move_dir.x, 0.0, move_dir.z)
+	var d := flat_dir.normalized() if flat_dir.length_squared() > 0.0001 else Vector3.RIGHT
+	var snaps := capture_pose_snapshots(valid, bake_pose)
+
+	var merged_opts := {
+		"streak_up_tilt": 0.0,
+		"height_shear": 0.0,
+		"streak_elongation": 0.28,
+		"shard_density": 6.4,
+		"shard_drift": 0.52,
+		"fleck_bias": 0.20,
+		"directional_wipe": 0.42,
+		"edge_darken": 0.24,
+		"energy_rim_strength": 0.0,
+	}
+	for k in opts:
+		merged_opts[k] = opts[k]
+
+	var is_skinned := false
+	for vm in valid:
+		if vm.skin != null:
+			is_skinned = true
+			break
+
+	for snap in snaps:
+		# Força sombra recortada no chão (como no Vídeo 1)
+		snap["cast_shadow"] = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+		var ghost := spawn_ghost_from_snapshot(
+			snap, d, duration, strength, host, Vector3.ZERO, 0.14, merged_opts
+		)
+		if ghost != null:
+			spawned.append(ghost)
+		var baked_m: Mesh = snap.get("mesh")
+		if baked_m != null:
+			# Em malhas low-poly (blocos) gera mais lascas 3D independentes para leitura afiada;
+			# em GLBs skinned gera um reforço sutil de micro-lascas soltas.
+			var shard_n := 10 if is_skinned else 22
+			var up_t := float(merged_opts.get("streak_up_tilt", 0.0))
+			var mmi := spawn_independent_shards(
+				snap.get("transform", Transform3D.IDENTITY),
+				baked_m.get_aabb(),
+				d,
+				snap.get("base_color", Color.WHITE),
+				host,
+				shard_n,
+				duration * 0.92,
+				up_t
+			)
+			if mmi != null:
+				spawned.append(mmi)
+	return spawned
+
+
+## Vídeo 1 (AfterImageBlink) — Chegada / Rematerialização:
+## Materializa a malha viva a partir de cacos horizontais puxando de volta à forma sólida.
+static func play_dodge_arrival_settle(
+	meshes: Array,
+	move_dir: Vector3,
+	duration: float = 0.18,
+	strength: float = 0.82,
+	opts: Dictionary = {}
+) -> void:
+	var flat_dir := Vector3(move_dir.x, 0.0, move_dir.z)
+	var d := flat_dir.normalized() if flat_dir.length_squared() > 0.0001 else Vector3.RIGHT
+	var merged_opts := {
+		"streak_up_tilt": 0.0,
+		"height_shear": 0.0,
+		"streak_elongation": 0.30,
+		"shard_density": 6.4,
+		"shard_drift": 0.24,
+		"fleck_bias": 0.16,
+		"edge_darken": 0.22,
+		"energy_rim_strength": 0.0,
+	}
+	for k in opts:
+		merged_opts[k] = opts[k]
+	for m in meshes:
+		if m is MeshInstance3D and is_instance_valid(m) and m.mesh != null:
+			apply_arrival_settle(m, d, duration, strength, merged_opts)
+
+
+## Vídeo 2 (Echo Phase) — Saída:
+## Spawna camadas fantasma deslocadas com jitter horizontal + espinhos na direção do dodge.
+static func play_dodge_echo_departure(
+	meshes: Array,
+	move_dir: Vector3,
+	parent_node: Node = null,
+	duration: float = 0.36,
+	spike_strength: float = 1.20,
+	echo_layers: int = 2,
+	opts: Dictionary = {},
+	bake_pose: bool = true
+) -> Array[Node]:
+	var spawned: Array[Node] = []
+	var valid: Array[MeshInstance3D] = []
+	for m in meshes:
+		if m is MeshInstance3D and is_instance_valid(m) and m.mesh != null:
+			valid.append(m)
+	if valid.is_empty():
+		return spawned
+
+	var host := _resolve_host(valid[0], parent_node)
+	if host == null:
+		return spawned
+
+	var flat_dir := Vector3(move_dir.x, 0.0, move_dir.z)
+	var d := flat_dir.normalized() if flat_dir.length_squared() > 0.0001 else Vector3.RIGHT
+	var snaps := capture_pose_snapshots(valid, bake_pose)
+
+	var merged_opts := {
+		"band_frequency": 28.0,
+		"band_jitter": 0.30,
+		"echo_tint_strength": 0.0,
+	}
+	for k in opts:
+		merged_opts[k] = opts[k]
+
+	for snap in snaps:
+		for k in range(maxi(echo_layers, 1)):
+			var sign_dir := -1.0 if (k % 2 == 0) else 1.0
+			var off := d * (sign_dir * (0.14 + 0.14 * float(k)))
+			var g := _spawn_echo_layer_ghost_ret(
+				snap, d, duration, spike_strength,
+				off, 0.65 / float(k + 1), 17.3 * float(k + 1), host, merged_opts
+			)
+			if g != null:
+				spawned.append(g)
+	return spawned
+
+
+## Vídeo 2 (Echo Phase) — Chegada:
+## Rematerializa a malha viva a partir de fatias horizontais e espinhos (echo_progress: 0.85 -> 0.0).
+static func play_dodge_echo_arrival(
+	meshes: Array,
+	move_dir: Vector3,
+	duration: float = 0.22,
+	spike_strength: float = 1.15,
+	opts: Dictionary = {}
+) -> void:
+	var valid: Array[MeshInstance3D] = []
+	for m in meshes:
+		if m is MeshInstance3D and is_instance_valid(m) and m.mesh != null:
+			valid.append(m)
+	if valid.is_empty():
+		return
+
+	var flat_dir := Vector3(move_dir.x, 0.0, move_dir.z)
+	var d := flat_dir.normalized() if flat_dir.length_squared() > 0.0001 else Vector3.RIGHT
+	var merged_opts := {
+		"band_frequency": 28.0,
+		"band_jitter": 0.28,
+		"echo_tint_strength": 0.0,
+	}
+	for k in opts:
+		merged_opts[k] = opts[k]
+
+	var all_shaders: Array[ShaderMaterial] = []
+	for mesh in valid:
+		clear_character_smear(mesh)
+		var aabb: AABB = mesh.mesh.get_aabb()
+		var state := {"shaders": [], "originals": [], "tween": null}
+		if mesh.material_override != null:
+			var orig := mesh.material_override
+			var sm := _make_echo_mat(orig, -d, aabb, 0.82, spike_strength, 1.0, 7.1, merged_opts)
+			mesh.material_override = sm
+			state["shaders"].append(sm)
+			all_shaders.append(sm)
+			state["originals"].append(["override", orig])
+		else:
+			for i in range(mesh.mesh.get_surface_count()):
+				var orig_ov: Material = mesh.get_surface_override_material(i)
+				var orig: Material = orig_ov if orig_ov != null else mesh.mesh.surface_get_material(i)
+				var sm := _make_echo_mat(orig, -d, aabb, 0.82, spike_strength, 1.0, 7.1, merged_opts)
+				mesh.set_surface_override_material(i, sm)
+				state["shaders"].append(sm)
+				all_shaders.append(sm)
+				state["originals"].append(["surface", i, orig_ov])
+		mesh.set_meta("smear_state", state)
+
+	var tw := valid[0].create_tween()
+	tw.bind_node(valid[0])
+	for mesh in valid:
+		var st: Dictionary = mesh.get_meta("smear_state")
+		st["tween"] = tw
+	var set_p := func(p: float) -> void:
+		for sm in all_shaders:
+			if is_instance_valid(sm):
+				sm.set_shader_parameter("echo_progress", p)
+	tw.tween_method(set_p, 0.82, 0.0, duration).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
+	tw.tween_callback(func() -> void:
+		for mesh in valid:
+			if is_instance_valid(mesh):
+				clear_character_smear(mesh)
+	)
+
+
+static func _spawn_echo_layer_ghost_ret(
+	snap: Dictionary,
+	dissipate_dir: Vector3,
+	duration: float,
+	spike_strength: float,
+	offset_world: Vector3,
+	alpha_peak: float,
+	seed_val: float,
+	parent_node: Node,
+	opts: Dictionary
+) -> MeshInstance3D:
+	if parent_node == null or not is_instance_valid(parent_node):
+		return null
+	var baked: Mesh = snap.get("mesh")
+	if baked == null:
+		return null
+
+	var ghost := MeshInstance3D.new()
+	ghost.mesh = baked
+	ghost.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	parent_node.add_child(ghost)
+	var xf: Transform3D = snap.get("transform", Transform3D.IDENTITY)
+	xf.origin += offset_world
+	ghost.global_transform = xf
+
+	var aabb := baked.get_aabb()
+	var shaders: Array[ShaderMaterial] = []
+	var mats: Array = snap.get("materials", [])
+	if bool(snap.get("is_override", false)) and not mats.is_empty():
+		var sm := _make_echo_mat(mats[0], dissipate_dir, aabb, 0.18, spike_strength, alpha_peak, seed_val, opts)
+		ghost.material_override = sm
+		shaders.append(sm)
+	else:
+		for i in range(baked.get_surface_count()):
+			var orig: Material = mats[i] if i < mats.size() else null
+			var sm := _make_echo_mat(orig, dissipate_dir, aabb, 0.18, spike_strength, alpha_peak, seed_val, opts)
+			ghost.set_surface_override_material(i, sm)
+			shaders.append(sm)
+
+	var start_origin := xf.origin
+	var tw := ghost.create_tween()
+	tw.bind_node(ghost)
+	var update_fn := func(t: float) -> void:
+		if not is_instance_valid(ghost):
+			return
+		ghost.global_position = start_origin + dissipate_dir * (t * 0.42)
+		var p := lerpf(0.18, 1.0, ease(t, 0.72))
+		var a := alpha_peak * (1.0 - smoothstep(0.12, 1.0, t))
+		for sm in shaders:
+			if is_instance_valid(sm):
+				sm.set_shader_parameter("echo_progress", p)
+				sm.set_shader_parameter("layer_alpha", a)
+	tw.tween_method(update_fn, 0.0, 1.0, duration)
+	tw.tween_callback(func() -> void:
+		if is_instance_valid(ghost):
+			ghost.queue_free()
+	)
+	return ghost

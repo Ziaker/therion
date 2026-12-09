@@ -1,7 +1,6 @@
 extends CharacterBody3D
 
 const SupportTerritory = preload("res://scripts/support_territory.gd")
-const BallScript = preload("res://scripts/ball.gd")
 
 enum Role { INNER, OUTER }
 
@@ -17,8 +16,6 @@ const SPECIAL_MAX := 4
 const INNER_SPEED := 6.4
 const OUTER_SPEED := 4.8
 const ACCEL := 38.0
-const HUMAN_DODGE_DURATION := 0.2
-const HUMAN_DODGE_SPEED := 8.8
 const GRAVITY := 26.0
 const JUMP_VELOCITY := 9.2
 const MOMENTUM_TRANSFER := 0.35
@@ -106,15 +103,7 @@ var _mummy_final_played := false
 var _mummy_audit := false
 var _mummy_model: Node3D = null
 var _mummy_meshes: Array = []
-var _mummy_dash_active := false
-var _mummy_dash_dir := Vector3.ZERO
-var _mummy_dash_speed := 0.0
-var _mummy_dash_elapsed := 0.0
-var _mummy_dash_reappeared := false
-var _mummy_dash_lean := 0.0
-var _human_dodge_active := false
-var _human_dodge_dir := Vector3.ZERO
-var _human_dodge_timer := 0.0
+var dodge: DodgeController = null
 
 var _throw_phase := 0 # 0 none, 1 windup, 2 follow
 var _throw_timer := 0.0
@@ -129,8 +118,8 @@ var _ai_strafe := 1.0
 ## Preparacao ofensiva: corre para o alvo durante o windup para herdar
 ## momentum, em vez de frear para 25%.
 var _ai_sprint_throw := false
-var _ai_dodge_timer := 0.0
-var _ai_dodge_dir := Vector3.ZERO
+## Velocidade do alvo usada para antecipar arremessos da IA.
+var _throw_lead_velocity := Vector3.ZERO
 var _ai_jump_want := false
 var _ai_jump_cd := 0.0
 var _ai_volley_cd := 0.0
@@ -164,6 +153,9 @@ func configure(p_game: Node, p_team: int, p_role: int, p_index: int, spawn_pos: 
 	floor_stop_on_slope = true
 	_build_collision()
 	_build_visual()
+	if dodge == null:
+		dodge = DodgeController.new()
+		dodge.setup(self)
 	reset_for_match(spawn_pos)
 
 func _build_collision() -> void:
@@ -295,19 +287,13 @@ func reset_for_match(spawn: Vector3) -> void:
 	_throw_timer = 0.0
 	_ai_dmg_override = 0.0
 	_ai_sprint_throw = false
+	_throw_lead_velocity = Vector3.ZERO
 	_ai_timer = 0.0
 	_ai_dir = Vector3.ZERO
 	_ai_target = null
 	_ai_throw_cd = randf_range(0.6, 2.0)
-	_ai_dodge_timer = 0.0
-	_mummy_dash_active = false
-	_mummy_dash_speed = 0.0
-	_mummy_dash_elapsed = 0.0
-	_mummy_dash_reappeared = false
-	_mummy_dash_lean = 0.0
-	_human_dodge_active = false
-	_human_dodge_dir = Vector3.ZERO
-	_human_dodge_timer = 0.0
+	if dodge != null:
+		dodge.reset()
 	if visual:
 		visual.visible = true
 	if _mummy_model:
@@ -382,12 +368,8 @@ func _physics_process(delta: float) -> void:
 		throw_cd = maxf(0.0, throw_cd - delta)
 	if _ai_throw_cd > 0.0:
 		_ai_throw_cd = maxf(0.0, _ai_throw_cd - delta)
-	if _ai_dodge_timer > 0.0:
-		_ai_dodge_timer = maxf(0.0, _ai_dodge_timer - delta)
-	if _human_dodge_active:
-		_human_dodge_timer -= delta
-		if _human_dodge_timer <= 0.0:
-			_human_dodge_active = false
+	if dodge != null:
+		dodge.tick(delta)
 	if _outer_pass_cd > 0.0:
 		_outer_pass_cd = maxf(0.0, _outer_pass_cd - delta)
 	if _hit_flash_timer > 0.0:
@@ -396,9 +378,6 @@ func _physics_process(delta: float) -> void:
 		_mummy_hit_timer = maxf(0.0, _mummy_hit_timer - delta)
 	if _catch_pulse > 0.0:
 		_catch_pulse = maxf(0.0, _catch_pulse - delta * 3.6)
-
-	if _mummy_dash_active:
-		_update_mummy_dash(delta)
 
 	# IA: pulo/invasão aérea e cooldowns das novas ações.
 	if not is_human and role == Role.INNER and game != null and game.is_playing():
@@ -445,31 +424,35 @@ func _physics_process(delta: float) -> void:
 			if move_dir.length_squared() > 0.01 and (Input.is_key_pressed(KEY_SHIFT) or debug_sprint):
 				speed *= 1.45
 				sprinting = true
-			if _human_dodge_active:
-				move_dir = _human_dodge_dir
-				speed = HUMAN_DODGE_SPEED
-				sprinting = true
+			if dodge != null:
+				var bdir := dodge.take_buffered_dir()
+				if bdir != Vector3.ZERO:
+					request_dodge(bdir)
+				if dodge.human_active:
+					move_dir = dodge.human_dir
+					speed = dodge.human_speed
+					sprinting = true
 		else:
 			_ai_update(delta)
 			move_dir = _ai_dir
-			if _ai_dodge_timer > 0.0:
-				move_dir = _ai_dodge_dir
-				speed *= 1.25
+			if dodge != null and dodge.ai_timer > 0.0:
+				move_dir = dodge.ai_dir
+				speed = dodge.ai_speed if dodge.ai_speed > 0.1 else speed * 1.35
 			if _throw_phase == 1:
 				if _ai_sprint_throw:
 					# mesma regra do jogador: correr acelera o arremesso
 					var to_throw := Vector3(_throw_target.x - global_position.x, 0.0, _throw_target.z - global_position.z)
 					if to_throw.length_squared() > 0.04:
 						move_dir = to_throw.normalized()
-					speed = INNER_SPEED * 1.45
+					speed *= 1.45
 					sprinting = true
 				else:
 					speed *= 0.55
 			if _ai_invade and not is_on_floor():
 				move_dir = _ai_invade_dir
-			if _mummy_dash_active:
-				move_dir = _mummy_dash_dir
-				speed = _mummy_dash_speed
+			if dodge != null and dodge.mummy_active:
+				move_dir = dodge.mummy_dir
+				speed = dodge.mummy_speed
 		if not has_ball:
 			_try_pickup()
 		if role == Role.INNER:
@@ -479,7 +462,7 @@ func _physics_process(delta: float) -> void:
 
 	# Retorno territorial por locomoção: não altera o transform. Aplica
 	# velocidade na direção da própria quadra e deixa o CharacterBody mover.
-	if role == Role.INNER and is_on_floor() and _is_crossed_center() and not _mummy_dash_active and not _human_dodge_active:
+	if role == Role.INNER and is_on_floor() and _is_crossed_center() and (dodge == null or (not dodge.mummy_active and not dodge.human_active)):
 		var home_x := 0.7 if team == 0 else -0.7
 		move_dir = Vector3(signf(home_x - global_position.x), 0.0, 0.0)
 		speed = AIR_RETURN_SPEED
@@ -500,12 +483,15 @@ func _physics_process(delta: float) -> void:
 	var tx := move_dir.x * speed + _knockback_vel.x
 	var tz := move_dir.z * speed + _knockback_vel.z
 	_knockback_vel = _knockback_vel.move_toward(Vector3.ZERO, 24.0 * delta)
-	if _mummy_dash_active:
-		velocity.x = _mummy_dash_dir.x * _mummy_dash_speed
-		velocity.z = _mummy_dash_dir.z * _mummy_dash_speed
-	elif _human_dodge_active:
-		velocity.x = _human_dodge_dir.x * HUMAN_DODGE_SPEED
-		velocity.z = _human_dodge_dir.z * HUMAN_DODGE_SPEED
+	if dodge != null and dodge.mummy_active:
+		velocity.x = dodge.mummy_dir.x * dodge.mummy_speed
+		velocity.z = dodge.mummy_dir.z * dodge.mummy_speed
+	elif dodge != null and dodge.human_active:
+		velocity.x = dodge.human_dir.x * dodge.human_speed
+		velocity.z = dodge.human_dir.z * dodge.human_speed
+	elif dodge != null and dodge.ai_timer > 0.0 and dodge.ai_speed > 0.1:
+		velocity.x = dodge.ai_dir.x * dodge.ai_speed
+		velocity.z = dodge.ai_dir.z * dodge.ai_speed
 	else:
 		velocity.x = move_toward(velocity.x, tx, ACCEL * delta)
 		velocity.z = move_toward(velocity.z, tz, ACCEL * delta)
@@ -522,7 +508,7 @@ func _physics_process(delta: float) -> void:
 
 	# orientação
 	var look_dir := Vector3.ZERO
-	if _mummy_dash_active:
+	if dodge != null and dodge.mummy_active:
 		look_dir = _aim_dir_for_face()
 	elif has_ball and game and game.is_playing():
 		look_dir = _aim_dir_for_face()
@@ -790,11 +776,11 @@ func _mummy_update_anim(speed: float) -> void:
 	if catch_timer > 0.0 and _mummy_block != "":
 		_mummy_play(_mummy_block, 4.0, false)
 		return
-	if _mummy_dash_active:
+	if dodge != null and dodge.mummy_active:
 		_mummy_play(_mummy_idle, 1.0, true)
 		return
 	# Esquiva não tem clipe próprio: fica no idle; o deslocamento/efeito visual faz a esquiva.
-	if _ai_dodge_timer > 0.0:
+	if dodge != null and dodge.ai_timer > 0.0:
 		_mummy_play(_mummy_idle, 1.0, true)
 		return
 	if _throw_phase != 0:
@@ -805,136 +791,9 @@ func _mummy_update_anim(speed: float) -> void:
 	else:
 		_mummy_play(_mummy_idle, 1.0, true)
 
-func _start_mummy_dash() -> void:
-	if _mummy_ap == null or _mummy_model == null or not alive or _mummy_dash_active:
-		return
-	var cam: Camera3D = get_viewport().get_camera_3d()
-	var cam_right := Vector3.RIGHT
-	if cam != null:
-		cam_right = cam.global_basis.x
-	cam_right.y = 0.0
-	if cam_right.length_squared() < 0.001:
-		cam_right = Vector3.RIGHT
-	else:
-		cam_right = cam_right.normalized()
-	var preferred := _ai_dodge_dir
-	if preferred.length_squared() < 0.001:
-		preferred = -cam_right
-	var dir := cam_right if preferred.dot(cam_right) >= 0.0 else -cam_right
-	var test := global_position + dir * 2.1
-	var home_x := 0.7 if team == 0 else -0.7
-	var crossed := (team == 0 and test.x < home_x) or (team == 1 and test.x > home_x)
-	if crossed:
-		dir = -dir
-	_ai_dodge_dir = dir
-	_mummy_dash_dir = dir
-	_mummy_dash_speed = 8.8
-	_mummy_dash_elapsed = 0.0
-	_mummy_dash_reappeared = false
-	_mummy_dash_lean = 0.0
-	if _mummy_model:
-		_mummy_model.rotation = Vector3.ZERO
-		_mummy_model.scale = Vector3.ONE
-	_mummy_dash_active = true
-	if _mummy_model:
-		_mummy_model.visible = false
-	_spawn_mummy_ghost()
-
-func _spawn_mummy_ghost() -> void:
-	if _mummy_model == null or _mummy_ap == null or game == null:
-		return
-	var ghost := MUMMY_SCENE.instantiate()
-	game.add_child(ghost)
-	ghost.global_transform = _mummy_model.global_transform
-	var gap := ghost.find_children("*", "AnimationPlayer", true, false)
-	if gap.size() > 0:
-		var ap2 := gap[0] as AnimationPlayer
-		var anim := _mummy_ap.current_animation
-		if ap2 and anim != "":
-			ap2.play(anim)
-			ap2.seek(_mummy_ap.current_animation_position, true)
-			ap2.pause()
-	var mats: Array = []
-	for node in ghost.find_children("*", "MeshInstance3D", true, false):
-		var mi := node as MeshInstance3D
-		if mi == null or mi.mesh == null:
-			continue
-		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		for s in range(mi.mesh.get_surface_count()):
-			var mat := mi.get_active_material(s)
-			if mat is BaseMaterial3D:
-				var m2 := (mat as BaseMaterial3D).duplicate() as BaseMaterial3D
-				m2.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-				m2.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-				m2.albedo_color = Color(m2.albedo_color.r, m2.albedo_color.g, m2.albedo_color.b, 0.62)
-				mi.set_surface_override_material(s, m2)
-				mats.append(m2)
-	if mats.is_empty():
-		ghost.queue_free()
-		return
-	var set_alpha := func(a: float) -> void:
-		for m in mats:
-			m.albedo_color.a = a
-	var tw := ghost.create_tween()
-	tw.tween_method(set_alpha, 0.62, 0.0, 0.5).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
-	tw.tween_callback(ghost.queue_free)
-
-func _update_mummy_dash(delta: float) -> void:
-	if not _mummy_dash_active:
-		return
-	if not alive:
-		_end_mummy_dash(true)
-		return
-	_mummy_dash_elapsed += delta
-	if _mummy_dash_elapsed < 0.20:
-		_mummy_dash_speed = maxf(0.0, _mummy_dash_speed * exp(-1.5 * delta))
-	else:
-		if not _mummy_dash_reappeared:
-			_mummy_dash_reappeared = true
-			if _mummy_model:
-				_mummy_model.visible = true
-			for m in _mummy_meshes:
-				if m is MeshInstance3D and is_instance_valid(m):
-					SmearFX.apply_arrival_settle(m, _mummy_dash_dir, 0.16, 0.50, {
-						"streak_up_tilt": 0.0,
-						"height_shear": 0.0,
-						"shard_drift": 0.18,
-					})
-		_mummy_dash_speed = maxf(0.0, _mummy_dash_speed * exp(-6.0 * delta) - 12.0 * delta)
-	if _mummy_dash_reappeared:
-		var brake_ratio := clampf(_mummy_dash_speed / 6.5, 0.0, 1.0)
-		var target_lean := -0.18 * brake_ratio
-		_mummy_dash_lean = lerpf(_mummy_dash_lean, target_lean, clampf(delta * 18.0, 0.0, 1.0))
-		if _mummy_model:
-			var visual_yaw: float = visual.rotation.y if visual else 0.0
-			var local_dir := (Basis(Vector3.UP, -visual_yaw) * _mummy_dash_dir).normalized()
-			_mummy_model.rotation = Vector3(local_dir.z * _mummy_dash_lean, 0.0, -local_dir.x * _mummy_dash_lean)
-			var sq := 0.06 * brake_ratio
-			_mummy_model.scale = Vector3(1.0 + sq * 0.5, 1.0 - sq, 1.0 + sq * 0.5)
-	if _mummy_dash_elapsed >= 0.58 or (_mummy_dash_speed <= 0.05 and _mummy_dash_reappeared):
-		_end_mummy_dash(false)
-
-func _end_mummy_dash(immediate: bool) -> void:
-	var was_active := _mummy_dash_active
-	_mummy_dash_active = false
-	_mummy_dash_speed = 0.0
-	_mummy_dash_lean = 0.0
-	if _mummy_model:
-		_mummy_model.visible = true
-		if immediate:
-			_mummy_model.rotation = Vector3.ZERO
-			_mummy_model.scale = Vector3.ONE
-		elif was_active:
-			var tw := create_tween()
-			tw.set_parallel(true)
-			tw.tween_property(_mummy_model, "rotation", Vector3.ZERO, 0.12).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
-			tw.tween_property(_mummy_model, "scale", Vector3.ONE, 0.12).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
-
 func force_mummy_dash() -> void:
-	if _mummy_ap == null or not alive or _mummy_dash_active:
-		return
-	_ai_dodge_dir = Vector3(-1.0, 0.0, 0.0)
-	_start_mummy_dash()
+	if dodge != null and alive:
+		dodge.start_mummy(Vector3(-1.0, 0.0, 0.0))
 
 func on_match_result(winner_team: int) -> void:
 	if _mummy_ap == null:
@@ -979,32 +838,34 @@ func _try_pickup() -> void:
 			game.on_player_ball_changed(self)
 
 func _begin_dodge_visual(p_dir: Vector3, _p_duration: float) -> void:
-	if block_mesh == null or not is_instance_valid(block_mesh) or block_mesh.mesh == null:
-		return
-	var dir := p_dir.normalized() if p_dir.length_squared() > 0.0001 else Vector3.RIGHT
-	# Smear da bola (preto + laranja): mesma paleta de ball.gd durante a esquiva.
-	SmearFX.apply_character_smear(block_mesh, dir, 0.32, 1.6, {
-		"stripe_dark": BallScript.SMEAR_BLACK,
-		"stripe_light": BallScript.SMEAR_ORANGE,
-		"accent_color": BallScript.SMEAR_ORANGE,
-		"accent_strength": 0.55,
-	})
+	if dodge != null:
+		dodge.begin_block(p_dir)
 
 
-func request_dodge(p_dir: Vector3) -> bool:
-	if not is_human or not alive or game == null or not game.is_playing():
-		return false
-	if _human_dodge_active or _throw_phase == 1:
+func request_dodge(p_dir: Vector3 = Vector3.ZERO) -> bool:
+	if dodge == null or not is_human or not alive or game == null or not game.is_playing():
 		return false
 	var flat := Vector3(p_dir.x, 0.0, p_dir.z)
 	if flat.length_squared() < 0.01:
+		flat = _human_input_dir()
+	if flat.length_squared() < 0.01 and visual != null:
+		flat = Vector3(sin(visual.rotation.y), 0.0, cos(visual.rotation.y))
+	if flat.length_squared() < 0.01:
 		return false
-	_human_dodge_dir = flat.normalized()
-	_human_dodge_active = true
-	_human_dodge_timer = HUMAN_DODGE_DURATION
-	sprinting = true
-	_begin_dodge_visual(_human_dodge_dir, HUMAN_DODGE_DURATION)
-	return true
+	return dodge.request_human(flat.normalized())
+
+
+func is_invulnerable() -> bool:
+	return dodge != null and dodge.is_invulnerable()
+
+
+func set_dodge_vfx_style(style: int) -> void:
+	if dodge != null:
+		dodge.set_style(style)
+
+
+func get_dodge_vfx_style() -> int:
+	return dodge.get_style() if dodge != null else 0
 
 
 func request_throw() -> void:
@@ -1018,6 +879,7 @@ func request_throw() -> void:
 	_throw_phase = 1
 	_throw_timer = 0.2
 	_throw_target = Vector3(aim_target.x, 1.0, aim_target.z)
+	_throw_lead_velocity = Vector3.ZERO
 	var bus := _hud_bus()
 	if bus: bus.throw_prepared(self, held_ball)
 
@@ -1045,11 +907,11 @@ func _try_volley() -> bool:
 		lead_target = game.get_nearest_enemy(self)
 		if lead_target != null and is_instance_valid(lead_target):
 			target_pt = lead_target.global_position + Vector3(0.0, 1.0, 0.0)
+	var lead_vel := Vector3.ZERO
 	if lead_target != null and is_instance_valid(lead_target):
-		var flight: float = origin.distance_to(target_pt) / maxf(VOLLEY_SPEED, 1.0)
-		target_pt += lead_target.velocity * flight * 0.35
+		lead_vel = lead_target.velocity
 	var momentum := Vector3(velocity.x, 0.0, velocity.z)
-	var launch_vel: Vector3 = game.compute_launch_velocity(origin, target_pt, VOLLEY_SPEED, momentum)
+	var launch_vel: Vector3 = game.compute_launch_velocity_lead(origin, target_pt, VOLLEY_SPEED, momentum, lead_vel)
 	best_ball.launch_volley(origin, launch_vel, self, 26.0)
 	var bus := _hud_bus()
 	if bus: bus.volley_released(self, best_ball, 26.0)
@@ -1093,6 +955,8 @@ func request_parry() -> bool:
 func execute_parry(ball: Node) -> void:
 	if not alive or role != Role.INNER or ball == null or not is_instance_valid(ball):
 		return
+	if ball.get("_clash_active") == true or ball.get("_clash_pending") == true:
+		return
 	parry_timer = 0.0
 	_catch_pulse = 1.0
 	var target_pt: Vector3 = Vector3(aim_target.x, 1.0, aim_target.z)
@@ -1108,11 +972,11 @@ func execute_parry(ball: Node) -> void:
 	var parry_spd := clampf(maxf(in_speed * 1.32, 26.5), 26.5, 34.0)
 	# Antecipa o alvo e usa a corrida do rebatedor como momentum na direcao
 	# da mira: o tapa fica explosivo sem perder a precisao.
+	var lead_vel := Vector3.ZERO
 	if aiming_at_enemy and enemy != null and is_instance_valid(enemy):
-		var flight: float = ball.global_position.distance_to(target_pt) / maxf(parry_spd, 1.0)
-		target_pt += enemy.velocity * flight * 0.35
+		lead_vel = enemy.velocity
 	var momentum := Vector3(velocity.x, 0.0, velocity.z)
-	var new_vel: Vector3 = game.compute_launch_velocity(ball.global_position, target_pt, parry_spd, momentum)
+	var new_vel: Vector3 = game.compute_launch_velocity_lead(ball.global_position, target_pt, parry_spd, momentum, lead_vel)
 	ball.deflect_parry(self, new_vel, 8.0)
 	game.play_sfx("catch")
 	var bus := _hud_bus()
@@ -1142,6 +1006,8 @@ func _try_parry_scan() -> void:
 		if not is_instance_valid(b) or not b.has_method("is_flying") or not b.is_flying():
 			continue
 		if b.team == team:
+			continue
+		if b.get("_clash_active") == true or b.get("_clash_pending") == true:
 			continue
 		var to_ball: Vector3 = b.global_position - chest
 		if to_ball.length_squared() > best_d:
@@ -1185,6 +1051,8 @@ func catch_attempt_feedback() -> void:
 
 func request_pass() -> void:
 	if not is_human or not alive or not has_ball or not game or not game.is_playing():
+		return
+	if _throw_phase != 0:
 		return
 	var target = game.get_nearest_teammate(self)
 	if target == null:
@@ -1247,7 +1115,7 @@ func _ai_inner_think() -> void:
 				_ai_strafe *= -1.0
 			# Passe intencional sob pressao: procura um interno livre em vez
 			# de arriscar o arremesso com o inimigo colado.
-			if _outer_pass_cd <= 0.0 and d < 4.5 and randf() < 0.10:
+			if _outer_pass_cd <= 0.0 and _throw_phase == 0 and d < 4.5 and randf() < 0.10:
 				var mate = null
 				var mate_d := 1e9
 				for m in game.inner_team[team]:
@@ -1269,11 +1137,15 @@ func _ai_inner_think() -> void:
 			_ai_dir = Vector3.ZERO
 	else:
 		var ball = game.get_nearest_pickable_ball(global_position, self)
-		if ball:
+		var pursue := true
+		if ball != null and game.has_method("inner_should_pursue"):
+			pursue = bool(game.inner_should_pursue(self, ball))
+		if ball and pursue:
 			var to_ball: Vector3 = ball.global_position - global_position
 			to_ball.y = 0.0
 			_ai_dir = to_ball.normalized() if to_ball.length_squared() > 0.001 else Vector3.ZERO
 		else:
+			# Bola ja tem dono de perseguicao: cobre a propria quadra.
 			_ai_dir = _patrol_dir()
 			_ai_target = game.get_nearest_enemy(self)
 	# separação de aliados internos
@@ -1408,9 +1280,8 @@ func _begin_ai_throw(enemy: Node, dmg: float) -> void:
 	if not has_ball or enemy == null or not is_instance_valid(enemy):
 		return
 	var d := global_position.distance_to(enemy.global_position)
-	var t := d / THROW_SPEED
 	var aim: Vector3 = enemy.global_position + Vector3(0, 1.0, 0)
-	aim += enemy.velocity * t * 0.35
+	_throw_lead_velocity = enemy.velocity
 	var err := randf_range(0.3, 1.2)
 	aim += Vector3(randf_range(-err, err), 0, randf_range(-err, err))
 	_throw_target = aim
@@ -1435,7 +1306,7 @@ func _release_throw() -> void:
 	# que recalcula o tempo de voo e a compensacao vertical. Somar o vetor
 	# depois da solucao (como antes) desviava a mira e errava a altura.
 	var momentum := Vector3(velocity.x, 0.0, velocity.z)
-	var launch_vel: Vector3 = game.compute_launch_velocity(origin, _throw_target, throw_spd, momentum)
+	var launch_vel: Vector3 = game.compute_launch_velocity_lead(origin, _throw_target, throw_spd, momentum, _throw_lead_velocity)
 	var dmg := (25.0 if airborne else 20.0) if role == Role.INNER else 12.0
 	if _ai_dmg_override > 0.0:
 		dmg = _ai_dmg_override
@@ -1468,11 +1339,17 @@ func _launch_pass(target: Node) -> void:
 		return
 	var origin: Vector3 = _held_mesh.global_position if _held_mesh else global_position + Vector3(0, 1.32, 0.7)
 	var aim: Vector3 = target.global_position + Vector3(0, 1.0, 0)
-	var launch_vel: Vector3 = game.compute_launch_velocity(origin, aim, PASS_SPEED)
+	var launch_vel: Vector3 = game.compute_launch_velocity_lead(origin, aim, PASS_SPEED, Vector3.ZERO, target.velocity)
 	var passed_ball := held_ball
 	passed_ball.launch(origin, launch_vel, self, team, 0.0, true, target)
 	held_ball = null
 	has_ball = false
+	# Um passe cancela o windup: sem isso, o timer antigo arremessava
+	# uma segunda bola capturada depois, sem novo input.
+	_throw_phase = 0
+	_throw_timer = 0.0
+	_ai_sprint_throw = false
+	_ai_dmg_override = 0.0
 	if _held_mesh:
 		_held_mesh.visible = false
 	throw_cd = 0.3
@@ -1577,7 +1454,8 @@ func knock_out() -> void:
 	catch_timer = 0.0
 	parry_timer = 0.0
 	air_invading = false
-	_end_mummy_dash(true)
+	if dodge != null:
+		dodge.cancel_all(true)
 	if _mummy_ap != null and _mummy_dead != "":
 		_mummy_result = ""
 		_mummy_anim = ""
@@ -1632,11 +1510,22 @@ func _ball_threat_time(b: Node) -> float:
 			return t
 	return -1.0
 
+func _has_los_to_point(p: Vector3) -> bool:
+	var space := get_world_3d().direct_space_state
+	if space == null:
+		return true
+	var q := PhysicsRayQueryParameters3D.create(global_position + Vector3(0.0, 1.0, 0.0), p)
+	q.collision_mask = 1  # geometria do mundo
+	q.exclude = [get_rid()]
+	return space.intersect_ray(q).is_empty()
+
 func _try_catch_scan_ai() -> void:
 	if is_human or not alive or not game or not game.is_playing():
 		return
-	if catch_cd > 0.0 or has_ball:
+	if has_ball or dodge == null or dodge.reaction_blocked():
 		return
+	# O cooldown de captura nao pode bloquear tapa/esquiva: ele so vale
+	# para o ramo de captura, verificado abaixo.
 	# 1) Classifica todas as bolas inimigas que realmente vao acertar o corpo.
 	var threat_ball: Node = null
 	var threat_t := INF
@@ -1645,17 +1534,37 @@ func _try_catch_scan_ai() -> void:
 			continue
 		if b.get("is_pass"):
 			continue
+		if dodge.is_reacted_ball(b):
+			continue
+		var v: Vector3 = b.linear_velocity
+		if v.length() < 8.0:
+			continue
+		# So conta bola que se aproxima do corpo; bola se afastando nao e ameaca.
+		var to_body: Vector3 = (global_position + Vector3(0.0, 1.0, 0.0)) - b.global_position
+		if to_body.dot(v) <= 0.0:
+			continue
 		var t := _ball_threat_time(b)
-		if t > 0.0 and t < threat_t:
+		# Abaixo de 0.10 s nao ha reacao plausivel; ignora e olha a proxima.
+		if t >= 0.10 and t < threat_t:
 			threat_t = t
 			threat_ball = b
 	if threat_ball == null:
 		return
-	# Reflexo humano tem limite: abaixo de ~0.10 s nao ha reacao plausivel.
-	if threat_t < 0.10:
-		return
+	var facing := Vector3.ZERO
+	var nearest_enemy = game.get_nearest_enemy(self)
+	if nearest_enemy != null and is_instance_valid(nearest_enemy):
+		facing = nearest_enemy.global_position - global_position
+		facing.y = 0.0
+		if facing.length_squared() > 0.0001:
+			facing = facing.normalized()
 	# 2) Decide uma vez, do mais urgente para o menos urgente.
-	if threat_t <= PARRY_WINDOW and special_points >= PARRY_COST and parry_cd <= 0.0 and randf() < 0.55:
+	var predicted := _predict_ball_pos(threat_ball, threat_t)
+	var flat_to: Vector3 = threat_ball.global_position - global_position
+	flat_to.y = 0.0
+	var frontal: bool = facing.length_squared() < 0.01 or (flat_to.length_squared() > 0.0001 and flat_to.normalized().dot(facing) > -0.1)
+	var has_los: bool = _has_los_to_point(predicted)
+	dodge.mark_reacted(threat_ball)
+	if frontal and has_los and threat_t <= PARRY_WINDOW and special_points >= PARRY_COST and parry_cd <= 0.0 and randf() < 0.55:
 		if request_parry():
 			return
 	if threat_t <= CATCH_WINDOW and catch_cd <= 0.0 and randf() < _catch_skill:
@@ -1675,12 +1584,11 @@ func _try_catch_scan_ai() -> void:
 		var away := Vector3(global_position.x - closest.x, 0, global_position.z - closest.z)
 		if away.length_squared() > 0.0001:
 			away = away.normalized()
-		_ai_dodge_dir = (side + away * 0.4).normalized()
+		var d_dir := (side + away * 0.4).normalized()
 		if _mummy_ap != null:
-			_start_mummy_dash()
+			dodge.start_mummy(d_dir)
 		else:
-			_ai_dodge_timer = 0.24
-			_begin_dodge_visual(_ai_dodge_dir, 0.24)
+			dodge.begin_block(d_dir)
 
 func _update_marker() -> void:
 	if _marker_top:
@@ -1688,5 +1596,10 @@ func _update_marker() -> void:
 		_marker_top.position.y = 2.02 + sin(Time.get_ticks_msec() * 0.004) * 0.04
 	if _marker_floor:
 		_marker_floor.visible = is_human and alive
+
+
+func _exit_tree() -> void:
+	if dodge != null:
+		dodge.clear()
 
 

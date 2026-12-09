@@ -387,6 +387,8 @@ func launch(
 
 ## Tapa / Parry: inverte dono, direção e amplifica velocidade mantendo a bola letal.
 func deflect_parry(parrier: Node, new_vel: Vector3, bonus_damage: float = 8.0) -> void:
+	if _clash_active or _clash_pending:
+		return
 	_end_clash_for_operation("parry")
 	_clear_fx()
 	state = BallState.FLYING
@@ -1021,10 +1023,16 @@ func _end_clash_for_operation(reason: String) -> void:
 ## Limpa um estado de clash orfao (sem sessao no director). Garante que
 ## nenhuma bola fique congelada apos captura recusada ou reset parcial.
 func clash_force_clear() -> void:
+	var was_pending := _clash_pending
 	_clash_active = false
 	_clash_pending = false
 	_clash_session = null
 	_clash_partner = null
+	if was_pending:
+		# O provisional zerou a velocidade ao congelar; devolve o estado fisico.
+		linear_velocity = _clash_saved_velocity
+		angular_velocity = _clash_saved_angular
+		_frame_velocity = linear_velocity
 	freeze = _clash_prev_freeze
 	_clash_cooldown = 0.35
 
@@ -1499,7 +1507,7 @@ func _check_hits() -> void:
 				var cb = b.get("collider")
 				if not is_instance_valid(ca) or not is_instance_valid(cb):
 					return false
-				return sample.distance_squared_to(ca.global_position) < sample.distance_squared_to(cb.global_position)
+				return sample.distance_squared_to(ca.global_position + Vector3(0.0, 0.9, 0.0)) < sample.distance_squared_to(cb.global_position + Vector3(0.0, 0.9, 0.0))
 			)
 		for result in overlaps:
 			if _handle_player_hit(result.get("collider"), sample):
@@ -1528,10 +1536,16 @@ func _handle_player_hit(collider, pos: Vector3) -> bool:
 			if game != null and game.has_method("on_pass_received"):
 				# Se a recepcao for recusada (ex.: clash), a bola continua
 				# voando: nao confirma posse nem interrompe a varredura.
-				return bool(game.on_pass_received(collider, self))
+				if bool(game.on_pass_received(collider, self)):
+					return true
+				# Evita uma rajada de rejections do mesmo alvo no mesmo sweep.
+				_hit_history[collider.get_instance_id()] = 0.15
+				return false
 			return true
 		return false
 	if is_pass or not collider.is_inner():
+		return false
+	if collider.has_method("is_invulnerable") and bool(collider.is_invulnerable()):
 		return false
 	if game == null or not game.is_playing():
 		return false
@@ -1581,6 +1595,7 @@ func _clear_afterimages() -> void:
 
 func _clear_fx() -> void:
 	_clear_trail()
+	_clear_afterimages()
 	for n in _transient_rings:
 		if is_instance_valid(n):
 			n.queue_free()
@@ -1604,6 +1619,7 @@ func _exit_tree() -> void:
 		if is_instance_valid(n):
 			n.queue_free()
 	_transient_rings.clear()
+	_clear_afterimages()
 	if _fx != null and is_instance_valid(_fx):
 		_fx.queue_free()
 		_fx = null
