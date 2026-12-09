@@ -143,6 +143,13 @@ func parry_contact(p: Node, ball: Node, damage: float) -> HudEvent:
 	return push(HudEvent.Kind.PARRY_CONTACT, fields)
 
 
+func block_confirmed(p: Node, ball: Node, damage: float) -> HudEvent:
+	var fields := _base(HudEvent.Kind.BLOCK_CONFIRMED, p)
+	fields["ball_id"] = _ball_id(ball)
+	fields["amount"] = damage
+	return push(HudEvent.Kind.BLOCK_CONFIRMED, fields)
+
+
 # ---------------------------------------------------------------------------
 # Throw / pass
 # ---------------------------------------------------------------------------

@@ -98,6 +98,8 @@ var _mute_toggle: Button
 var _fullscreen_toggle: Button
 var _vsync_toggle: Button
 var _camera_toggle: Button
+var _distant_toggle: Button
+var _energy_toggle: Button
 var _resolution_option: OptionButton
 var _fps_option: OptionButton
 var _profile_option: OptionButton
@@ -402,20 +404,22 @@ func _build_game_tab(parent: ScrollContainer) -> void:
 		_apply_camera()
 	)
 	_shake_value = _slider_value_label(_shake_slider.get_parent(), _shake_slider.value, "%d%%")
-	var distant_toggle = _toggle_row(v, "Shake em KO/cadeia distantes", _distant_shake)
-	distant_toggle.toggled.connect(func(on: bool) -> void:
+	_distant_toggle = _toggle_row(v, "Shake em KO/cadeia distantes", _distant_shake)
+	_distant_toggle.toggled.connect(func(on: bool) -> void:
 		_distant_shake = on
 		_dirty = true
 		_apply_camera()
-		_update_toggle_text(distant_toggle, on)
+		_update_toggle_text(_distant_toggle, on)
 	)
-	var energy_toggle = _toggle_row(v, "Cadeia conserva energia", _energy_conservation)
-	energy_toggle.toggled.connect(func(on: bool) -> void:
+	_energy_toggle = _toggle_row(v, "Cadeia conserva energia", _energy_conservation)
+	_energy_toggle.toggled.connect(func(on: bool) -> void:
 		_energy_conservation = on
 		_dirty = true
 		_apply_camera()
-		_update_toggle_text(energy_toggle, on)
+		_update_toggle_text(_energy_toggle, on)
 	)
+	_update_toggle_text(_distant_toggle, _distant_shake)
+	_update_toggle_text(_energy_toggle, _energy_conservation)
 
 	v.add_child(_section("HUD"))
 	_hud_option = _option_row(v, "Tema da HUD", ["PANEL BREAK", "PRINT LEAGUE", "HYPER INK"], [_hud_theme_name(_hud_theme)])
@@ -1262,6 +1266,12 @@ func _update_all_controls() -> void:
 	if _vsync_toggle != null:
 		_vsync_toggle.set_pressed_no_signal(_vsync)
 		_update_toggle_text(_vsync_toggle, _vsync)
+	if _distant_toggle != null:
+		_distant_toggle.set_pressed_no_signal(_distant_shake)
+		_update_toggle_text(_distant_toggle, _distant_shake)
+	if _energy_toggle != null:
+		_energy_toggle.set_pressed_no_signal(_energy_conservation)
+		_update_toggle_text(_energy_toggle, _energy_conservation)
 	if _profile_option != null:
 		for i in range(_profile_option.item_count):
 			if _profile_option.get_item_text(i) == _camera_profile:
@@ -1625,6 +1635,8 @@ func _reset_defaults() -> void:
 	_camera_dynamic = true
 	_camera_profile = "ACTION"
 	_shake_scale = 1.0
+	_distant_shake = true
+	_energy_conservation = true
 	_hud_theme = "panel"
 	_filter_active_id = ""
 	_filter_focus_id = FilterCatalog.PRINT

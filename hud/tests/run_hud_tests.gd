@@ -368,6 +368,9 @@ func _test_events() -> void:
 	bus.parry_contact(p, ball, 30.0)
 	_check(String(ctrl.context_override.get("notice", "")) == "CONTATO CONFIRMADO", "event_parry_contact_confirmed", str(ctrl.context_override))
 	_check(String(ctrl.announce["sub"]).contains("REBATEU"), "event_parry_contact_sub", str(ctrl.announce["sub"]))
+	bus.block_confirmed(p, ball, 8.0)
+	_check(ctrl.announce["text"] == "BLOCK!", "event_block_text", str(ctrl.announce))
+	_check(String(ctrl.announce["sub"]).contains("8 HP"), "event_block_damage", str(ctrl.announce["sub"]))
 
 	bus.parry_attempted(p, false, "no_charge", 0, 0)
 	_check(ctrl.announce["text"] == "SEM MP!", "event_parry_no_charge_text", str(ctrl.announce))

@@ -115,7 +115,8 @@ static func _capture_pose_mesh(mesh: MeshInstance3D, bake_pose: bool = true) -> 
 		return null
 	if not bake_pose:
 		return mesh.mesh
-	if mesh.skin != null and mesh.get_skeleton() != null and mesh.has_method("bake_mesh_from_current_skeleton_pose"):
+	var skel := mesh.get_node_or_null(mesh.skeleton) if not mesh.skeleton.is_empty() else null
+	if mesh.skin != null and skel is Skeleton3D and (skel as Skeleton3D).get_bone_count() > 0 and mesh.skin.get_bind_count() > 0 and mesh.has_method("bake_mesh_from_current_skeleton_pose"):
 		var baked: ArrayMesh = mesh.bake_mesh_from_current_skeleton_pose()
 		if baked != null and baked.get_surface_count() > 0:
 			return baked

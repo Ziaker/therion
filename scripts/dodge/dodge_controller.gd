@@ -1,5 +1,6 @@
 class_name DodgeController
 extends RefCounted
+const Rules = preload("res://scripts/stats/stat_rules.gd")
 ## Sistema de esquiva autocontido do Therion.
 ##
 ## Dono: um Player (CharacterBody3D). Este arquivo não depende de nenhum outro
@@ -56,10 +57,31 @@ var react_cd := 0.0
 var reacted_ball_id := 0
 
 var _fx_nodes: Array[Node] = []
+## 0 none, 1 human, 2 AI block, 3 mummy. A mecanica pertence ao runtime de
+## atributos; este controlador guarda apenas apresentacao e compatibilidade.
+var _stats_owner := 0
 
 
 func setup(owner: CharacterBody3D) -> void:
 	player = owner
+
+
+func _stats():
+	if player == null or not is_instance_valid(player):
+		return null
+	return player.get("stats_runtime")
+
+
+func _stats_dodge():
+	var rt = _stats()
+	if rt == null or not rt.is_valid():
+		return null
+	return rt.dodge
+
+
+func _stats_playing() -> bool:
+	var g := _game()
+	return g != null and g.is_playing()
 
 
 func set_style(p_style: int) -> void:
@@ -82,6 +104,7 @@ func _game() -> Node:
 func tick(delta: float) -> void:
 	if player == null:
 		return
+	_reconcile_stats_owner()
 	if react_cd > 0.0:
 		react_cd = maxf(0.0, react_cd - delta)
 		if react_cd <= 0.0:
@@ -98,7 +121,30 @@ func tick(delta: float) -> void:
 		_update_mummy_dash(delta)
 
 
+func _reconcile_stats_owner() -> void:
+	var sd = _stats_dodge()
+	if sd == null:
+		return
+	match _stats_owner:
+		1:
+			if not human_active:
+				if sd.is_active():
+					sd.clear()
+				_stats_owner = 0
+		2:
+			if ai_timer <= 0.0:
+				if sd.is_active():
+					sd.clear()
+				_stats_owner = 0
+		3:
+			if not mummy_active:
+				if sd.is_active():
+					sd.clear()
+				_stats_owner = 0
+
+
 func reset() -> void:
+	_stats_owner = 0
 	_kill_tween(human_recover_tween)
 	human_recover_tween = null
 	_kill_tween(mummy_recover_tween)
@@ -156,6 +202,10 @@ func clear() -> void:
 
 
 func cancel_all(immediate: bool) -> void:
+	var sd = _stats_dodge()
+	if sd != null:
+		sd.clear()
+	_stats_owner = 0
 	_end_human_dodge(immediate)
 	_end_mummy_dash(immediate)
 	ai_timer = 0.0
@@ -178,18 +228,24 @@ func request_human(dir: Vector3) -> bool:
 	if flat.length_squared() < 0.01:
 		return false
 	flat = flat.normalized()
-	if human_active or human_cd > 0.0 or int(player.get("_throw_phase")) == 1:
-		human_buffer = BUFFER_TIME
-		human_buffer_dir = flat
+	var rt = _stats()
+	if rt == null:
+		return _request_human_legacy(flat)
+	var busy := int(player.get("_throw_phase")) == 1 or bool(player.call("is_knocked"))
+	if not rt.request_dodge(flat, player.is_on_floor(), true, busy,
+			int(player.get("role")) == 1):
+		if human_active or human_cd > 0.0:
+			human_buffer = BUFFER_TIME
+			human_buffer_dir = flat
 		return false
-
+	_stats_owner = 1
 	human_dir = flat
-	human_speed = BLOCK_DODGE_SPEED
+	human_speed = rt.dodge.movement_intent().length()
 	human_elapsed = 0.0
 	human_reappeared = false
 	human_lean = 0.0
 	human_active = true
-	human_cd = HUMAN_COOLDOWN
+	human_cd = 0.0
 
 	var vnode := visual_node()
 	if vnode != null:
@@ -201,6 +257,33 @@ func request_human(dir: Vector3) -> bool:
 	if vnode != null:
 		vnode.visible = false
 	if g.has_method("play_sfx"):
+		g.play_sfx("dodge")
+	return true
+
+
+func _request_human_legacy(flat: Vector3) -> bool:
+	if human_active or human_cd > 0.0 or int(player.get("_throw_phase")) == 1:
+		human_buffer = BUFFER_TIME
+		human_buffer_dir = flat
+		return false
+	human_dir = flat
+	human_speed = BLOCK_DODGE_SPEED
+	human_elapsed = 0.0
+	human_reappeared = false
+	human_lean = 0.0
+	human_active = true
+	human_cd = HUMAN_COOLDOWN
+	var vnode := visual_node()
+	if vnode != null:
+		_kill_tween(human_recover_tween)
+		human_recover_tween = null
+		vnode.rotation = Vector3.ZERO
+		vnode.scale = Vector3.ONE
+	_spawn_origin_fx(meshes(), human_dir, 0.48, 1.18)
+	if vnode != null:
+		vnode.visible = false
+	var g := _game()
+	if g != null and g.has_method("play_sfx"):
 		g.play_sfx("dodge")
 	return true
 
@@ -219,8 +302,27 @@ func _update_human_dodge(delta: float) -> void:
 	if not bool(player.get("alive")):
 		_end_human_dodge(true)
 		return
-	human_elapsed += delta
+	var sd = _stats_dodge()
 	var vnode := visual_node()
+	if sd != null:
+		if not sd.is_active():
+			# O runtime entrou em RECOVERY: a apresentacao termina e o jogador
+			# recupera o controle normal imediatamente.
+			human_active = false
+			human_speed = 0.0
+			human_cd = float(sd.snapshot().remaining)
+			_stats_owner = 0
+			if not human_reappeared:
+				human_reappeared = true
+				if vnode != null:
+					vnode.visible = true
+				_play_arrival_fx(meshes(), human_dir, 0.18, 0.80)
+			_end_human_dodge(false)
+			return
+		human_speed = sd.movement_intent().length()
+		human_elapsed += delta
+		return
+	human_elapsed += delta
 	if human_elapsed < BLOCK_DODGE_DURATION:
 		human_speed = maxf(0.0, human_speed * exp(-1.5 * delta))
 	else:
@@ -276,22 +378,50 @@ func begin_block(dir: Vector3) -> void:
 		return
 	var flat := Vector3(dir.x, 0.0, dir.z)
 	flat = flat.normalized() if flat.length_squared() > 0.0001 else Vector3.RIGHT
-	_spawn_origin_fx(meshes_arr, flat, 0.46, 1.15)
 	if not bool(player.get("is_human")) and player.get("_mummy_ap") == null:
-		ai_dir = flat
-		ai_speed = BLOCK_DODGE_SPEED
-		ai_elapsed = 0.0
-		ai_reappeared = false
-		ai_timer = 0.46
+		var rt = _stats()
+		if rt != null:
+			var busy := int(player.get("_throw_phase")) == 1 or bool(player.call("is_knocked"))
+			if not rt.request_dodge(flat, player.is_on_floor(), _stats_playing(), busy,
+					int(player.get("role")) == 1):
+				return
+			_stats_owner = 2
+			ai_dir = flat
+			ai_speed = rt.dodge.movement_intent().length()
+			ai_elapsed = 0.0
+			ai_reappeared = false
+			ai_timer = Rules.DODGE_DURATION
+		else:
+			ai_dir = flat
+			ai_speed = BLOCK_DODGE_SPEED
+			ai_elapsed = 0.0
+			ai_reappeared = false
+			ai_timer = 0.46
+		_spawn_origin_fx(meshes_arr, flat, 0.46, 1.15)
 		var block = player.get("block_mesh")
 		if block != null and is_instance_valid(block):
 			block.visible = false
 
 
 func _update_block_dodge(delta: float) -> void:
+	var block = player.get("block_mesh")
+	var sd = _stats_dodge()
+	if sd != null:
+		if not sd.is_active():
+			ai_timer = 0.0
+			ai_speed = 0.0
+			_stats_owner = 0
+			if not ai_reappeared:
+				ai_reappeared = true
+				if block != null and is_instance_valid(block):
+					block.visible = true
+				_play_arrival_fx(meshes(), ai_dir, 0.18, 0.80)
+			return
+		ai_elapsed += delta
+		ai_speed = sd.movement_intent().length()
+		return
 	ai_elapsed += delta
 	ai_timer = maxf(0.0, ai_timer - delta)
-	var block = player.get("block_mesh")
 	if ai_elapsed < BLOCK_DODGE_DURATION:
 		ai_speed = maxf(0.0, ai_speed * exp(-1.5 * delta))
 	else:
@@ -331,25 +461,26 @@ func start_mummy(preferred: Vector3 = Vector3.ZERO) -> void:
 		return
 	if not bool(player.get("alive")) or mummy_active:
 		return
-	var cam: Camera3D = player.get_viewport().get_camera_3d()
-	var cam_right := Vector3.RIGHT
-	if cam != null:
-		cam_right = cam.global_basis.x
-	cam_right.y = 0.0
-	cam_right = cam_right.normalized() if cam_right.length_squared() >= 0.001 else Vector3.RIGHT
-
 	var pref := Vector3(preferred.x, 0.0, preferred.z)
 	if pref.length_squared() < 0.001:
-		pref = -cam_right
-	var dir := cam_right if pref.dot(cam_right) >= 0.0 else -cam_right
+		pref = Vector3(0.0, 0.0, 1.0) if int(player.get("team")) == 0 else Vector3(0.0, 0.0, -1.0)
+	var dir := pref.normalized()
 	var test := player.global_position + dir * 2.1
 	var home_x := 0.7 if int(player.get("team")) == 0 else -0.7
 	var crossed := (int(player.get("team")) == 0 and test.x < home_x) or (int(player.get("team")) == 1 and test.x > home_x)
 	if crossed:
 		dir = -dir
 
+	var rt = _stats()
+	if rt != null:
+		var busy := int(player.get("_throw_phase")) == 1 or bool(player.call("is_knocked"))
+		if not rt.request_dodge(dir, player.is_on_floor(), _stats_playing(), busy, false):
+			return
+		_stats_owner = 3
+		mummy_speed = rt.dodge.movement_intent().length()
+	else:
+		mummy_speed = 8.8
 	mummy_dir = dir
-	mummy_speed = 8.8
 	mummy_elapsed = 0.0
 	mummy_reappeared = false
 	mummy_lean = 0.0
@@ -374,8 +505,24 @@ func _update_mummy_dash(delta: float) -> void:
 		var block = player.get("block_mesh")
 		if block != null and is_instance_valid(block):
 			block.visible = true
-	mummy_elapsed += delta
 	var mummy = player.get("_mummy_model")
+	var sd = _stats_dodge()
+	if sd != null:
+		if not sd.is_active():
+			mummy_active = false
+			mummy_speed = 0.0
+			_stats_owner = 0
+			if not mummy_reappeared:
+				mummy_reappeared = true
+				if mummy != null and is_instance_valid(mummy):
+					mummy.visible = true
+				_play_arrival_fx(meshes(), mummy_dir, 0.18, 0.80)
+			_end_mummy_dash(false)
+			return
+		mummy_elapsed += delta
+		mummy_speed = sd.movement_intent().length()
+		return
+	mummy_elapsed += delta
 	if mummy_elapsed < BLOCK_DODGE_DURATION:
 		mummy_speed = maxf(0.0, mummy_speed * exp(-1.5 * delta))
 	else:
@@ -424,14 +571,7 @@ func _end_mummy_dash(immediate: bool) -> void:
 # i-frames
 # ============================================================
 func is_invulnerable() -> bool:
-	if player == null or not bool(player.get("alive")):
-		return false
-	if mummy_active and mummy_elapsed < IFRAME_TIME:
-		return true
-	if human_active and human_elapsed < IFRAME_TIME:
-		return true
-	if ai_timer > 0.0 and ai_elapsed < IFRAME_TIME:
-		return true
+	# Character Stats V1: a esquiva nao concede i-frames.
 	return false
 
 

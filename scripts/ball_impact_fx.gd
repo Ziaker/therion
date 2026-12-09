@@ -6,6 +6,7 @@ extends Node3D
 const RING_SHADER: Shader = preload("res://shaders/ball_shock_ring.gdshader")
 const DOT_SHADER: Shader = preload("res://shaders/ball_soft_dot.gdshader")
 const SMEAR_SHADER: Shader = preload("res://shaders/ball_smear.gdshader")
+const SKY_FX = preload("res://scripts/fx/sky_counter_fx.gd")
 
 const RING_FLOOR := 0
 const RING_CAMERA := 1
@@ -25,6 +26,12 @@ func bounce_floor(pos: Vector3, _normal: Vector3, speed: float) -> void:
 		_spawn_dust(pos, Vector3.UP, speed)
 	if speed >= 10.0:
 		_spawn_grains(pos, Vector3.UP, speed)
+
+
+## Quique autorizado do SKY COUNTER: coroa 3D + pressão + dust_puff real.
+## Chamado no contato real do piso, sem o descarte de 5 m da câmera.
+func sky_bounce(pos: Vector3, _normal: Vector3, _speed: float, exit_dir: Vector3) -> void:
+	SKY_FX.bounce_crown(get_parent(), pos, exit_dir)
 
 func bounce_wall(pos: Vector3, normal: Vector3, speed: float) -> void:
 	if speed >= 6.0:

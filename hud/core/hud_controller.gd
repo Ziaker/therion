@@ -546,6 +546,11 @@ func _on_event(event: HudEvent) -> void:
 			if _is_relevant(event):
 				_show_announce("PARRY!", "REBATEU · −1 CARGA")
 				_set_context_override("TAPA / PARRY", "REBATA!", "F · 1 carga", "CONTATO CONFIRMADO", 1.3)
+		HudEvent.Kind.BLOCK_CONFIRMED:
+			if _is_relevant(event):
+				var block_hp := maxi(0, int(round(float(event.amount))))
+				_show_announce("BLOCK!", "−%d HP · %s" % [block_hp, _display_name(event.team, event.index)])
+				_set_context_override("BLOQUEIO", "BLOQUE!", "DEF reduz o dano", "BLOQUEIO CONFIRMADO", 1.1)
 		HudEvent.Kind.THROW_PREPARED:
 			if _is_relevant(event):
 				_set_context_override("ARREMESSO", "PREPARANDO...", "MOUSE mira", "ARREMESSO PREPARADO", 0.35)

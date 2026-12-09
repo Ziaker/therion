@@ -12,9 +12,33 @@ const HudEventsScript = preload("res://hud/core/hud_event_bus.gd")
 const HudControllerScript = preload("res://hud/core/hud_controller.gd")
 const HudLabScene: PackedScene = preload("res://hud/lab/hud_lab.tscn")
 const ATMO_SCENE: PackedScene = preload("res://vfx/game_vfx/court_atmosphere.tscn")
+const GUARDIAN_SCENE: PackedScene = preload("res://assets/models/therion_arena_guardian.glb")
+const RockArena = preload("res://scripts/arena/rock_arena.gd")
 const DASH_SCENE: PackedScene = preload("res://vfx/game_vfx/dash_trail.tscn")
 const IMPACT_PUFF_SCENE: PackedScene = preload("res://vfx/game_vfx/impact_puff.tscn")
 const PowerClashDirectorScript = preload("res://scripts/fx/power_clash_director.gd")
+const SkyCounterFXScript = preload("res://scripts/fx/sky_counter_fx.gd")
+const StatsSystemScript = preload("res://scripts/stats/character_stats_system.gd")
+const StatsRules = preload("res://scripts/stats/stat_rules.gd")
+const StatsDefense = preload("res://scripts/stats/defensive_resolution.gd")
+const PROFILE_BALANCED = preload("res://data/character_stats/balanced.tres")
+const PROFILE_ARTILLERY = preload("res://data/character_stats/artillery.tres")
+const PROFILE_FORTRESS = preload("res://data/character_stats/fortress.tres")
+const PROFILE_ACROBAT = preload("res://data/character_stats/acrobat.tres")
+const PROFILE_DUELIST = preload("res://data/character_stats/duelist.tres")
+const PROFILE_GHOST = preload("res://data/character_stats/ghost.tres")
+const PROFILE_INTERCEPTOR = preload("res://data/character_stats/interceptor.tres")
+const PROFILE_TITAN = preload("res://data/character_stats/titan.tres")
+const STATS_PROFILES := {
+	"balanced": PROFILE_BALANCED,
+	"artillery": PROFILE_ARTILLERY,
+	"fortress": PROFILE_FORTRESS,
+	"acrobat": PROFILE_ACROBAT,
+	"duelist": PROFILE_DUELIST,
+	"ghost": PROFILE_GHOST,
+	"interceptor": PROFILE_INTERCEPTOR,
+	"titan": PROFILE_TITAN,
+}
 
 enum MatchState { MENU, PLAYING, PAUSED, RESULT }
 
@@ -64,6 +88,17 @@ var _hitstop_ticks := 0
 var _hitstop_nodes: Array = []
 var _capture_focus: Node3D = null
 
+# SKY COUNTER — aquisição centralizada de tempo (escala anterior preservada).
+var _slow_motion_active := false
+var _slow_motion_owner: Object = null
+var _slow_motion_saved_scale := 1.0
+var _slow_motion_saved_ticks := 60
+var _sky_shot_active := false
+var _sky_shot_owner: Object = null
+var _sky_shot_session := 0
+var _sky_shot_saved_ticks := 60
+var _sky_shot_deadline := 0
+
 var players: Array = []
 var inner_team: Array = [[], []]
 var outer_team: Array = [[], []]
@@ -71,6 +106,10 @@ var balls: Array = []
 var human: Node = null
 var power_clash_director: Node = null
 var _human_dash: Node3D = null
+## Character Stats V1: uma fachada por partida, um runtime por personagem.
+var character_stats = StatsSystemScript.new()
+## Overrides de ficha por nome de no (String -> Resource ou id). Vazio = balanced.
+var character_profile_overrides: Dictionary = {}
 
 var inner_spawns: Array = []
 var outer_spawns: Array = []
@@ -99,6 +138,7 @@ var legacy_hud_root: Control
 var hud_events: Node
 var hud_controller: Control
 var hud_lab: Node
+var stats_status_label: Label
 var name_labels: Array = [[], []]
 var hp_bars: Array = [[], []]
 var hp_texts: Array = [[], []]
@@ -153,7 +193,17 @@ func _ready() -> void:
 	_handle_cmdline.call_deferred()
 
 func _process(delta: float) -> void:
-	_update_camera(delta)
+	if _sky_shot_active and Time.get_ticks_msec() > _sky_shot_deadline:
+		release_sky_shot_boost()
+	var sky_cam := false
+	for p in players:
+		if is_instance_valid(p):
+			var sc = p.get("sky_counter")
+			if sc != null and bool(sc.call("is_camera_active")):
+				sky_cam = true
+				break
+	if not sky_cam:
+		_update_camera(delta)
 	if match_state == MatchState.PLAYING:
 		if _hitstop_ticks <= 0:
 			time_left -= delta
@@ -162,7 +212,14 @@ func _process(delta: float) -> void:
 				_end_by_time()
 		_update_time_label()
 		_update_ball_hint()
-		if human and human.is_human and human.alive and not _lock_aim:
+		var sky = human.get("sky_counter") if human != null and is_instance_valid(human) else null
+		if sky != null and bool(sky.call("is_air_lock")):
+			if not _lock_aim:
+				var sp := _mouse_height_point(1.05)
+				sky.call("set_aim_point", sp)
+			if reticle:
+				reticle.visible = false
+		elif human and human.is_human and human.alive and not _lock_aim:
 			var p := _mouse_court_point()
 			aim_point = p
 			if reticle:
@@ -179,6 +236,7 @@ func _process(delta: float) -> void:
 		if reticle:
 			reticle.visible = false
 
+	_update_stats_status_label()
 	if _announce_timer > 0.0:
 		_announce_timer -= delta
 		if announce_label:
@@ -219,7 +277,10 @@ func _end_hitstop() -> void:
 					node.angular_velocity = entry.get("ang", Vector3.ZERO)
 	_hitstop_nodes.clear()
 
-func _physics_process(_delta: float) -> void:
+func _physics_process(delta: float) -> void:
+	# Relogio autoritativo do Character Stats: roda antes do retorno de hitstop.
+	character_stats.advance_physics(_match_id, Engine.get_physics_frames(), delta,
+		match_state == MatchState.PLAYING, _hitstop_ticks > 0)
 	if _hitstop_ticks <= 0:
 		return
 	if match_state != MatchState.PLAYING:
@@ -244,6 +305,11 @@ func _unhandled_input(event: InputEvent) -> void:
 		var mb := event as InputEventMouseButton
 		if mb.pressed:
 			if mb.button_index == MOUSE_BUTTON_LEFT and match_state == MatchState.PLAYING and human and human.is_human:
+				var sky = human.get("sky_counter")
+				if sky != null and bool(sky.call("is_air_lock")):
+					human.request_sky_strike()
+					get_viewport().set_input_as_handled()
+					return
 				human.request_throw()
 				get_viewport().set_input_as_handled()
 			elif mb.button_index == MOUSE_BUTTON_RIGHT and match_state == MatchState.PLAYING and human and human.is_human:
@@ -344,6 +410,10 @@ func _unhandled_input(event: InputEvent) -> void:
 		elif k.keycode == KEY_E and match_state == MatchState.PLAYING and human and human.is_human:
 			human.request_special()
 			get_viewport().set_input_as_handled()
+		elif k.keycode == KEY_SPACE and match_state == MatchState.PLAYING and human and human.is_human:
+			if human.has_method("request_sky_jump") and human.request_sky_jump():
+				get_viewport().set_input_as_handled()
+				return
 		elif k.keycode == KEY_F and match_state == MatchState.PLAYING and human and human.is_human:
 			if human.request_parry():
 				_announce("TAPA PRONTO", 0.35)
@@ -368,6 +438,81 @@ func is_playing() -> bool:
 
 func is_clash_clock_running() -> bool:
 	return match_state == MatchState.PLAYING and _hitstop_ticks <= 0
+
+
+# ============================================================
+# SKY COUNTER — relógios reais
+# ============================================================
+func acquire_slow_motion(owner: Object, scale: float = 0.16, ticks: int = 360) -> bool:
+	if owner == null:
+		return false
+	if _slow_motion_active:
+		return _slow_motion_owner == owner
+	_slow_motion_saved_scale = Engine.time_scale
+	_slow_motion_saved_ticks = Engine.physics_ticks_per_second
+	_slow_motion_owner = owner
+	_slow_motion_active = true
+	Engine.time_scale = maxf(scale, 0.01)
+	Engine.physics_ticks_per_second = clampi(ticks, 60, 480)
+	return true
+
+
+func release_slow_motion(owner: Object) -> void:
+	if not _slow_motion_active or _slow_motion_owner != owner:
+		return
+	Engine.time_scale = _slow_motion_saved_scale
+	Engine.physics_ticks_per_second = _slow_motion_saved_ticks
+	_slow_motion_active = false
+	_slow_motion_owner = null
+
+
+func begin_sky_shot_boost(owner: Object, session: int, ticks: int = 240) -> bool:
+	if owner == null:
+		return false
+	if _sky_shot_active:
+		return _sky_shot_owner == owner and _sky_shot_session == session
+	_sky_shot_saved_ticks = Engine.physics_ticks_per_second
+	_sky_shot_owner = owner
+	_sky_shot_session = session
+	_sky_shot_active = true
+	Engine.physics_ticks_per_second = clampi(ticks, 60, 480)
+	_sky_shot_deadline = Time.get_ticks_msec() + 4000
+	return true
+
+
+func release_sky_shot_boost(owner: Object = null, session: int = 0) -> void:
+	if not _sky_shot_active:
+		return
+	if owner != null and owner != _sky_shot_owner:
+		return
+	if session != 0 and session != _sky_shot_session:
+		return
+	Engine.physics_ticks_per_second = _sky_shot_saved_ticks
+	_sky_shot_active = false
+	_sky_shot_owner = null
+	_sky_shot_session = 0
+
+
+func force_release_sky_time() -> void:
+	if _slow_motion_active:
+		Engine.time_scale = _slow_motion_saved_scale
+		Engine.physics_ticks_per_second = _slow_motion_saved_ticks
+		_slow_motion_active = false
+		_slow_motion_owner = null
+	if _sky_shot_active:
+		Engine.physics_ticks_per_second = _sky_shot_saved_ticks
+		_sky_shot_active = false
+		_sky_shot_owner = null
+		_sky_shot_session = 0
+
+
+func _cancel_sky_for_ball(ball: Node, reason: String) -> void:
+	for p in players:
+		if not is_instance_valid(p):
+			continue
+		var sky = p.get("sky_counter")
+		if sky != null and sky.has_method("on_ball_interfered"):
+			sky.call("on_ball_interfered", ball, reason)
 
 func get_power_clash_director() -> Node:
 	return power_clash_director
@@ -464,6 +609,7 @@ func _surface(size: Vector3, pos: Vector3, color: Color, parent: Node, roughness
 	mesh.material_override = mat
 	return mesh
 
+
 func _build_world() -> void:
 	var world := Node3D.new()
 	world.name = "CourtArena"
@@ -531,8 +677,9 @@ func _build_world() -> void:
 	for xx in [-2.4, 2.4]:
 		_box_mesh(Vector3(0.07, 0.015, 4.8), Vector3(xx, 0.025, 0), line_color, world)
 
-	# paredes blocadas COM colisão física real (bolas quicam nas paredes)
-	var wall_color := Color("#0f171c")
+	# Colisao invisivel das muralhas. A parede visivel e feita de rochas 3D em
+	# RockArena; a face da colisao continua exatamente onde era (bolas quicam
+	# antes de entrar nas pedras).
 	var wall_defs := [
 		[Vector3(FLOOR_HX * 2.0, 2.4, 0.5), Vector3(0, 0.7, FLOOR_HZ)],
 		[Vector3(FLOOR_HX * 2.0, 2.4, 0.5), Vector3(0, 0.7, -FLOOR_HZ)],
@@ -543,10 +690,6 @@ func _build_world() -> void:
 		var wsize: Vector3 = wd[0]
 		var wpos: Vector3 = wd[1]
 		wpos.y = wsize.y * 0.5
-		_surface(Vector3(wsize.x, wsize.y - 0.08, wsize.z), wpos - Vector3(0, 0.04, 0), wall_color, world)
-		# Inset color bands remain inside the physical wall envelope.
-		var cap_size := Vector3(wsize.x, 0.08, wsize.z)
-		_surface(cap_size, Vector3(wpos.x, wsize.y - 0.04, wpos.z), Color("#68757a"), world, 0.48)
 		var wb := StaticBody3D.new()
 		wb.collision_layer = 1
 		wb.collision_mask = 0
@@ -557,6 +700,41 @@ func _build_world() -> void:
 		wc.position = wpos
 		wb.add_child(wc)
 		world.add_child(wb)
+
+	_build_arena_guardians(world)
+	RockArena.build(world)
+
+
+## Sentinel statues behind both end walls. Decorative only: they sit outside
+## the playable floor and carry no collision.
+func _build_arena_guardians(world: Node3D) -> void:
+	var guardians := Node3D.new()
+	guardians.name = "ArenaGuardians"
+	world.add_child(guardians)
+	for team in range(2):
+		# Inner teams own +X (team 0) and -X (team 1); the support territory
+		# uses the opposite side, so the statues follow the court halves here.
+		var side := 1.0 if team == 0 else -1.0
+		var stone := Color("#63b8aa") if team == 0 else Color("#d4947c")
+		var center_x := side * (FLOOR_HX + 2.3)
+		# Plinth: the wall hides the base, so only the upper body reads in-game.
+		_surface(Vector3(4.4, 1.1, 3.0), Vector3(center_x, 0.55, 0.0), Color("#2f3a3e"), guardians, 0.94)
+		var statue: Node3D = GUARDIAN_SCENE.instantiate()
+		statue.name = "Guardian_%d" % team
+		statue.position = Vector3(center_x, 1.1, 0.0)
+		statue.rotation.y = PI if team == 0 else 0.0
+		statue.scale = Vector3.ONE * 5.5
+		var stone_mat := StandardMaterial3D.new()
+		stone_mat.albedo_color = stone
+		stone_mat.roughness = 0.92
+		stone_mat.metallic = 0.0
+		# A small emissive lift keeps the sentinel readable against the dark
+		# backdrop and through the print/CRT filters without becoming a lamp.
+		stone_mat.emission_enabled = true
+		stone_mat.emission = stone * 0.34
+		for mesh in statue.find_children("*", "MeshInstance3D", true, false):
+			(mesh as MeshInstance3D).material_override = stone_mat
+		guardians.add_child(statue)
 
 func _build_camera() -> void:
 	camera = Camera3D.new()
@@ -622,6 +800,63 @@ func _build_players() -> void:
 	human = inner_team[0][0]
 	_human_dash = DASH_SCENE.instantiate() as Node3D
 	_attach_human_dash(human)
+
+# ============================================================
+# Character Stats V1
+# ============================================================
+func _profile_for_player(p: Node) -> Resource:
+	if p == null:
+		return PROFILE_BALANCED
+	var override = character_profile_overrides.get(String(p.name), null)
+	if override is String or override is StringName:
+		return STATS_PROFILES.get(String(override), PROFILE_BALANCED)
+	if override is Resource:
+		return override
+	return PROFILE_BALANCED
+
+
+func set_character_profile(character_name: String, profile) -> void:
+	if profile == null:
+		character_profile_overrides.erase(character_name)
+	else:
+		character_profile_overrides[character_name] = profile
+
+
+func stats_snapshot_for(character_name: String) -> Dictionary:
+	return character_stats.snapshot(StringName(character_name))
+
+
+func apply_character_modifier(character_name: String, attribute: int, amount: int,
+		duration: float = StatsRules.MODIFIER_DURATION) -> bool:
+	var rt = character_stats.get_character(StringName(character_name))
+	if rt == null:
+		return false
+	var applied: bool = rt.apply_modifier(attribute, amount, duration)
+	if applied and hud_controller != null and hud_controller.has_method("refresh_now"):
+		hud_controller.refresh_now()
+	return applied
+
+
+func _finish_stats_lifecycle() -> void:
+	for p in players:
+		if is_instance_valid(p) and p.has_method("cancel_stats_dodge"):
+			p.cancel_stats_dodge()
+	character_stats.end_match()
+
+
+func _register_stats_for_match() -> bool:
+	character_stats.begin_match(_match_id)
+	for p in players:
+		if not is_instance_valid(p):
+			continue
+		var rt = character_stats.register_character(StringName(p.name), _profile_for_player(p))
+		if rt == null:
+			push_error("Ficha invalida ou ID duplicado: " + String(p.name))
+			character_stats.end_match()
+			return false
+		p.stats_runtime = rt
+	return true
+
 
 func _attach_human_dash(target: Node3D) -> void:
 	if _human_dash == null or not is_instance_valid(_human_dash) or target == null or not is_instance_valid(target):
@@ -907,6 +1142,8 @@ func show_menu() -> void:
 
 func _reset_all() -> void:
 	_cam_shake = 0.0
+	force_release_sky_time()
+	SkyCounterFXScript.clear_all(self)
 	_end_hitstop()
 	for t in range(2):
 		for i in range(3):
@@ -939,6 +1176,9 @@ func start_match() -> void:
 	get_tree().paused = false
 	_lock_aim = false
 	time_left = MATCH_TIME
+	if not _register_stats_for_match():
+		match_state = MatchState.MENU
+		return
 	_reset_all()
 	match_state = MatchState.PLAYING
 	if menu_root: menu_root.visible = false
@@ -974,6 +1214,7 @@ func _set_paused(value: bool) -> void:
 		if hud_controller and hud_controller.has_method("refresh_now"): hud_controller.refresh_now()
 
 func return_to_menu() -> void:
+	_finish_stats_lifecycle()
 	match_state = MatchState.MENU
 	get_tree().paused = false
 	show_menu()
@@ -1026,6 +1267,9 @@ func _switch_camera_focus() -> void:
 func on_inner_knocked_out(player: Node) -> void:
 	if match_state != MatchState.PLAYING:
 		return
+	var rt = character_stats.get_character(StringName(player.name))
+	if rt != null:
+		rt.mark_ko()
 	play_sfx("ko")
 	if player == human or (distant_camera_events and human != null and is_instance_valid(human) and player.global_position.distance_to(human.global_position) < 6.0):
 		on_camera_event("ko", 0.9, {"position": player.global_position})
@@ -1048,7 +1292,7 @@ func _ball_impact_impulse(incoming: Vector3, damage: float, victim: Node = null,
 	if strength <= 0.01:
 		return Vector3.ZERO
 	var dir := Vector3.ZERO
-	if horizontal.length_squared() > 0.01:
+	if horizontal.length_squared() > 0.36:
 		dir = horizontal.normalized()
 	elif victim != null and source != null and is_instance_valid(victim) and is_instance_valid(source):
 		dir = Vector3(victim.global_position.x - source.global_position.x, 0.0, victim.global_position.z - source.global_position.z)
@@ -1067,23 +1311,101 @@ func on_ball_hit(victim: Node, ball: Node, hit_pos: Vector3) -> void:
 		return
 	if victim.has_method("is_invulnerable") and bool(victim.is_invulnerable()):
 		return
+	var sky_prep := bool(ball.get("sky_prep_active"))
+	if sky_prep and victim.parry_timer <= 0.0 and victim.catch_timer <= 0.0:
+		return
+	var rt = character_stats.get_character(StringName(victim.name))
+	if rt == null:
+		if sky_prep:
+			_cancel_sky_for_ball(ball, "interfered")
+		_on_ball_hit_legacy(victim, ball, hit_pos)
+		return
+	var dodge_active: bool = victim.has_method("stat_dodge_active") and bool(victim.stat_dodge_active())
+	var parry_ok: bool = victim.parry_timer > 0.0 and not victim.has_ball and not dodge_active
+	var catch_ok: bool = victim.catch_timer > 0.0 and not victim.has_ball and not dodge_active
+	var pre_vel: Vector3 = ball.linear_velocity
+	var eligible: bool = ball.has_method("is_flying") and bool(ball.is_flying()) \
+		and not bool(ball.get("is_pass")) \
+		and ball.get("_clash_active") != true and ball.get("_clash_pending") != true \
+		and int(ball.team) != int(victim.team)
+	var result: Dictionary = character_stats.resolve_defense(StringName(victim.name),
+		pre_vel, float(ball.damage), eligible, parry_ok, catch_ok)
+	if sky_prep:
+		if int(result.outcome) == StatsDefense.Outcome.PARRY or int(result.outcome) == StatsDefense.Outcome.CATCH:
+			_cancel_sky_for_ball(ball, "interfered")
+		else:
+			return
+	match int(result.outcome):
+		StatsDefense.Outcome.PARRY:
+			victim.execute_parry(ball)
+			_update_hud()
+			_announce("PARRY!", 0.65)
+			_start_hitstop(12)
+		StatsDefense.Outcome.CATCH:
+			if victim.catch_ball(ball):
+				if _is_camera_near(victim):
+					on_camera_event("catch", 0.7, {"position": victim.global_position})
+				_update_hud()
+				_announce("CATCH! +1 ESPECIAL", 0.6)
+				_start_hitstop(12)
+			# Captura recusada: a bola continua no ar, sem dano ficticio.
+		StatsDefense.Outcome.BLOCK:
+			var block_damage: float = float(result.damage)
+			var block_impulse: Vector3 = StatsDefense.knockback_vector(pre_vel, float(result.knockback_mult))
+			if ball.has_method("block_off_hit"):
+				ball.block_off_hit(hit_pos, pre_vel, victim)
+			if victim.has_method("apply_knockback") and block_impulse.length_squared() > 0.01:
+				victim.apply_knockback(block_impulse, {}, block_damage, pre_vel.length())
+			victim.take_damage(block_damage, ball.thrown_by, ball, block_impulse)
+			if hud_events and hud_events.has_method("block_confirmed"):
+				hud_events.block_confirmed(victim, ball, block_damage)
+			if _is_camera_near(victim):
+				on_camera_event("block", 0.8, {"position": hit_pos})
+			_update_hud()
+			play_sfx("parry")
+			if victim.alive:
+				_announce("BLOCK! -%d HP" % int(block_damage), 0.6)
+			if match_state == MatchState.PLAYING:
+				_start_hitstop(10)
+		StatsDefense.Outcome.HIT:
+			var dmg: float = float(result.damage)
+			var impulse: Vector3 = StatsDefense.knockback_vector(pre_vel, float(result.knockback_mult))
+			ball.bounce_off_hit(hit_pos, pre_vel, victim)
+			if victim.has_method("apply_knockback") and impulse.length_squared() > 0.01:
+				victim.apply_knockback(impulse, {}, dmg, pre_vel.length())
+			victim.take_damage(dmg, ball.thrown_by, ball, impulse)
+			if _is_camera_near(victim):
+				on_camera_event("hit", clampf(pre_vel.length() / 28.0, 0.4, 1.3), {"position": hit_pos})
+			_update_hud()
+			play_sfx("hit")
+			if victim.alive:
+				_announce("-%d HP" % int(dmg), 0.5)
+			if match_state == MatchState.PLAYING:
+				_start_hitstop(12)
+		_:
+			pass
+
+
+func _is_camera_near(victim: Node) -> bool:
+	return victim == human or (distant_camera_events and human != null and is_instance_valid(human)
+		and victim.global_position.distance_to(human.global_position) < 6.0)
+
+
+func _on_ball_hit_legacy(victim: Node, ball: Node, hit_pos: Vector3) -> void:
 	if victim.parry_timer > 0.0 and not victim.has_ball:
 		victim.execute_parry(ball)
-		if victim == human or (distant_camera_events and human != null and is_instance_valid(human) and victim.global_position.distance_to(human.global_position) < 6.0):
-			on_camera_event("parry", 1.0, {"position": victim.global_position})
 		_update_hud()
 		_announce("PARRY!", 0.65)
 		_start_hitstop(12)
 		return
 	if victim.catch_timer > 0.0 and not victim.has_ball:
 		if victim.catch_ball(ball):
-			if victim == human or (distant_camera_events and human != null and is_instance_valid(human) and victim.global_position.distance_to(human.global_position) < 6.0):
+			if _is_camera_near(victim):
 				on_camera_event("catch", 0.7, {"position": victim.global_position})
 			_update_hud()
 			_announce("CATCH! +1 ESPECIAL", 0.6)
 			_start_hitstop(12)
 			return
-		# Captura recusada (ex.: clash): a tentativa nao vira dano.
 		return
 	var hit_vel: Vector3 = ball.linear_velocity
 	var dmg: float = ball.damage
@@ -1092,7 +1414,7 @@ func on_ball_hit(victim: Node, ball: Node, hit_pos: Vector3) -> void:
 	if victim.has_method("apply_knockback") and impulse.length_squared() > 0.01:
 		victim.apply_knockback(impulse, {}, dmg, hit_vel.length())
 	victim.take_damage(dmg, ball.thrown_by, ball, impulse)
-	if victim == human or (distant_camera_events and human != null and is_instance_valid(human) and victim.global_position.distance_to(human.global_position) < 6.0):
+	if _is_camera_near(victim):
 		on_camera_event("hit", clampf(hit_vel.length() / 28.0, 0.4, 1.3), {"position": hit_pos})
 	_update_hud()
 	play_sfx("hit")
@@ -1122,6 +1444,10 @@ func try_special(player: Node) -> void:
 	if match_state != MatchState.PLAYING:
 		return
 	if player == null or not is_instance_valid(player) or not player.alive:
+		return
+	if player.has_method("is_knocked") and bool(player.call("is_knocked")):
+		return
+	if player.has_method("stat_dodge_active") and bool(player.stat_dodge_active()):
 		return
 	if not player.is_inner() or player.special_points < 4 or not player.has_ball:
 		return
@@ -1206,8 +1532,11 @@ func _end_match(winner_team: int, reason: String) -> void:
 	# Primeiro devolve o estado congelado do hitstop; depois libera o clash.
 	# A ordem inversa re-freezava bolas que o clash acabou de soltar.
 	_end_hitstop()
+	force_release_sky_time()
+	SkyCounterFXScript.clear_all(self)
 	if power_clash_director != null and power_clash_director.has_method("end_all"):
 		power_clash_director.end_all("match_end")
+	_finish_stats_lifecycle()
 	get_tree().paused = false
 	for _t in [0, 1]:
 		for _p in inner_team[_t]:
@@ -1344,6 +1673,25 @@ func _mouse_court_point() -> Vector3:
 	p.z = clampf(p.z, -COURT_HZ + 0.8, COURT_HZ - 0.8)
 	p.y = 0.0
 	_last_aim = p
+	return p
+
+
+func _mouse_height_point(height: float) -> Vector3:
+	var mp := get_viewport().get_mouse_position()
+	var aim_cam: Camera3D = camera
+	if aim_cam == null:
+		return Vector3(_last_aim.x, height, _last_aim.z)
+	var from := aim_cam.project_ray_origin(mp)
+	var dir := aim_cam.project_ray_normal(mp)
+	var plane := Plane(Vector3.UP, height)
+	var hit = plane.intersects_ray(from, dir)
+	if hit == null:
+		return Vector3(_last_aim.x, height, _last_aim.z)
+	var p: Vector3 = hit
+	p.x = clampf(p.x, -COURT_HX + 0.8, COURT_HX - 0.8)
+	p.z = clampf(p.z, -COURT_HZ + 0.8, COURT_HZ - 0.8)
+	p.y = height
+	_last_aim = Vector3(p.x, 0.0, p.z)
 	return p
 
 # ============================================================
@@ -1555,6 +1903,15 @@ func _build_hud_engine() -> void:
 	hud_controller.game = self
 	hud_root.add_child(hud_controller)
 	hud_controller.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	stats_status_label = _label("", 12, CREAM, HORIZONTAL_ALIGNMENT_LEFT, body_font)
+	stats_status_label.name = "StatsStatus"
+	stats_status_label.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_LEFT)
+	stats_status_label.offset_left = 20
+	stats_status_label.offset_top = -178
+	stats_status_label.offset_right = 560
+	stats_status_label.offset_bottom = -154
+	stats_status_label.visible = false
+	hud_root.add_child(stats_status_label)
 
 
 func _toggle_hud_lab() -> void:
@@ -1687,14 +2044,38 @@ func _make_team_box(team: int, title: String, color: Color) -> VBoxContainer:
 		bar.add_theme_stylebox_override("background", _style(Color("#202c34"), PANEL_LINE, 1, 2))
 		bar.add_theme_stylebox_override("fill", _style(TEAL if team == 0 else TERRA, TEAL if team == 0 else TERRA, 0, 2))
 		row.add_child(bar)
-		var ht := _label("100", 11, TEXT, HORIZONTAL_ALIGNMENT_RIGHT, body_font)
-		ht.custom_minimum_size = Vector2(32, 0)
+		var ht := _label("100/100", 11, TEXT, HORIZONTAL_ALIGNMENT_RIGHT, body_font)
+		ht.custom_minimum_size = Vector2(54, 0)
 		row.add_child(ht)
 		v.add_child(row)
 		name_labels[team].append(nl)
 		hp_bars[team].append(bar)
 		hp_texts[team].append(ht)
 	return v
+
+func _update_stats_status_label() -> void:
+	if stats_status_label == null:
+		return
+	if match_state != MatchState.PLAYING or human == null or not is_instance_valid(human):
+		stats_status_label.visible = false
+		return
+	var rt = character_stats.get_character(StringName(human.name))
+	if rt == null or not rt.is_valid():
+		stats_status_label.visible = false
+		return
+	var parts: Array[String] = []
+	for m in rt.modifiers.snapshot():
+		var nm := String(m.get("name", "?"))
+		nm = nm.substr(0, mini(3, nm.length())).to_upper()
+		parts.append("%s%+d %.1fs" % [nm, int(m.get("stage", 0)), float(m.get("remaining", 0.0))])
+	var dodge: Dictionary = rt.dodge.snapshot()
+	if bool(dodge.get("active", false)):
+		parts.append("DODGE")
+	elif int(dodge.get("state", 0)) == 2:
+		parts.append("DODGE REC %.1fs" % float(dodge.get("remaining", 0.0)))
+	stats_status_label.text = " · ".join(parts)
+	stats_status_label.visible = not parts.is_empty()
+
 
 func _update_hud() -> void:
 	if timer_label == null:
@@ -1703,8 +2084,10 @@ func _update_hud() -> void:
 		for i in range(3):
 			var p = inner_team[t][i]
 			var alive: bool = p.alive
+			var max_hp: float = p.stat_max_hp() if p.has_method("stat_max_hp") else 100.0
+			hp_bars[t][i].max_value = max_hp
 			hp_bars[t][i].value = p.hp if alive else 0
-			hp_texts[t][i].text = str(int(p.hp)) if alive else "KO"
+			hp_texts[t][i].text = "%d/%d" % [int(p.hp), int(max_hp)] if alive else "KO"
 			var prefix := "▶ " if t == 0 and p == human else "  "
 			name_labels[t][i].text = prefix + (("INTERNO %d" if t == 0 else "RIVAL %d") % (i + 1))
 			name_labels[t][i].add_theme_color_override("font_color",
@@ -2632,6 +3015,12 @@ func _handle_cmdline() -> void:
 		await get_tree().create_timer(2.4).timeout
 		await _capture("game_2")
 		await get_tree().create_timer(0.2).timeout
+		get_tree().quit()
+		return
+	if args.has("--guardian-demo"):
+		_autoplay = true
+		start_match()
+		await get_tree().create_timer(16.0).timeout
 		get_tree().quit()
 		return
 	if args.has("--capture-mummy"):

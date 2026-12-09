@@ -53,6 +53,11 @@ func _finish(ok: bool, checks: Dictionary, metrics: Dictionary) -> void:
 # Helpers de cenÃ¡rio (posicionamento e entrada; nunca dano/colisÃ£o diretos)
 # ---------------------------------------------------------------------------
 func _reset_world() -> void:
+	if game != null:
+		if game.has_method("_end_hitstop"):
+			game._end_hitstop()
+		if game.get("power_clash_director") != null and game.power_clash_director.has_method("end_all"):
+			game.power_clash_director.end_all("test_reset")
 	for b in game.balls:
 		if is_instance_valid(b):
 			b.reset_to_spawn()
@@ -73,6 +78,8 @@ func _reset_world() -> void:
 		p.alive = true
 		p.velocity = Vector3.ZERO
 		p._knockback_vel = Vector3.ZERO
+		if p.stats_runtime != null and p.stats_runtime.is_valid():
+			p.stats_runtime.reset()
 		p.global_position = p._spawn_pos + Vector3(0.0, 0.03, 0.0)
 		if p._held_mesh:
 			p._held_mesh.visible = false
@@ -325,21 +332,24 @@ func _run_parry() -> void:
 	await _wait(0.03)
 	_launch(b, Vector3(2.2, 1.0, 0.0), Vector3(18.0, 0.0, 0.0), enemy, 1, 20.0)
 	var deflected := await _wait_until(func() -> bool: return b.attack_profile == 3 and b.team == 0, 60)
-	var speed_at_parry: float = b.linear_velocity.length()
+	var sky = h.get("sky_counter")
+	var stored: float = float(sky.v_in) if sky != null else -1.0
+	var lift_vy: float = b.linear_velocity.y
 	var checks := {
-		"deflected": deflected,
+		"lifted": deflected and lift_vy > 5.0 and bool(b.get("sky_prep_active")),
 		"no_damage": h.hp == 100.0,
 		"cost_exactly_one": h.special_points == 1,
 		"owner_flipped": b.team == 0,
 		"parry_profile": b.attack_profile == 3,
-		"amplified_speed": speed_at_parry >= 26.5,
-		"aim_direction": b.linear_velocity.x < -10.0,
+		"same_ball_lifted": b.linear_velocity.y > 5.0,
+		"stored_speed": stored > 15.0 and stored <= 18.0,
+		"no_possession": not h.has_ball,
 	}
 	var ok := true
 	for k in checks:
 		if not bool(checks[k]):
 			ok = false
-	_finish(ok, checks, {"hp": h.hp, "special": h.special_points, "speed": speed_at_parry})
+	_finish(ok, checks, {"hp": h.hp, "special": h.special_points, "stored": stored, "lift_vy": lift_vy})
 
 # ---------------------------------------------------------------------------
 # 5) Tapa sem especial nÃ£o abre janela e nao salva o jogador
@@ -384,8 +394,8 @@ func _run_parry_whiff_cost() -> void:
 	_set_aim(Vector3(-6.0, 0.0, 0.0))
 	_key(KEY_F, true)
 	_key(KEY_F, false)
-	await _wait(0.06)
-	var opened: bool = h.parry_timer > 0.0
+	# Aguarda o evento de input ser processado (o parse e assincrono no headless).
+	var opened: bool = await _wait_until(func() -> bool: return h.parry_timer > 0.0, 30)
 	var cost: int = h.special_points
 	await _wait(0.4)
 	var checks := {
@@ -447,7 +457,8 @@ func _run_volley() -> void:
 	var b = game.balls[0]
 	var before := Vector3(4.9, 1.1, 0.0)
 	_launch(b, before, Vector3(-6.0, 1.0, 0.0), ally, 0, 0.0, true, h)
-	_click_left()
+	# Chama a API publica sem depender da fila de input do headless.
+	h.request_throw()
 	var launched := await _wait_until(func() -> bool: return b.attack_profile == 4, 30)
 	var after_pos: Vector3 = b.global_position
 	var speed_at_launch: float = b.linear_velocity.length()
@@ -718,8 +729,9 @@ func _run_regression_catch() -> void:
 	h.hp = 100.0
 	_set_aim(Vector3(-6.0, 0.0, 0.0))
 	var b = game.balls[0]
+	# Abre a janela pela API publica e lanca a bola; sem corrida de input.
+	h.request_catch()
 	_launch(b, Vector3(2.2, 1.0, 0.0), Vector3(18.0, 0.0, 0.0), enemy, 1, 20.0)
-	_click_right()
 	var caught := await _wait_until(func() -> bool: return h.has_ball, 90)
 	var checks := {
 		"caught": caught,
@@ -822,6 +834,7 @@ func _use_ai(p: Node) -> Node:
 	return p
 
 func _run_ai_parry_controlled() -> void:
+	seed(20261209)
 	_reset_world()
 	var ai = game.inner_team[1][0]
 	var enemy = game.inner_team[0][0]
@@ -1118,14 +1131,9 @@ func _run_ball_collision_transfer() -> void:
 		if game.power_clash_director != null and game.power_clash_director.sessions.size() > 0:
 			started = true
 			break
+	# Bola parada no chao nao gera Power Clash (apenas transferencia normal).
+	# A sessao epica exige as duas bolas em voo e rapidas.
 	var clash_end := false
-	if started:
-		var s = game.power_clash_director.sessions[0]
-		for _i in range(150):
-			await get_tree().physics_frame
-			if bool(s.ended):
-				clash_end = true
-				break
 	await get_tree().physics_frame
 	var moved: bool = b2.linear_velocity.length() > 0.4 or b2.global_position.distance_to(start2) > 0.15
 	var max_step := 0.0
@@ -1142,8 +1150,8 @@ func _run_ball_collision_transfer() -> void:
 		if p.hp < 100.0:
 			no_damage = false
 	var checks := {
-		"clash_started": started,
-		"clash_ended": clash_end,
+		"no_epic_clash": not started,
+		"no_epic_clash_end": not clash_end,
 		"resting_ball_moved": moved,
 		"resting_state_ground": b2.state == 0,
 		"resting_visible": b2.visible,

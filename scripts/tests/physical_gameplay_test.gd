@@ -400,15 +400,20 @@ func _scenario_parry() -> void:
 
 	await _wait_no_hitstop()
 	await _wait_phys(2)
+	var sky = parrier.get("sky_counter")
 	var checks := {
 		"parry_window_opened": requested and opened,
 		"no_damage": parrier.hp == hp0,
 		"mp_spent_one": parrier.special_points == sp0 - 1,
 		"ball_team_flipped": b.team == parrier.team,
 		"ball_profile_parry": b.attack_profile == PROF_PARRY,
-		"velocity_away": b.linear_velocity.x < -1.0,
+		"same_ball_lifted": b.linear_velocity.y > 5.0 and bool(b.get("sky_prep_active")),
+		"stored_speed": sky != null and float(sky.v_in) > 18.0 and float(sky.v_in) <= 22.0,
+		"no_possession": not parrier.has_ball,
 	}
-	var ok: bool = requested and opened and parrier.hp == hp0 and parrier.special_points == sp0 - 1 and b.team == parrier.team and b.attack_profile == PROF_PARRY and b.linear_velocity.x < -1.0
+	var ok: bool = requested and opened and parrier.hp == hp0 and parrier.special_points == sp0 - 1 \
+		and b.team == parrier.team and b.attack_profile == PROF_PARRY \
+		and b.linear_velocity.y > 5.0 and bool(b.get("sky_prep_active")) and not parrier.has_ball
 	_record(scenario, ok, checks, {
 		"hp": parrier.hp,
 		"special_before": sp0,
@@ -416,7 +421,7 @@ func _scenario_parry() -> void:
 		"ball_team": int(b.team),
 		"ball_profile": _profile_name(b.attack_profile),
 		"ball_vel": _fmt_v(b.linear_velocity),
-		"speed": b.linear_velocity.length(),
+		"stored_speed": float(sky.v_in) if sky != null else -1.0,
 		"request_tick": request_tick,
 		"parry_tick": parry_tick,
 	})
@@ -1738,11 +1743,12 @@ func _scenario_volley_accuracy() -> void:
 	b.is_pass = false
 	b.damage = 20.0
 	b.global_position = Vector3(4.6, 2.3, 0.0)
-	b.linear_velocity = Vector3(-2.0, 0.0, 0.0)
+	b.linear_velocity = Vector3(-20.0, 0.0, 0.0)
 	var target: Vector3 = enemy.global_position + Vector3(0.0, 1.0, 0.0)
 	main.aim_point = target
 	h.aim_target = target
 	var launched: bool = h._try_volley()
+	var launch_speed: float = b.linear_velocity.length()
 	var min_d := 999.0
 	var closest_tick := -1
 	for i in range(60):
@@ -1757,9 +1763,10 @@ func _scenario_volley_accuracy() -> void:
 		"volley_launched": launched,
 		"reaches_target": min_d < 1.2,
 		"fast_arrival": closest_tick >= 0 and closest_tick < 40,
+		"double_incoming_speed": launch_speed >= 38.0 and launch_speed <= 50.0,
 	}
 	var ok: bool = checks.values().all(func(v): return v == true)
-	_record(scenario, ok, checks, {"min_distance": min_d, "closest_tick": closest_tick, "profile": int(b.attack_profile)})
+	_record(scenario, ok, checks, {"min_distance": min_d, "closest_tick": closest_tick, "profile": int(b.attack_profile), "launch_speed": launch_speed})
 
 func _scenario_parry_accuracy() -> void:
 	var scenario := "parry_accuracy"
@@ -1775,6 +1782,7 @@ func _scenario_parry_accuracy() -> void:
 	h.held_ball = null
 	h.special_points = 1
 	h.parry_timer = 0.24
+	h.parry_cd = 0.0
 	var b = main.balls[0]
 	b.reset_to_spawn()
 	b.state = BALL_FLYING
@@ -1786,23 +1794,34 @@ func _scenario_parry_accuracy() -> void:
 	main.aim_point = enemy.global_position + Vector3(0.0, 1.0, 0.0)
 	h.aim_target = main.aim_point
 	main.on_ball_hit(h, b, b.global_position)
+	var sky = h.get("sky_counter")
 	var profile_at_parry: int = int(b.attack_profile)
 	var team_at_parry: int = int(b.team)
+	var stored: float = float(sky.v_in) if sky != null else -1.0
+	var lift_vy: float = b.linear_velocity.y
+	var lift_vx: float = b.linear_velocity.x
 	await _wait_no_hitstop()
-	var target: Vector3 = enemy.global_position + Vector3(0.0, 1.0, 0.0)
-	var min_d := 999.0
-	for _i in range(80):
+	var peak_y: float = b.global_position.y
+	for _i in range(40):
 		await physics_frame
-		min_d = minf(min_d, b.global_position.distance_to(target))
-		if b.state == BALL_GROUND:
-			break
+		peak_y = maxf(peak_y, b.global_position.y)
 	var checks := {
 		"parried": profile_at_parry == 3,
 		"team_flipped": team_at_parry == 0,
-		"reaches_target": min_d < 1.2,
+		"same_ball_lifted": lift_vy > 5.0,
+		"stored_incoming_speed": absf(stored - 18.0) <= 0.35,
+		"no_horizontal_return": lift_vx > -2.0,
+		"ball_rises": peak_y > 2.2,
+		"no_damage": h.hp == 100.0,
 	}
 	var ok: bool = checks.values().all(func(v): return v == true)
-	_record(scenario, ok, checks, {"min_distance": min_d, "profile_at_parry": profile_at_parry, "team_at_parry": team_at_parry})
+	_record(scenario, ok, checks, {
+		"min_distance": peak_y,
+		"profile_at_parry": profile_at_parry,
+		"team_at_parry": team_at_parry,
+		"stored": stored,
+		"lift_vy": lift_vy,
+	})
 
 func _scenario_pass_cancels_windup() -> void:
 	var scenario := "pass_cancels_windup"
@@ -2237,7 +2256,7 @@ func _scenario_knockback_chain() -> void:
 	for p in [a, b, c]:
 		p.set_physics_process(true)
 		_neutralize_inner(p)
-	a.apply_knockback(Vector3(14.0, 0.0, 0.0))
+	a.apply_knockback(Vector3(14.0, 0.0, 0.0), {}, 20.0)
 	var b_peak := 0.0
 	var c_peak := 0.0
 	for _i in range(30):
@@ -2255,9 +2274,11 @@ func _scenario_knockback_chain() -> void:
 		"c_received_chain": c_peak > 0.0,
 		"b_moved": b.global_position.x > 3.7,
 		"chain_not_repeated": b_after <= b_peak + 0.5,
+		"b_ally_damage_quarter": b.hp <= 95.5 and b.hp >= 94.0,
+		"c_ally_damage_chain": c.hp < 100.0,
 	}
 	var ok: bool = checks.values().all(func(v): return v == true)
-	_record(scenario, ok, checks, {"b_peak": b_peak, "c_peak": c_peak, "b_after": b_after})
+	_record(scenario, ok, checks, {"b_peak": b_peak, "c_peak": c_peak, "b_after": b_after, "b_hp": b.hp, "c_hp": c.hp})
 
 func _scenario_ko_blast() -> void:
 	var scenario := "ko_blast"

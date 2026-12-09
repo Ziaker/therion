@@ -27,6 +27,7 @@ enum Kind {
 	CONTROL_CHANGED,
 	CLASH_STARTED,
 	CLASH_ENDED,
+	BLOCK_CONFIRMED,
 }
 
 var kind: int = -1
@@ -81,6 +82,7 @@ static func kind_to_string(p_kind: int) -> String:
 		Kind.CONTROL_CHANGED: return "CONTROL_CHANGED"
 		Kind.CLASH_STARTED: return "CLASH_STARTED"
 		Kind.CLASH_ENDED: return "CLASH_ENDED"
+		Kind.BLOCK_CONFIRMED: return "BLOCK_CONFIRMED"
 	return "UNKNOWN"
 
 

@@ -32,12 +32,20 @@ func _run() -> void:
 	for p in main.players:
 		if is_instance_valid(p):
 			p.set_physics_process(false)
-			p.global_position = Vector3(0.0, 0.03, 0.0)
+			p.collision_layer = 0
+			p.global_position = Vector3(0.0, 0.03, -12.0)
 			p.has_ball = false
 	ball = main.balls[0]
+	for i in range(1, main.balls.size()):
+		var other = main.balls[i]
+		if is_instance_valid(other):
+			other.collision_layer = 0
+			other.collision_mask = 0
+			other.global_position = Vector3(0.0, 6.0, -12.0)
 	await _measure_gravity()
 	await _measure_damping()
 	await _measure_bounce()
+	await _measure_bounce_high()
 	await _measure_ccd_90()
 	print("CALIB done")
 	quit(0)
@@ -156,6 +164,43 @@ func _measure_bounce() -> void:
 
 func sprivate_bounce(prev_y: float, y: float) -> bool:
 	return prev_y > 0.29 and y <= 0.29
+
+
+func _measure_bounce_high() -> void:
+	for hz in [60, 120, 240, 360]:
+		Engine.physics_ticks_per_second = hz
+		await physics_frame
+		await _bounce_high_once(hz)
+	Engine.physics_ticks_per_second = 60
+
+
+func _bounce_high_once(hz: int) -> void:
+	# ângulo típico do voleio: 90 m/s, ~30° abaixo da horizontal.
+	_fresh(Vector3(-8.0, 5.5, 0.0), Vector3(78.0, -45.0, 0.0))
+	var prev_y: float = ball.global_position.y
+	var prev_vy: float = ball.linear_velocity.y
+	var prev_vx: float = ball.linear_velocity.x
+	var found := false
+	var t := 0.0
+	for i in range(int(60 * 1.2)):
+		await physics_frame
+		t += 1.0 / float(Engine.physics_ticks_per_second)
+		var y: float = ball.global_position.y
+		var vy: float = ball.linear_velocity.y
+		var vx: float = ball.linear_velocity.x
+		if prev_vy < -0.5 and vy > 0.5:
+			print("CALIB high_bounce hz=%d i=%d t=%.4f y=%.4f prev_vy=%.4f vy=%.4f e=%.4f prev_vx=%.4f vx=%.4f keep=%.4f pos=(%.3f,%.3f,%.3f)" % [
+				hz, i, t, y, prev_vy, vy, absf(vy) / maxf(absf(prev_vy), 0.0001),
+				prev_vx, vx, vx / maxf(prev_vx, 0.0001),
+				ball.global_position.x, ball.global_position.y, ball.global_position.z
+			])
+			found = true
+			break
+		prev_y = y
+		prev_vy = vy
+		prev_vx = vx
+	if not found:
+		print("CALIB high_bounce hz=%d NONE pos=%s vel=%s" % [hz, str(ball.global_position), str(ball.linear_velocity)])
 
 
 func _measure_ccd_90() -> void:

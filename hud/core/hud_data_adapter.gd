@@ -53,7 +53,7 @@ func build_snapshot() -> Dictionary:
 					if entry["present"] and entry["alive"]:
 						teams[team]["alive"] += 1
 						teams[team]["hp_total"] += entry["hp"]
-					teams[team]["hp_max_total"] += INNER_MAX_HP
+					teams[team]["hp_max_total"] += float(entry["hp_max"])
 
 	var human: Node = game.human if game.human != null and is_instance_valid(game.human) else null
 	var controlled_id := ""
@@ -163,6 +163,17 @@ func _player_entry(p: Node, team: int, role: int, index: int) -> Dictionary:
 		return _missing_entry(team, role, index)
 	var is_inner := role == 0
 	var hp := float(p.hp) if is_inner else 0.0
+	var max_hp := INNER_MAX_HP
+	var modifiers: Array = []
+	var dodge_state := {}
+	var rt = null
+	var stats_system = game.get("character_stats") if is_available() else null
+	if stats_system != null:
+		rt = stats_system.get_character(StringName(p.name))
+	if rt != null and rt.is_valid():
+		max_hp = float(rt.max_hp())
+		modifiers = rt.modifiers.snapshot()
+		dodge_state = rt.dodge.snapshot()
 	var alive := bool(p.alive) and (hp > 0.0 or not is_inner)
 	return {
 		"present": true,
@@ -172,8 +183,8 @@ func _player_entry(p: Node, team: int, role: int, index: int) -> Dictionary:
 		"index": int(p.index),
 		"display_name": _display_name(team, role, index),
 		"hp": hp,
-		"hp_max": INNER_MAX_HP if is_inner else 0.0,
-		"hp_ratio": clampf(hp / INNER_MAX_HP, 0.0, 1.0) if is_inner else 0.0,
+		"hp_max": max_hp if is_inner else 0.0,
+		"hp_ratio": clampf(hp / max_hp, 0.0, 1.0) if is_inner and max_hp > 0.0 else 0.0,
 		"alive": alive,
 		"ko": is_inner and not alive,
 		"has_ball": bool(p.has_ball),
@@ -186,6 +197,8 @@ func _player_entry(p: Node, team: int, role: int, index: int) -> Dictionary:
 		"catch_cd": maxf(0.0, float(p.catch_cd)),
 		"parry_cd": maxf(0.0, float(p.parry_cd)),
 		"throw_cd": maxf(0.0, float(p.throw_cd)),
+		"modifiers": modifiers,
+		"dodge": dodge_state,
 	}
 
 
@@ -212,6 +225,8 @@ func _missing_entry(team: int, role: int, index: int) -> Dictionary:
 		"catch_cd": 0.0,
 		"parry_cd": 0.0,
 		"throw_cd": 0.0,
+		"modifiers": [],
+		"dodge": {},
 	}
 
 
@@ -286,9 +301,15 @@ func _state_key(snap: Dictionary) -> String:
 	for entry in snap["players"]:
 		if entry["role"] != "inner":
 			continue
-		parts.append("%s:%d:%d:%d:%d:%d:%d:%d:%d" % [
+		var mod_sig := ""
+		for m in entry.get("modifiers", []):
+			mod_sig += "%d:%d:%d," % [int(m.get("attribute", 0)), int(m.get("stage", 0)),
+				roundi(float(m.get("remaining", 0.0)) * 10.0)]
+		var dodge_state := int(entry.get("dodge", {}).get("state", 0))
+		parts.append("%s:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%s" % [
 			entry["id"],
 			roundi(entry["hp"] * 10.0),
+			roundi(entry["hp_max"] * 10.0),
 			1 if entry["alive"] else 0,
 			1 if entry["has_ball"] else 0,
 			entry["special"],
@@ -296,6 +317,8 @@ func _state_key(snap: Dictionary) -> String:
 			roundi(entry["catch_cd"] * 10.0),
 			roundi(entry["parry_cd"] * 10.0),
 			roundi(entry["throw_cd"] * 10.0),
+			dodge_state,
+			mod_sig,
 		])
 	var balls: Dictionary = snap["balls"]
 	parts.append("b:%d:%d:%d:%d:%d" % [balls["pickable"], balls["flying"], balls["held"],

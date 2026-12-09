@@ -95,6 +95,27 @@ var _bounces := 0
 var _last_impact_speed := 0.0
 var _idle_time := 0.0
 var _unreachable_timer := 0.0
+
+# --- SKY COUNTER ---
+var sky_prep_active := false
+var sky_prep_session := 0
+var sky_prep_owner: Node = null
+var sky_bounce_authorized := false
+var sky_bounce_consumed := false
+var sky_bounce_session := 0
+var sky_bounce_owner: Node = null
+var sky_second_floor := false
+var sky_first_bounce_pos := Vector3.ZERO
+var sky_first_bounce_speed := 0.0
+var sky_first_bounce_profile := -1
+var sky_first_bounce_team := -1
+var sky_first_bounce_owner: Node = null
+var sky_first_bounce_life := -1.0
+var sky_second_bounce_pos := Vector3.ZERO
+var _sky_physics_saved := false
+var _sky_saved_gravity_scale := 0.5
+var _sky_saved_linear_damp := 0.25
+var _sky_saved_linear_damp_mode := 0
 var _clash_active := false
 var _clash_pending := false
 var _clash_timer := 0.0
@@ -257,6 +278,18 @@ func setup(p_game: Node, p_spawn: Vector3) -> void:
 
 func reset_to_spawn() -> void:
 	_end_clash_for_operation("reset")
+	_restore_sky_physics()
+	sky_prep_active = false
+	sky_prep_session = 0
+	sky_prep_owner = null
+	_clear_sky_bounce()
+	sky_first_bounce_pos = Vector3.ZERO
+	sky_first_bounce_speed = 0.0
+	sky_first_bounce_profile = -1
+	sky_first_bounce_team = -1
+	sky_first_bounce_owner = null
+	sky_first_bounce_life = -1.0
+	sky_second_bounce_pos = Vector3.ZERO
 	_clash_cooldown = 0.0
 	_clash_session = null
 	_clash_active = false
@@ -323,6 +356,16 @@ func launch(
 	p_curve_accel: Vector3 = Vector3.ZERO
 ) -> void:
 	_end_clash_for_operation("launch")
+	_clear_sky_bounce()
+	sky_first_bounce_pos = Vector3.ZERO
+	sky_first_bounce_speed = 0.0
+	sky_first_bounce_profile = -1
+	sky_first_bounce_team = -1
+	sky_first_bounce_owner = null
+	sky_first_bounce_life = -1.0
+	sky_second_bounce_pos = Vector3.ZERO
+	if sky_prep_active:
+		sky_clear_prep()
 	_clear_fx()
 	state = BallState.FLYING
 	team = owner_team
@@ -394,6 +437,9 @@ func deflect_parry(parrier: Node, new_vel: Vector3, bonus_damage: float = 8.0) -
 	if _clash_active or _clash_pending:
 		return
 	_end_clash_for_operation("parry")
+	_clear_sky_bounce()
+	if sky_prep_active:
+		sky_clear_prep()
 	_clear_fx()
 	state = BallState.FLYING
 	attack_profile = AttackProfile.PARRY
@@ -437,6 +483,119 @@ func deflect_parry(parrier: Node, new_vel: Vector3, bonus_damage: float = 8.0) -
 				_mesh_instance, d, new_vel.length(),
 				Color(0.95, 0.95, 0.94), Color(0.98, 0.98, 0.97), get_parent()
 			)
+
+## SKY COUNTER — eleva a MESMA bola, sem possui-la e sem dano de lift.
+## O chamador já registrou |v_in| antes de qualquer mudança física.
+func sky_lift(owner: Node, session: int, in_speed: float, lift_speed: float, sky_gravity: float, drift_dir: Vector3) -> bool:
+	if state == BallState.HELD or _clash_active or _clash_pending:
+		return false
+	if owner == null or not is_instance_valid(owner):
+		return false
+	_clear_sky_bounce()
+	_save_sky_physics()
+	var project_g := float(ProjectSettings.get_setting("physics/3d/default_gravity", 9.8))
+	gravity_scale = sky_gravity / maxf(project_g, 0.001)
+	linear_damp_mode = RigidBody3D.DAMP_MODE_REPLACE
+	linear_damp = 0.0
+	state = BallState.FLYING
+	attack_profile = AttackProfile.PARRY
+	team = int(owner.get("team"))
+	thrown_by = owner
+	is_pass = false
+	pass_target = null
+	pickable = false
+	ricochet_count = 0
+	curve_accel = Vector3.ZERO
+	_hit_history.clear()
+	_hit_history[owner.get_instance_id()] = 0.32
+	freeze = false
+	visible = true
+	collision_layer = BALL_LAYER
+	collision_mask = ACTIVE_MASK
+	var drift := Vector3(drift_dir.x, 0.0, drift_dir.z)
+	drift = drift.normalized() if drift.length_squared() > 0.0001 else Vector3(-1.0 if int(owner.get("team")) == 0 else 1.0, 0.0, 0.0)
+	linear_velocity = drift * 0.42 + Vector3(0.0, lift_speed, 0.0)
+	angular_velocity = Vector3(randf_range(-4.0, 4.0), randf_range(-4.0, 4.0), randf_range(-4.0, 4.0))
+	sleeping = false
+	can_sleep = false
+	_life = 0.0
+	_pickup_delay = 0.0
+	_unreachable_timer = 0.0
+	_last_pos = global_position
+	_frame_velocity = linear_velocity
+	_bounces = 0
+	_last_impact_speed = in_speed
+	_squash_axis = Vector3.UP
+	sky_prep_active = true
+	sky_prep_session = session
+	sky_prep_owner = owner
+	sky_second_floor = false
+	_configure_trail_theme()
+	_sync_visual()
+	return true
+
+
+## Remove a preparação sem teleportar: a bola continua a física normal.
+func sky_clear_prep() -> void:
+	sky_prep_active = false
+	sky_prep_session = 0
+	sky_prep_owner = null
+	_restore_sky_physics()
+
+
+func _save_sky_physics() -> void:
+	if _sky_physics_saved:
+		return
+	_sky_saved_gravity_scale = gravity_scale
+	_sky_saved_linear_damp = linear_damp
+	_sky_saved_linear_damp_mode = linear_damp_mode
+	_sky_physics_saved = true
+
+
+func _restore_sky_physics() -> void:
+	if not _sky_physics_saved:
+		return
+	gravity_scale = _sky_saved_gravity_scale
+	linear_damp = _sky_saved_linear_damp
+	linear_damp_mode = _sky_saved_linear_damp_mode
+	_sky_physics_saved = false
+
+
+func _clear_sky_bounce() -> void:
+	if sky_bounce_session != 0 and game != null and is_instance_valid(game) and game.has_method("release_sky_shot_boost"):
+		game.call("release_sky_shot_boost", null, sky_bounce_session)
+	sky_bounce_authorized = false
+	sky_bounce_consumed = false
+	sky_second_floor = false
+	sky_bounce_session = 0
+	sky_bounce_owner = null
+
+
+func arm_sky_bounce(striker: Node, session: int) -> void:
+	sky_bounce_authorized = true
+	sky_bounce_consumed = false
+	sky_second_floor = false
+	sky_bounce_session = session
+	sky_bounce_owner = striker
+
+
+## SKY COUNTER — dispara a bola vinculada e transfere a permissão de 1 quique.
+func sky_release_volley(release_plan, striker: Node, session: int, dmg: float = 26.0) -> bool:
+	if release_plan == null or not sky_prep_active or sky_prep_session != session:
+		return false
+	if state != BallState.FLYING or striker == null or not is_instance_valid(striker):
+		return false
+	var origin: Vector3 = release_plan.origin
+	var vel: Vector3 = release_plan.launch_velocity()
+	sky_prep_active = false
+	sky_prep_session = 0
+	sky_prep_owner = null
+	_restore_sky_physics()
+	launch_volley(origin, vel, striker, dmg)
+	arm_sky_bounce(striker, session)
+	_hit_history[striker.get_instance_id()] = VICTIM_IMMUNITY_TIME
+	return true
+
 
 ## Voleio rápido: intercepta bola no ar sem windup e redireciona com aceleração explosiva.
 func launch_volley(origin: Vector3, new_vel: Vector3, striker: Node, dmg: float = 26.0) -> void:
@@ -557,6 +716,9 @@ func capture(player: Node) -> bool:
 
 func _enter_held_state(player: Node) -> void:
 	_end_clash_for_operation("held")
+	if sky_prep_active:
+		sky_clear_prep()
+	_clear_sky_bounce()
 	state = BallState.HELD
 	attack_profile = AttackProfile.NORMAL
 	team = player.team
@@ -584,6 +746,9 @@ func _enter_held_state(player: Node) -> void:
 
 func drop_from_player(player: Node) -> void:
 	_end_clash_for_operation("drop")
+	if sky_prep_active:
+		sky_clear_prep()
+	_clear_sky_bounce()
 	_clear_fx()
 	state = BallState.GROUND
 	attack_profile = AttackProfile.NORMAL
@@ -627,6 +792,9 @@ func drop_from_player(player: Node) -> void:
 ## tocar o chão. Não usa direção aleatória nem "homing" na resolução do rebote.
 func bounce_off_hit(pos: Vector3, incoming_vel: Vector3, victim: Node = null) -> void:
 	_end_clash_for_operation("ricochet")
+	_clear_sky_bounce()
+	if sky_prep_active:
+		sky_clear_prep()
 	curve_accel = Vector3.ZERO
 	_clear_fx()
 	if victim != null and is_instance_valid(victim):
@@ -713,8 +881,72 @@ func bounce_off_hit(pos: Vector3, incoming_vel: Vector3, victim: Node = null) ->
 		)
 	bounced.emit(global_position, in_speed, false)
 
+## Bloqueio fisico: neutraliza o ataque e repele a bola do corpo, sem ricochete
+## ofensivo. O dano/knockback sao resolvidos pelo chamador (StatsDefense).
+func block_off_hit(pos: Vector3, incoming_vel: Vector3, victim: Node = null) -> void:
+	_end_clash_for_operation("block")
+	curve_accel = Vector3.ZERO
+	_clear_fx()
+	if victim != null and is_instance_valid(victim):
+		_hit_history[victim.get_instance_id()] = VICTIM_IMMUNITY_TIME
+	var in_speed := incoming_vel.length()
+	var n := Vector3.ZERO
+	if victim != null and is_instance_valid(victim):
+		n = global_position - (victim.global_position + Vector3(0.0, 0.9, 0.0))
+		n.y = 0.0
+	if n.length_squared() < 0.0001:
+		n = -incoming_vel
+		n.y = 0.0
+	if n.length_squared() < 0.0001:
+		n = Vector3.RIGHT
+	n = n.normalized()
+	var vn := incoming_vel.dot(n)
+	var tangent := incoming_vel - n * vn
+	var reflected := tangent * 0.60 + n * (absf(vn) * 0.35)
+	state = BallState.GROUND
+	attack_profile = AttackProfile.NORMAL
+	team = -1
+	thrown_by = null
+	is_pass = false
+	pass_target = null
+	damage = 20.0
+	ricochet_count = 0
+	pickable = false
+	_pickup_delay = 0.25
+	freeze = false
+	visible = true
+	collision_layer = BALL_LAYER
+	collision_mask = ACTIVE_MASK
+	global_position = Vector3(pos.x, pos.y, pos.z) + n * 0.02
+	global_position.y = maxf(global_position.y, RADIUS + 0.02)
+	_life = 0.0
+	_last_pos = global_position
+	_squash_axis = incoming_vel.normalized() if incoming_vel.length_squared() > 0.0001 else Vector3.UP
+	_bounces += 1
+	_last_impact_speed = in_speed
+	sleeping = false
+	can_sleep = false
+	_impact(0.30, _squash_axis)
+	_wobble = 0.18
+	_impact_frame_timer = 0.04
+	linear_velocity = reflected * 0.45
+	angular_velocity = Vector3(randf_range(-8.0, 8.0), randf_range(-8.0, 8.0), randf_range(-8.0, 8.0))
+	_frame_velocity = linear_velocity
+	_configure_trail_theme()
+	if visual:
+		visual.visible = true
+	_sync_visual()
+	_ensure_fx()
+	if _fx != null and is_instance_valid(_fx) and _camera_distance_sq() > 25.0:
+		_fx.ricochet(global_position, incoming_vel, in_speed)
+	bounced.emit(global_position, in_speed, false)
+
+
 func drop_at(pos: Vector3) -> void:
 	_end_clash_for_operation("drop")
+	if sky_prep_active:
+		sky_clear_prep()
+	_clear_sky_bounce()
 	_clear_fx()
 	state = BallState.GROUND
 	attack_profile = AttackProfile.NORMAL
@@ -749,6 +981,9 @@ func drop_at(pos: Vector3) -> void:
 
 func consume() -> void:
 	_end_clash_for_operation("consume")
+	if sky_prep_active:
+		sky_clear_prep()
+	_clear_sky_bounce()
 	_clear_fx()
 	state = BallState.HELD
 	attack_profile = AttackProfile.NORMAL
@@ -780,13 +1015,16 @@ func can_pickup() -> bool:
 		return false
 	return state == BallState.GROUND and pickable and visible and global_position.y < 1.4
 
-func can_volley_by(player: Node) -> bool:
+func can_volley_by(player: Node, session_ball: Node = null) -> bool:
 	if _clash_active or _clash_pending:
 		return false
 	if state != BallState.FLYING or not visible or global_position.y < 0.30:
 		return false
 	if player == null or not is_instance_valid(player):
 		return false
+	# A bola vinculada ao Air Lock é aceita para o seu executor, mesmo sem passe.
+	if session_ball == self and sky_prep_active and sky_prep_owner == player:
+		return true
 	# Permite voleio em passes aliados OU bolas ricocheteadas do próprio time
 	if is_pass and team == player.team and player != thrown_by:
 		return true
@@ -843,6 +1081,61 @@ func _on_body_entered(body: Node) -> void:
 		return
 	var normal := _contact_normal()
 	var is_floor := normal.y > 0.55
+	# A 90 m/s o CCD pode devolver normal lateral no piso; a altura do centro é
+	# o discriminante confiável entre piso e parede.
+	if not is_floor and state == BallState.FLYING and body is StaticBody3D \
+			and global_position.y <= RADIUS + 0.22 and _frame_velocity.y < -0.5:
+		is_floor = true
+		normal = Vector3.UP
+
+	if state == BallState.FLYING and is_floor:
+		if sky_second_floor:
+			# Segundo piso: volta à regra normal de GROUND, sem depender de _life.
+			sky_second_bounce_pos = Vector3(global_position.x, RADIUS + 0.01, global_position.z)
+			sky_second_floor = false
+			_clear_sky_bounce()
+			state = BallState.GROUND
+			attack_profile = AttackProfile.NORMAL
+			ricochet_count = 0
+			curve_accel = Vector3.ZERO
+			pickable = true
+			is_pass = false
+			pass_target = null
+		elif sky_bounce_authorized and not sky_bounce_consumed and _frame_velocity.y < -0.5:
+			# Primeiro quique ofensivo autorizado: preserva FLYING/perfil/dono.
+			sky_bounce_consumed = true
+			sky_bounce_authorized = false
+			sky_second_floor = true
+			# Contato real do piso: usa o ponto de contato do RigidBody; a
+			# pegada atual é o fallback quando o estado direto não o expõe.
+			var contact_sky := Vector3(global_position.x, RADIUS + 0.01, global_position.z)
+			var st := PhysicsServer3D.body_get_direct_state(get_rid())
+			if st != null and st.get_contact_count() > 0:
+				var raw := st.get_contact_local_position(0)
+				if raw.is_finite() and raw.distance_to(global_position) < 1.5:
+					contact_sky = Vector3(raw.x, RADIUS + 0.01, raw.z)
+			sky_first_bounce_pos = contact_sky
+			sky_first_bounce_speed = speed
+			sky_first_bounce_profile = attack_profile
+			sky_first_bounce_team = team
+			sky_first_bounce_owner = thrown_by
+			sky_first_bounce_life = _life
+			if game != null and is_instance_valid(game) and game.has_method("release_sky_shot_boost"):
+				game.call("release_sky_shot_boost", null, sky_bounce_session)
+			_bounces += 1
+			_last_impact_speed = speed
+			_impact(0.35, Vector3.UP)
+			_impact_vfx_cd = 0.12
+			var contact_sky_fx := Vector3(contact_sky.x, RADIUS + 0.01, contact_sky.z)
+			_ensure_fx()
+			if _fx != null and is_instance_valid(_fx) and _fx.has_method("sky_bounce"):
+				_fx.call("sky_bounce", contact_sky_fx, normal, speed, Vector3(linear_velocity.x, 0.0, linear_velocity.z))
+			bounced.emit(contact_sky_fx, speed, true)
+			return
+	elif state == BallState.FLYING and not is_floor and sky_bounce_authorized and not body.has_method("is_flying"):
+		# Contato real anterior ao quique (parede/obstáculo) invalida a promessa.
+		if speed > 2.0:
+			_clear_sky_bounce()
 
 	# Se uma bola em voo (incluindo ricochete) tocar o piso, perde estado ofensivo
 	if state == BallState.FLYING and _life > 0.12 and is_floor:
@@ -877,6 +1170,7 @@ func _on_body_entered(body: Node) -> void:
 func _handle_ball_clash(other: Node) -> void:
 	if other == null or not is_instance_valid(other) or not (other is RigidBody3D):
 		return
+	_clear_sky_bounce()
 	var d = _clash_director()
 	if d != null:
 		d.report_contact(self, other)
@@ -1017,6 +1311,9 @@ func clash_hold_end(release_velocity: Vector3, release_angular: Vector3, apply :
 
 
 func _end_clash_for_operation(reason: String) -> void:
+	_clear_sky_bounce()
+	if sky_prep_active:
+		sky_clear_prep()
 	if not _clash_active and not _clash_pending:
 		return
 	var d = _clash_director()
@@ -1074,12 +1371,14 @@ func _contact_normal() -> Vector3:
 	return normal
 
 func _contact_position(is_floor: bool) -> Vector3:
+	if is_floor:
+		# No piso, o contato confiável é a pegada do centro da bola; o estado
+		# direto do corpo pode trazer posição local ambígua após o CCD.
+		return Vector3(global_position.x, RADIUS * 0.2, global_position.z)
 	var pos := global_position
 	var st := PhysicsServer3D.body_get_direct_state(get_rid())
 	if st != null and st.get_contact_count() > 0:
 		pos = global_transform * st.get_contact_local_position(0)
-	if is_floor:
-		pos.y = maxf(pos.y, RADIUS * 0.2)
 	return pos
 
 func _impact(power: float, axis: Vector3 = Vector3.UP) -> void:
@@ -1442,7 +1741,7 @@ func _physics_process(delta: float) -> void:
 		_check_hits()
 		if state != BallState.FLYING:
 			return
-		if _life > 0.85 and linear_velocity.length() < 1.2:
+		if _life > 0.85 and linear_velocity.length() < 1.2 and not sky_prep_active:
 			state = BallState.GROUND
 			attack_profile = AttackProfile.NORMAL
 			is_pass = false

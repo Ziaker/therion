@@ -1,0 +1,12 @@
+[gd_resource type="Resource" load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://scripts/stats/character_stat_profile.gd" id="1"]
+
+[resource]
+script = ExtResource("1")
+profile_id = &"duelist"
+display_name = "Duelista"
+strength = 4
+defense = 3
+agility = 5
+sagacity = 8
