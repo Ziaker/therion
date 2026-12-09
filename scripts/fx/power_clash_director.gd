@@ -91,8 +91,8 @@ func report_contact(a: Node, b: Node) -> void:
 	if not _is_active_ball(a) or not _is_active_ball(b):
 		return
 
-	var sa := _session_for(a)
-	var sb := _session_for(b)
+	var sa = _session_for(a)
+	var sb = _session_for(b)
 	if sa != null and sa == sb:
 		return
 	if sa != null:
@@ -102,8 +102,8 @@ func report_contact(a: Node, b: Node) -> void:
 		_break_session(sb, b, a)
 		return
 
-	var pa := _provisional_for(a)
-	var pb := _provisional_for(b)
+	var pa = _provisional_for(a)
+	var pb = _provisional_for(b)
 	var prov = pa if pa != null else pb
 	if prov != null:
 		if (prov["a"] == a and prov["b"] == b) or (prov["a"] == b and prov["b"] == a):
@@ -114,11 +114,11 @@ func report_contact(a: Node, b: Node) -> void:
 	if _cooldown(a) > 0.0 or _cooldown(b) > 0.0:
 		return
 
-	var comp := _contact_component(a, b)
+	var comp: Array = _contact_component(a, b)
 	if comp.size() >= 3:
 		# Triple Impact: never instantiate the sustained crown.
-		var c := (a.global_position + b.global_position) * 0.5
-		var ax := a.global_position - b.global_position
+		var c: Vector3 = (a.global_position + b.global_position) * 0.5
+		var ax: Vector3 = a.global_position - b.global_position
 		_emit_normal(c, ax, comp.size())
 		return
 
@@ -127,18 +127,18 @@ func report_contact(a: Node, b: Node) -> void:
 	var relative := (pre_a - pre_b).length()
 	if relative < MIN_RELATIVE_SPEED:
 		return
-	var n := b.global_position - a.global_position
+	var n: Vector3 = b.global_position - a.global_position
 	if n.length_squared() < 0.0001:
 		n = -(a.call("_contact_normal") as Vector3) if a.has_method("_contact_normal") else Vector3.RIGHT
 	if n.length_squared() < 0.0001:
 		return
 	n = n.normalized()
-	var vn := (pre_a - pre_b).dot(n)
+	var vn: float = (pre_a - pre_b).dot(n)
 	if vn <= 0.01:
 		return
 
-	var contact := (a.global_position + b.global_position) * 0.5
-	var axis := a.global_position - b.global_position
+	var contact: Vector3 = (a.global_position + b.global_position) * 0.5
+	var axis: Vector3 = a.global_position - b.global_position
 	if axis.length_squared() < 0.0001:
 		axis = -n
 	var ok_a: bool = a.call("clash_provisional_begin", b)
@@ -178,7 +178,7 @@ func _classify_provisionals() -> void:
 			if b != null and is_instance_valid(b):
 				b.call("clash_provisional_abort", true)
 			continue
-		var comp := _contact_component(a, b)
+		var comp: Array = _contact_component(a, b)
 		var count := maxi(comp.size(), 2)
 		if bool(p.get("has_third", false)) or count >= 3:
 			_release_provisional_normal(p, count)
@@ -219,7 +219,7 @@ func _release_provisional_normal(p: Dictionary, count: int) -> void:
 	if n.length_squared() < 0.0001:
 		n = Vector3.RIGHT
 	n = n.normalized()
-	var vn := (p["v_a"] - p["v_b"]).dot(n)
+	var vn: float = (p["v_a"] - p["v_b"]).dot(n)
 	var j := (1.0 + RESTITUTION) * maxf(vn, 0.0) * 0.5
 	var va: Vector3 = p["v_a"] - n * j
 	var vb: Vector3 = p["v_b"] + n * j
@@ -234,7 +234,7 @@ func _release_provisional_normal(p: Dictionary, count: int) -> void:
 		print("POWER_CLASH_PENDING_4PLUS count=%d contact=%s" % [count, str(p["contact"])])
 
 
-func _break_session(s: PowerClashSession, owner_ball: Node, third_ball: Node) -> void:
+func _break_session(s, owner_ball: Node, third_ball: Node) -> void:
 	if s == null or s.ended:
 		return
 	s.end("clash_break", "normal")
@@ -256,7 +256,7 @@ func _emit_normal(contact: Vector3, axis: Vector3, count: int) -> void:
 	renderer.name = "PowerClashNormal_%d" % frame
 	_root.add_child(renderer)
 	renderer.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	var ax := axis.normalized() if axis.length_squared() > 0.0001 else Vector3.RIGHT
+	var ax: Vector3 = axis.normalized() if axis.length_squared() > 0.0001 else Vector3.RIGHT
 	renderer.call("configure", 0, int(game.get("_match_id")) if game != null else 0,
 		contact, ax, Color("#66ecdd"), Color("#ff8551"), true,
 		game.camera if game != null and "camera" in game else null)
@@ -290,7 +290,7 @@ func end_for_ball(ball: Node, reason: String) -> void:
 			p["a"].call("clash_provisional_abort", true)
 			p["b"].call("clash_provisional_abort", true)
 			return
-	var s := _session_for(ball)
+	var s = _session_for(ball)
 	if s != null:
 		s.end(reason, "none")
 		sessions.erase(s)
@@ -314,7 +314,7 @@ func end_all(reason: String) -> void:
 		game.call("set_clash_camera_envelope", 0.0)
 
 
-func on_session_ended(s: PowerClashSession) -> void:
+func on_session_ended(s) -> void:
 	last_clash_ended = Engine.get_physics_frames()
 	if game != null and game.get("hud_events") != null:
 		var bus = game.get("hud_events")
@@ -376,7 +376,7 @@ func _contact_component(a: Node, b: Node) -> Array:
 				continue
 			if int(other.get("state")) == 2:
 				continue
-			var oid := other.get_instance_id()
+			var oid: int = other.get_instance_id()
 			if seen.has(oid):
 				continue
 			seen[oid] = true
