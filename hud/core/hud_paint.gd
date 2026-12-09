@@ -170,8 +170,12 @@ static func dots(ci: CanvasItem, x: float, y: float, w: float, h: float,
 		var c := px / 2
 		for oy in range(-1, 2):
 			for ox in range(-1, 2):
-				if absi(ox) + absi(oy) <= 1:
+				var d := absi(ox) + absi(oy)
+				if d == 0:
 					img.set_pixel(c + ox, c + oy, Color.WHITE)
+				elif d == 1:
+					# Soft edge: a 1px-radius CSS radial dot, not a hard plus.
+					img.set_pixel(c + ox, c + oy, Color(1, 1, 1, 0.5))
 		tex = ImageTexture.create_from_image(img)
 		_dot_cache[key] = tex
 	ci.draw_texture_rect(tex, Rect2(x, y, w, h), true, color)

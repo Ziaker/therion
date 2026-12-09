@@ -1,5 +1,7 @@
 extends CharacterBody3D
 
+const SupportTerritory = preload("res://scripts/support_territory.gd")
+
 enum Role { INNER, OUTER }
 
 const BLOCK_SCENE: PackedScene = preload("res://assets/models/player_block.glb")
@@ -99,6 +101,14 @@ var _mummy_hit_timer := 0.0
 var _mummy_result := ""
 var _mummy_final_played := false
 var _mummy_audit := false
+var _mummy_model: Node3D = null
+var _mummy_meshes: Array = []
+var _mummy_dash_active := false
+var _mummy_dash_dir := Vector3.ZERO
+var _mummy_dash_speed := 0.0
+var _mummy_dash_elapsed := 0.0
+var _mummy_dash_reappeared := false
+var _mummy_dash_lean := 0.0
 
 var _throw_phase := 0 # 0 none, 1 windup, 2 follow
 var _throw_timer := 0.0
@@ -173,6 +183,7 @@ func _build_visual() -> void:
 	if use_mummy:
 		print("MUMMY_BUILD team=", team, " role=", role, " index=", index)
 		var mummy := MUMMY_SCENE.instantiate()
+		_mummy_model = mummy
 		visual.add_child(mummy)
 		for node in mummy.find_children("*", "MeshInstance3D", true, false):
 			var mi := node as MeshInstance3D
@@ -184,6 +195,7 @@ func _build_visual() -> void:
 					var m2 := (mat as BaseMaterial3D).duplicate() as BaseMaterial3D
 					m2.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 					mi.set_surface_override_material(s, m2)
+			_mummy_meshes.append(mi)
 		print("MUMMY_CHILD children=", mummy.get_child_count())
 		var aps := mummy.find_children("*", "AnimationPlayer", true, false)
 		var ap: AnimationPlayer = aps[0] if aps.size() > 0 else null
@@ -278,6 +290,15 @@ func reset_for_match(spawn: Vector3) -> void:
 	_ai_target = null
 	_ai_throw_cd = randf_range(0.6, 2.0)
 	_ai_dodge_timer = 0.0
+	_mummy_dash_active = false
+	_mummy_dash_speed = 0.0
+	_mummy_dash_elapsed = 0.0
+	_mummy_dash_reappeared = false
+	_mummy_dash_lean = 0.0
+	if _mummy_model:
+		_mummy_model.visible = true
+		_mummy_model.rotation = Vector3.ZERO
+		_mummy_model.scale = Vector3.ONE
 	_outer_pass_cd = randf_range(0.6, 1.6)
 	sprinting = false
 	debug_sprint = false
@@ -357,6 +378,9 @@ func _physics_process(delta: float) -> void:
 	if _catch_pulse > 0.0:
 		_catch_pulse = maxf(0.0, _catch_pulse - delta * 3.6)
 
+	if _mummy_dash_active:
+		_update_mummy_dash(delta)
+
 	# IA: pulo/invasão aérea e cooldowns das novas ações.
 	if not is_human and role == Role.INNER and game != null and game.is_playing():
 		if _ai_jump_cd > 0.0:
@@ -412,6 +436,9 @@ func _physics_process(delta: float) -> void:
 				speed *= 0.25
 			if _ai_invade and not is_on_floor():
 				move_dir = _ai_invade_dir
+			if _mummy_dash_active:
+				move_dir = _mummy_dash_dir
+				speed = _mummy_dash_speed
 		if not has_ball:
 			_try_pickup()
 		if role == Role.INNER:
@@ -421,7 +448,7 @@ func _physics_process(delta: float) -> void:
 
 	# Retorno territorial por locomoção: não altera o transform. Aplica
 	# velocidade na direção da própria quadra e deixa o CharacterBody mover.
-	if role == Role.INNER and is_on_floor() and _is_crossed_center():
+	if role == Role.INNER and is_on_floor() and _is_crossed_center() and not _mummy_dash_active:
 		var home_x := 0.7 if team == 0 else -0.7
 		move_dir = Vector3(signf(home_x - global_position.x), 0.0, 0.0)
 		speed = AIR_RETURN_SPEED
@@ -442,8 +469,12 @@ func _physics_process(delta: float) -> void:
 	var tx := move_dir.x * speed + _knockback_vel.x
 	var tz := move_dir.z * speed + _knockback_vel.z
 	_knockback_vel = _knockback_vel.move_toward(Vector3.ZERO, 24.0 * delta)
-	velocity.x = move_toward(velocity.x, tx, ACCEL * delta)
-	velocity.z = move_toward(velocity.z, tz, ACCEL * delta)
+	if _mummy_dash_active:
+		velocity.x = _mummy_dash_dir.x * _mummy_dash_speed
+		velocity.z = _mummy_dash_dir.z * _mummy_dash_speed
+	else:
+		velocity.x = move_toward(velocity.x, tx, ACCEL * delta)
+		velocity.z = move_toward(velocity.z, tz, ACCEL * delta)
 	velocity.y -= GRAVITY * delta
 
 	var fall_speed := absf(velocity.y)
@@ -457,7 +488,9 @@ func _physics_process(delta: float) -> void:
 
 	# orientação
 	var look_dir := Vector3.ZERO
-	if has_ball and game and game.is_playing():
+	if _mummy_dash_active:
+		look_dir = _aim_dir_for_face()
+	elif has_ball and game and game.is_playing():
 		look_dir = _aim_dir_for_face()
 	elif move_dir.length_squared() > 0.0025:
 		look_dir = move_dir
@@ -541,16 +574,7 @@ func _constrain_velocity(delta: float) -> void:
 		_keep_velocity_inside_x(min_x, max_x, delta)
 		_keep_velocity_inside_z(-hz + 0.7, hz - 0.7, delta)
 	else:
-		var min_x: float = -hx + 0.7 if team == 0 else 0.7
-		var max_x: float = -0.7 if team == 0 else hx - 0.7
-		_keep_velocity_inside_x(min_x, max_x, delta)
-		# A faixa lateral acompanha o z do spawn (positivo ou negativo),
-		# mas o externo pode andar dentro dela em vez de ficar preso.
-		var lane_sign := 1.0 if _spawn_z >= 0.0 else -1.0
-		var outer_z: float = float(game.OUTER_Z) if "OUTER_Z" in game else 10.5
-		var lane_a := lane_sign * (hz + 0.7)
-		var lane_b := lane_sign * (outer_z + 0.7)
-		_keep_velocity_inside_z(minf(lane_a, lane_b), maxf(lane_a, lane_b), delta)
+		velocity = SupportTerritory.constrain(global_position, velocity, delta, team, AIR_RETURN_SPEED)
 
 func _keep_velocity_inside_x(min_x: float, max_x: float, delta: float) -> void:
 	var p := global_position
@@ -726,6 +750,9 @@ func _mummy_update_anim(speed: float) -> void:
 	if catch_timer > 0.0 and _mummy_block != "":
 		_mummy_play(_mummy_block, 4.0, false)
 		return
+	if _mummy_dash_active:
+		_mummy_play(_mummy_idle, 1.0, true)
+		return
 	# Esquiva não tem clipe próprio: fica no idle; o deslocamento/efeito visual faz a esquiva.
 	if _ai_dodge_timer > 0.0:
 		_mummy_play(_mummy_idle, 1.0, true)
@@ -737,6 +764,107 @@ func _mummy_update_anim(speed: float) -> void:
 		_mummy_play(_mummy_run, 1.25, true)
 	else:
 		_mummy_play(_mummy_idle, 1.0, true)
+
+func _start_mummy_dash() -> void:
+	if _mummy_ap == null or _mummy_model == null or not alive or _mummy_dash_active:
+		return
+	var cam: Camera3D = get_viewport().get_camera_3d()
+	var cam_right := Vector3.RIGHT
+	if cam != null:
+		cam_right = cam.global_basis.x
+	cam_right.y = 0.0
+	if cam_right.length_squared() < 0.001:
+		cam_right = Vector3.RIGHT
+	else:
+		cam_right = cam_right.normalized()
+	var preferred := _ai_dodge_dir
+	if preferred.length_squared() < 0.001:
+		preferred = -cam_right
+	var dir := cam_right if preferred.dot(cam_right) >= 0.0 else -cam_right
+	var test := global_position + dir * 2.1
+	var home_x := 0.7 if team == 0 else -0.7
+	var crossed := (team == 0 and test.x < home_x) or (team == 1 and test.x > home_x)
+	if crossed:
+		dir = -dir
+	_ai_dodge_dir = dir
+	_mummy_dash_dir = dir
+	_mummy_dash_speed = 8.8
+	_mummy_dash_elapsed = 0.0
+	_mummy_dash_reappeared = false
+	_mummy_dash_lean = 0.0
+	if _mummy_model:
+		_mummy_model.rotation = Vector3.ZERO
+		_mummy_model.scale = Vector3.ONE
+	var snaps := SmearFX.capture_pose_snapshots(_mummy_meshes)
+	_mummy_dash_active = true
+	if _mummy_model:
+		_mummy_model.visible = false
+	var ghost_parent: Node = game if game != null else get_parent()
+	for snap in snaps:
+		SmearFX.spawn_ghost_from_snapshot(snap, dir, 0.45, 0.80, ghost_parent, Vector3.ZERO, 0.12, {
+			"streak_up_tilt": 0.0,
+			"height_shear": 0.0,
+			"shard_drift": 0.28,
+			"energy_rim_color": Color("#7dd3c0"),
+			"energy_rim_strength": 0.85,
+		})
+
+func _update_mummy_dash(delta: float) -> void:
+	if not _mummy_dash_active:
+		return
+	if not alive:
+		_end_mummy_dash(true)
+		return
+	_mummy_dash_elapsed += delta
+	if _mummy_dash_elapsed < 0.20:
+		_mummy_dash_speed = maxf(0.0, _mummy_dash_speed * exp(-1.5 * delta))
+	else:
+		if not _mummy_dash_reappeared:
+			_mummy_dash_reappeared = true
+			if _mummy_model:
+				_mummy_model.visible = true
+			for m in _mummy_meshes:
+				if m is MeshInstance3D and is_instance_valid(m):
+					SmearFX.apply_arrival_settle(m, _mummy_dash_dir, 0.16, 0.50, {
+						"streak_up_tilt": 0.0,
+						"height_shear": 0.0,
+						"shard_drift": 0.18,
+					})
+		_mummy_dash_speed = maxf(0.0, _mummy_dash_speed * exp(-6.0 * delta) - 12.0 * delta)
+	if _mummy_dash_reappeared:
+		var brake_ratio := clampf(_mummy_dash_speed / 6.5, 0.0, 1.0)
+		var target_lean := -0.18 * brake_ratio
+		_mummy_dash_lean = lerpf(_mummy_dash_lean, target_lean, clampf(delta * 18.0, 0.0, 1.0))
+		if _mummy_model:
+			var visual_yaw: float = visual.rotation.y if visual else 0.0
+			var local_dir := (Basis(Vector3.UP, -visual_yaw) * _mummy_dash_dir).normalized()
+			_mummy_model.rotation = Vector3(local_dir.z * _mummy_dash_lean, 0.0, -local_dir.x * _mummy_dash_lean)
+			var sq := 0.06 * brake_ratio
+			_mummy_model.scale = Vector3(1.0 + sq * 0.5, 1.0 - sq, 1.0 + sq * 0.5)
+	if _mummy_dash_elapsed >= 0.58 or (_mummy_dash_speed <= 0.05 and _mummy_dash_reappeared):
+		_end_mummy_dash(false)
+
+func _end_mummy_dash(immediate: bool) -> void:
+	var was_active := _mummy_dash_active
+	_mummy_dash_active = false
+	_mummy_dash_speed = 0.0
+	_mummy_dash_lean = 0.0
+	if _mummy_model:
+		_mummy_model.visible = true
+		if immediate:
+			_mummy_model.rotation = Vector3.ZERO
+			_mummy_model.scale = Vector3.ONE
+		elif was_active:
+			var tw := create_tween()
+			tw.set_parallel(true)
+			tw.tween_property(_mummy_model, "rotation", Vector3.ZERO, 0.12).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
+			tw.tween_property(_mummy_model, "scale", Vector3.ONE, 0.12).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
+
+func force_mummy_dash() -> void:
+	if _mummy_ap == null or not alive or _mummy_dash_active:
+		return
+	_ai_dodge_dir = Vector3(-1.0, 0.0, 0.0)
+	_start_mummy_dash()
 
 func on_match_result(winner_team: int) -> void:
 	if _mummy_ap == null:
@@ -762,7 +890,7 @@ func mummy_audit_play(code: String, loop := false, spd := 1.0) -> void:
 func _try_pickup() -> void:
 	if game == null or not game.is_playing():
 		return
-	if role == Role.INNER and has_ball:
+	if has_ball or (held_ball != null and is_instance_valid(held_ball)):
 		return
 	var ball = game.get_nearest_pickable_ball(global_position, self)
 	if ball == null:
@@ -1072,25 +1200,31 @@ func _ai_outer_think() -> void:
 			_outer_pass_cd = randf_range(1.4, 2.6)
 		_ai_dir = Vector3.ZERO
 	else:
-		var ball = game.get_nearest_pickable_ball(global_position, self)
+		var ball = game.get_nearest_pickable_ball(global_position, self, true)
 		if ball:
-			var to_ball: Vector3 = ball.global_position - global_position
-			to_ball.y = 0.0
-			_ai_dir = to_ball.normalized() if to_ball.length_squared() > 0.001 else Vector3.ZERO
+			_ai_dir = SupportTerritory.direction(global_position, ball.global_position, team)
 		else:
 			_ai_dir = _patrol_dir() * 0.5
 		_ai_target = game.get_nearest_enemy(self)
+	# Avoid piling up when two supports cross the same corridor.
+	for ally in game.outer_team[team]:
+		if ally == self or not is_instance_valid(ally) or not ally.alive:
+			continue
+		var separation: Vector3 = global_position - ally.global_position
+		separation.y = 0.0
+		var dist := separation.length()
+		if dist > 0.01 and dist < 1.1:
+			_ai_dir += separation.normalized() * (1.1 - dist)
+	_ai_dir = _ai_dir.limit_length(1.0)
 
 func _patrol_dir() -> Vector3:
-	# Corrigido: time 0 interno fica em +X e externo em -X; time 1 é o inverso.
+	if role == Role.OUTER:
+		return SupportTerritory.direction(global_position, _spawn_pos, team) if global_position.distance_to(_spawn_pos) > 0.5 else Vector3.ZERO
 	var half_x: float = game.COURT_HX * 0.5
-	var center_x := (half_x if team == 0 else -half_x) if role == Role.INNER else (-half_x if team == 0 else half_x)
-	var center := Vector3(center_x, 0.0, _spawn_z)
+	var center := Vector3(half_x if team == 0 else -half_x, 0.0, _spawn_z)
 	var to_center: Vector3 = center - global_position
 	to_center.y = 0.0
-	if to_center.length() < 1.0:
-		return Vector3.ZERO
-	return to_center.normalized()
+	return to_center.normalized() if to_center.length() >= 1.0 else Vector3.ZERO
 
 func _begin_ai_throw(enemy: Node, dmg: float) -> void:
 	if not has_ball or enemy == null or not is_instance_valid(enemy):
@@ -1254,6 +1388,7 @@ func knock_out() -> void:
 	catch_timer = 0.0
 	parry_timer = 0.0
 	air_invading = false
+	_end_mummy_dash(true)
 	if _mummy_ap != null and _mummy_dead != "":
 		_mummy_result = ""
 		_mummy_anim = ""
@@ -1323,7 +1458,10 @@ func _try_catch_scan_ai() -> void:
 			if away.length_squared() > 0.0001:
 				away = away.normalized()
 			_ai_dodge_dir = (side + away * 0.4).normalized()
-			_ai_dodge_timer = 0.24
+			if _mummy_ap != null:
+				_start_mummy_dash()
+			else:
+				_ai_dodge_timer = 0.24
 		return
 
 func _update_marker() -> void:

@@ -20,8 +20,6 @@ func _ready() -> void:
 		await _run_game()
 	elif mode == "clash":
 		await _run_clash()
-	elif mode == "clash_third":
-		await _run_clash_third()
 	else:
 		await _run_controlled(mode == "slow")
 
@@ -50,46 +48,9 @@ func _run_clash() -> void:
 	_still("v5_clash_before")
 	await _wait(0.22)
 	_still("v5_clash_impact")
-	await _wait(1.00)
-	_still("v5_clash_hold")
-	await _wait(0.90)
+	await _wait(0.50)
 	_still("v5_clash_after")
-	await _wait(0.40)
-	Engine.time_scale = 1.0
-	get_tree().quit()
-
-func _run_clash_third() -> void:
-	game._autoplay = false
-	game.start_match()
-	await get_tree().process_frame
-	_human = _use_human(Vector3(2.0, 0.03, 3.0))
-	for p in game.players:
-		if p != _human:
-			_place(p, Vector3(14.0 if p.team == 0 else -14.0, 0.03, 8.0))
-			_neutralize(p)
-	game._snap_camera()
-	Engine.time_scale = 0.5
-	await _wait(0.4)
-	_reset_balls()
-	var shooter = game.inner_team[0][1]
-	var b1 = game.balls[0]
-	var b2 = game.balls[1]
-	var b3 = game.balls[2]
-	for b in game.balls:
-		if b != b1 and b != b2 and b != b3:
-			b.consume()
-	b1.launch(Vector3(-4.0, 1.0, 0.0), Vector3(12.0, 0.0, 0.0), shooter, 0, 20.0)
-	b2.launch(Vector3(4.0, 1.0, 0.0), Vector3(-12.0, 0.0, 0.0), shooter, 0, 20.0)
-	for _i in range(120):
-		await get_tree().physics_frame
-		if b1._clash_active or b2._clash_active:
-			break
-	await _wait(0.20)
-	_still("v5_clash3_lock")
-	b3.launch(Vector3(0.0, 1.0, -3.0), Vector3(0.0, 0.0, 10.0), shooter, 0, 20.0)
-	await _wait(0.35)
-	_still("v5_clash3_cancel")
-	await _wait(0.60)
+	await _wait(0.70)
 	Engine.time_scale = 1.0
 	get_tree().quit()
 

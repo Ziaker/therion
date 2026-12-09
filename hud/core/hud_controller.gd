@@ -378,6 +378,8 @@ func _advance(delta: float) -> bool:
 		if rem > 0.0:
 			rem = maxf(0.0, rem - delta)
 			context_override["remaining"] = rem
+			if str(context_override.get("kind", "")) == "clash":
+				context_override["sub"] = "PRESSÃO EM EQUILÍBRIO · %.2f s" % rem
 			changed = true
 			if rem <= 0.0:
 				context_override = {}
@@ -564,6 +566,15 @@ func _on_event(event: HudEvent) -> void:
 		HudEvent.Kind.CONTROL_CHANGED:
 			if event.value == 1 and event.reason == "manual":
 				_show_announce("TROCA!", "CONTROLE · %s" % _display_name(event.team, event.index))
+		HudEvent.Kind.CLASH_STARTED:
+			_show_announce("CLASH!", "PRESSÃO EM EQUILÍBRIO")
+			announce["remaining"] = 0.44
+			announce["duration"] = 0.44
+			_set_context_override("BOLAS EM CHOQUE", "CLASH!", "PRESSÃO EM EQUILÍBRIO · 1.50 s",
+				"CHOQUE EM CURSO", 1.5, "clash")
+		HudEvent.Kind.CLASH_ENDED:
+			if not context_override.is_empty() and str(context_override.get("kind", "")) == "clash":
+				context_override = {}
 	context = _context_for(snapshot)
 	_needs_draw = true
 	_render(true)
@@ -602,9 +613,9 @@ func _clear_announce() -> void:
 	_needs_draw = true
 
 
-func _set_context_override(label: String, big: String, sub: String, notice: String, remaining: float) -> void:
+func _set_context_override(label: String, big: String, sub: String, notice: String, remaining: float, kind: String = "event") -> void:
 	context_override = {
-		"kind": "event",
+		"kind": kind,
 		"label": label,
 		"big": big,
 		"sub": sub,

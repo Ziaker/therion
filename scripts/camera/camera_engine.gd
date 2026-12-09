@@ -213,6 +213,12 @@ func add_impulse(kind: String, strength: float = 1.0, data: Dictionary = {}) -> 
 	_composer.add_impulse(kind, strength, data)
 
 
+func set_clash_envelope(value: float) -> void:
+	if not _enabled or not _ready or _composer == null:
+		return
+	_composer.set_clash_envelope(value)
+
+
 func get_aim_camera() -> Camera3D:
 	if _rig == null:
 		return null
@@ -239,16 +245,10 @@ func get_metrics() -> Dictionary:
 	var focus_id := 0
 	var focus_position := Vector3.ZERO
 	var threat_count := 0
-	var threat_risk := 0.0
-	var threat_ttc := 999.0
-	var threat_kind := ""
 	if _context != null:
 		focus_id = _context.focus_id
 		focus_position = _context.focus_pos if _context.has_focus else _context.pivot
 		threat_count = _context.threat_count
-		threat_risk = _context.threat_risk
-		threat_ttc = _context.threat_ttc
-		threat_kind = _context.threat_kind
 
 	var fov_target_value := fov_now
 	var speed_value := 0.0
@@ -300,9 +300,6 @@ func get_metrics() -> Dictionary:
 		"camera_pos": camera_position,
 		"focus_pos": focus_position,
 		"threat_count": threat_count,
-		"threat_risk": threat_risk,
-		"threat_ttc": threat_ttc,
-		"threat_kind": threat_kind,
 		"drift": drift_value
 	}
 

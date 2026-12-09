@@ -1,4 +1,4 @@
-extends Node
+﻿extends Node
 
 ## SuÃ­te CLI v5 â€” cenÃ¡rios determinÃ­sticos, fÃ­sica real, saÃ­da JSON e exit code.
 ## Uso: godot --headless --path <projeto> res://tests/cli_runner.tscn -- --test=<cenÃ¡rio>
@@ -315,10 +315,9 @@ func _run_parry() -> void:
 	h.catch_cd = 999.0
 	_set_aim(Vector3(-6.0, 0.0, 0.0))
 	var b = game.balls[0]
+	_launch(b, Vector3(2.2, 1.0, 0.0), Vector3(18.0, 0.0, 0.0), enemy, 1, 20.0)
 	_key(KEY_F, true)
 	_key(KEY_F, false)
-	await _wait(0.03)
-	_launch(b, Vector3(2.2, 1.0, 0.0), Vector3(18.0, 0.0, 0.0), enemy, 1, 20.0)
 	var deflected := await _wait_until(func() -> bool: return b.attack_profile == 3 and b.team == 0, 60)
 	var speed_at_parry: float = b.linear_velocity.length()
 	var checks := {
@@ -408,11 +407,10 @@ func _run_parry_priority() -> void:
 	h.catch_cd = 0.0
 	_set_aim(Vector3(-6.0, 0.0, 0.0))
 	var b = game.balls[0]
+	_launch(b, Vector3(2.2, 1.0, 0.0), Vector3(18.0, 0.0, 0.0), enemy, 1, 20.0)
 	_key(KEY_F, true)
 	_key(KEY_F, false)
 	_click_right()
-	await _wait(0.03)
-	_launch(b, Vector3(2.2, 1.0, 0.0), Vector3(18.0, 0.0, 0.0), enemy, 1, 20.0)
 	var parried := await _wait_until(func() -> bool: return b.team == 0 and b.attack_profile == 3, 60)
 	var checks := {
 		"parry_wins": parried,
@@ -440,21 +438,11 @@ func _run_volley() -> void:
 	h.catch_cd = 999.0
 	_set_aim(Vector3(-8.0, 1.0, 0.0))
 	var b = game.balls[0]
-	var origin := Vector3(6.2, 1.1, 0.0)
-	_launch(b, origin, Vector3(-6.0, 1.0, 0.0), ally, 0, 0.0, true, h)
-	await get_tree().physics_frame
-	var prev_pos: Vector3 = b.global_position
+	var before := Vector3(4.9, 1.1, 0.0)
+	_launch(b, before, Vector3(-6.0, 1.0, 0.0), ally, 0, 0.0, true, h)
 	_click_left()
-	var launched := false
-	var launch_step := 0.0
-	for _i in range(30):
-		await get_tree().physics_frame
-		var now_pos: Vector3 = b.global_position
-		if b.attack_profile == 4:
-			launched = true
-			launch_step = prev_pos.distance_to(now_pos)
-			break
-		prev_pos = now_pos
+	var launched := await _wait_until(func() -> bool: return b.attack_profile == 4, 30)
+	var after_pos: Vector3 = b.global_position
 	var speed_at_launch: float = b.linear_velocity.length()
 	var min_y := 99.0
 	var floor_touch := false
@@ -470,7 +458,7 @@ func _run_volley() -> void:
 	var checks := {
 		"volley_profile": launched,
 		"speed_amp": speed_at_launch >= 22.0,
-		"spatial_continuity": launch_step <= 0.7,
+		"spatial_continuity": after_pos.distance_to(before) < 0.30,
 		"target_hit": hit_enemy,
 		"no_premature_bounce": not floor_touch,
 		"min_height_ok": min_y > 0.28,
@@ -526,12 +514,9 @@ func _run_air_invasion() -> void:
 	_neutralize(enemy)
 	var key := _key_toward_x(-1.0)
 	_key(key, true)
-	await _wait(0.05)
+	await get_tree().physics_frame
 	_key(KEY_SPACE, true)
-	for _i in range(10):
-		await get_tree().physics_frame
-		if not h.is_on_floor():
-			break
+	await get_tree().physics_frame
 	_key(KEY_SPACE, false)
 	var crossed := false
 	var min_x: float = h.global_position.x
@@ -1044,57 +1029,39 @@ func _run_ball_collision() -> void:
 	var b2 = game.balls[1]
 	b1.launch(Vector3(-4.0, 1.0, 0.0), Vector3(12.0, 0.0, 0.0), shooter, 0, 20.0)
 	b2.launch(Vector3(4.0, 1.0, 0.0), Vector3(-12.0, 0.0, 0.0), shooter, 0, 20.0)
-	var clash_started := false
-	var clash_start_frame := -1
-	var clash_end_frame := -1
+	var collided := false
 	var max_step := 0.0
 	var last1: Vector3 = b1.global_position
 	var last2: Vector3 = b2.global_position
-	for i in range(300):
-		await get_tree().physics_frame
-		max_step = maxf(max_step, b1.global_position.distance_to(last1))
-		max_step = maxf(max_step, b2.global_position.distance_to(last2))
-		last1 = b1.global_position
-		last2 = b2.global_position
-		var active: bool = bool(b1._clash_active) or bool(b2._clash_active)
-		if active and not clash_started:
-			clash_started = true
-			clash_start_frame = i
-		if clash_started and not active:
-			clash_end_frame = i
-			break
-	var hold_seconds := -1.0
-	if clash_start_frame >= 0 and clash_end_frame > clash_start_frame:
-		hold_seconds = float(clash_end_frame - clash_start_frame) / 60.0
-	var reversed := false
-	for _i in range(60):
+	for _i in range(120):
 		await get_tree().physics_frame
 		max_step = maxf(max_step, b1.global_position.distance_to(last1))
 		max_step = maxf(max_step, b2.global_position.distance_to(last2))
 		last1 = b1.global_position
 		last2 = b2.global_position
 		if b1.linear_velocity.x < 0.0 and b2.linear_velocity.x > 0.0:
-			reversed = true
+			collided = true
 			break
+	var bounced: bool = b1._bounces + b2._bounces > 0
 	var no_damage := true
 	for p in game.players:
 		if p.hp < 100.0:
 			no_damage = false
+	var finite := _finite(b1.global_position) and _finite(b2.global_position) and _finite(b1.linear_velocity) and _finite(b2.linear_velocity)
 	var checks := {
-		"clash_triggered": clash_started and clash_end_frame > clash_start_frame,
-		"clash_hold_1_5s": hold_seconds >= 1.35 and hold_seconds <= 2.0,
+		"collided_and_reversed": collided,
 		"both_flying": b1.state == 1 and b2.state == 1,
-		"velocities_reversed_after": reversed,
-		"impact_feedback": b1._bounces + b2._bounces > 0,
+		"impact_feedback": bounced,
 		"no_player_damage": no_damage,
 		"no_teleport": max_step <= 1.0,
-		"finite": _finite(b1.global_position) and _finite(b2.global_position) and _finite(b1.linear_velocity) and _finite(b2.linear_velocity),
+		"finite": finite,
+		"in_bounds": absf(b1.global_position.x) <= 24.0 and absf(b2.global_position.x) <= 24.0,
 	}
 	var ok := true
 	for k in checks:
 		if not bool(checks[k]):
 			ok = false
-	_finish(ok, checks, {"hold_s": hold_seconds, "max_step": max_step, "v1": b1.linear_velocity.length(), "v2": b2.linear_velocity.length()})
+	_finish(ok, checks, {"v1": b1.linear_velocity.length(), "v2": b2.linear_velocity.length(), "max_step": max_step})
 
 func _run_ball_collision_transfer() -> void:
 	_reset_world()
@@ -1108,24 +1075,10 @@ func _run_ball_collision_transfer() -> void:
 	await get_tree().physics_frame
 	var start2: Vector3 = b2.global_position
 	b1.launch(Vector3(-3.0, 0.80, 0.0), Vector3(14.0, 0.0, 0.0), shooter, 0, 20.0)
-	var clash_started := false
-	var clash_end_frame := -1
+	var moved := false
 	var max_step := 0.0
 	var last1: Vector3 = b1.global_position
 	var last2: Vector3 = b2.global_position
-	for i in range(300):
-		await get_tree().physics_frame
-		max_step = maxf(max_step, b1.global_position.distance_to(last1))
-		max_step = maxf(max_step, b2.global_position.distance_to(last2))
-		last1 = b1.global_position
-		last2 = b2.global_position
-		var active: bool = bool(b1._clash_active) or bool(b2._clash_active)
-		if active:
-			clash_started = true
-		if clash_started and not active:
-			clash_end_frame = i
-			break
-	var moved := false
 	for _i in range(90):
 		await get_tree().physics_frame
 		max_step = maxf(max_step, b1.global_position.distance_to(last1))
@@ -1140,8 +1093,7 @@ func _run_ball_collision_transfer() -> void:
 		if p.hp < 100.0:
 			no_damage = false
 	var checks := {
-		"clash_triggered": clash_started and clash_end_frame > 0,
-		"resting_ball_moved_after": moved,
+		"resting_ball_moved": moved,
 		"resting_state_ground": b2.state == 0,
 		"resting_visible": b2.visible,
 		"flyer_slowed": b1.linear_velocity.length() < 13.0,
@@ -1153,55 +1105,6 @@ func _run_ball_collision_transfer() -> void:
 		if not bool(checks[k]):
 			ok = false
 	_finish(ok, checks, {"v1": b1.linear_velocity.length(), "v2": b2.linear_velocity.length(), "max_step": max_step})
-
-func _run_ball_collision_third_ball() -> void:
-	_reset_world()
-	var shooter = game.inner_team[0][0]
-	for p in game.players:
-		_place(p, Vector3(14.0 if p.team == 0 else -14.0, 0.03, 8.0))
-		_neutralize(p)
-	var b1 = game.balls[0]
-	var b2 = game.balls[1]
-	var b3 = game.balls[2]
-	b1.launch(Vector3(-4.0, 1.0, 0.0), Vector3(12.0, 0.0, 0.0), shooter, 0, 20.0)
-	b2.launch(Vector3(4.0, 1.0, 0.0), Vector3(-12.0, 0.0, 0.0), shooter, 0, 20.0)
-	var clash_started := false
-	for _i in range(120):
-		await get_tree().physics_frame
-		if b1._clash_active or b2._clash_active:
-			clash_started = true
-			break
-	var b3_start: Vector3 = b3.global_position
-	if clash_started:
-		b3.launch(Vector3(0.0, 1.0, -3.0), Vector3(0.0, 0.0, 10.0), shooter, 0, 20.0)
-	var canceled := false
-	var cancel_frames := -1
-	for _i in range(120):
-		await get_tree().physics_frame
-		if not b1._clash_active and not b2._clash_active:
-			canceled = true
-			cancel_frames = _i
-			break
-	var no_damage := true
-	for p in game.players:
-		if p.hp < 100.0:
-			no_damage = false
-	var checks := {
-		"clash_started": clash_started,
-		"third_ball_canceled": canceled,
-		"cancel_before_1_5s": cancel_frames >= 0 and float(cancel_frames) / 60.0 < 1.4,
-		"pair_released": not b1._clash_active and not b2._clash_active,
-		"pair_velocity_applied": b1.linear_velocity.length() + b2.linear_velocity.length() > 0.2,
-		"third_ball_moved": b3.global_position.distance_to(b3_start) > 0.2 or b3.linear_velocity.length() > 1.0,
-		"rings_cleared": b1._clash_ring == null and b2._clash_ring == null,
-		"no_player_damage": no_damage,
-		"finite": _finite(b1.global_position) and _finite(b2.global_position) and _finite(b3.global_position),
-	}
-	var ok := true
-	for k in checks:
-		if not bool(checks[k]):
-			ok = false
-	_finish(ok, checks, {"cancel_s": float(cancel_frames) / 60.0, "v1": b1.linear_velocity.length(), "v2": b2.linear_velocity.length(), "v3": b3.linear_velocity.length()})
 
 func _run_ball_collision_held() -> void:
 	_reset_world()

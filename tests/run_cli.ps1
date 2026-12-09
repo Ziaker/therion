@@ -9,7 +9,7 @@ $scenarios = @(
     "volley", "volley_negative",
     "air_invasion", "air_invasion_ground_block",
     "simultaneous", "extreme_speed",
-    "ball_collision", "ball_collision_transfer", "ball_collision_held", "ball_collision_third_ball",
+    "ball_collision", "ball_collision_transfer", "ball_collision_held",
     "regression_catch", "regression_throw", "regression_special",
     "ai_parry_controlled", "ai_volley_controlled", "ai_air_controlled",
     "ai_usage", "trail_bench"

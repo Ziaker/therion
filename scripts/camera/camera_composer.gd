@@ -37,6 +37,7 @@ var shake_offset := Vector3.ZERO
 var drift := 0.0
 var windup := false
 var movement_basis := Basis()
+var clash_envelope := 0.0
 
 var _noise := CameraNoise.new(NOISE_SEED)
 var _time := 0.0
@@ -309,7 +310,7 @@ func evaluate(ctx: CameraContext, delta: float, snap: bool = false, reset_histor
 	var neutral := profile.fov_neutral
 	var fov_add_out := clampf(_fov_add_smooth * intensity * wind, 0.0, MAX_CONTINUOUS_FOV_ADD)
 	aim_fov = CameraSafety.clamp_fov(neutral + fov_add_out)
-	visible_fov = CameraSafety.clamp_fov(aim_fov + impulse_fov)
+	visible_fov = CameraSafety.clamp_fov(aim_fov + impulse_fov + 3.0 * clampf(clash_envelope, 0.0, 1.0))
 	fov_target = CameraSafety.clamp_fov(
 		neutral + clampf(fov_add_target * intensity * wind, 0.0, MAX_CONTINUOUS_FOV_ADD) + impulse_fov
 	)
@@ -526,6 +527,10 @@ func _update_impulses(dt: float) -> void:
 	_imp_roll_total = clampf(_imp_roll_total, -1.2, 1.2)
 	if _imp_push_total.length_squared() > MAX_IMPULSE_PUSH * MAX_IMPULSE_PUSH:
 		_imp_push_total = _imp_push_total.normalized() * MAX_IMPULSE_PUSH
+
+
+func set_clash_envelope(value: float) -> void:
+	clash_envelope = clampf(value, 0.0, 1.0)
 
 
 func add_impulse(kind: String, strength: float = 1.0, data: Dictionary = {}) -> void:

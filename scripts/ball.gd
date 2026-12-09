@@ -11,7 +11,6 @@ enum AttackProfile { NORMAL, PASS, POWER, PARRY, VOLLEY, RICOCHET }
 const BALL_SCENE: PackedScene = preload("res://assets/models/ball.glb")
 const TRAIL_SHADER: Shader = preload("res://shaders/ball_trail_ribbon.gdshader")
 const SONIC_RING_SHADER: Shader = preload("res://shaders/ball_sonic_ring.gdshader")
-const CLASH_RING_SHADER: Shader = preload("res://shaders/ball_shock_ring.gdshader")
 const SPARK_DISC_SHADER: Shader = preload("res://vfx/shaders/soft_disc.gdshader")
 const BALL_CONTACT_SHADOW_SCRIPT = preload("res://scripts/ball_contact_shadow.gd")
 const BALL_IMPACT_FX_SCRIPT = preload("res://scripts/ball_impact_fx.gd")
@@ -35,8 +34,6 @@ const RICOCHET_MIN_SPEED := 6.5
 const SWEEP_STEP := 0.32
 const SWEEP_MAX_STEPS := 10
 const STATE_NAMES := ["GROUND", "FLYING", "HELD"]
-const CLASH_DURATION := 1.5
-const CLASH_RELEASE_COOLDOWN := 0.35
 
 ## Paleta do smear/trail da bola: preto + o laranja da bola (substitui o branco/cinza).
 const SMEAR_ORANGE := Color(1.0, 0.541, 0.239)
@@ -97,12 +94,17 @@ var _last_impact_speed := 0.0
 var _idle_time := 0.0
 var _unreachable_timer := 0.0
 var _clash_active := false
+var _clash_pending := false
 var _clash_timer := 0.0
 var _clash_partner: Node = null
 var _clash_velocity := Vector3.ZERO
 var _clash_angular := Vector3.ZERO
-var _clash_ring: Node = null
 var _clash_cooldown := 0.0
+var _clash_session = null
+var _clash_visual_time := 0.0
+var _clash_prev_freeze := false
+var _clash_saved_velocity := Vector3.ZERO
+var _clash_saved_angular := Vector3.ZERO
 
 # Rastro 3D reutilizável com ImmediateMesh (sem alocar SurfaceTool a cada frame)
 var _trail_node: MeshInstance3D
@@ -247,10 +249,13 @@ func setup(p_game: Node, p_spawn: Vector3) -> void:
 	reset_to_spawn()
 
 func reset_to_spawn() -> void:
-	_clear_fx()
-	if _clash_active:
-		_release_clash(true)
+	_end_clash_for_operation("reset")
 	_clash_cooldown = 0.0
+	_clash_session = null
+	_clash_active = false
+	_clash_pending = false
+	_clash_partner = null
+	_clear_fx()
 	state = BallState.GROUND
 	attack_profile = AttackProfile.NORMAL
 	team = -1
@@ -308,6 +313,7 @@ func launch(
 	target: Node = null,
 	profile_override: int = -1
 ) -> void:
+	_end_clash_for_operation("launch")
 	_clear_fx()
 	state = BallState.FLYING
 	team = owner_team
@@ -375,6 +381,7 @@ func launch(
 
 ## Tapa / Parry: inverte dono, direção e amplifica velocidade mantendo a bola letal.
 func deflect_parry(parrier: Node, new_vel: Vector3, bonus_damage: float = 8.0) -> void:
+	_end_clash_for_operation("parry")
 	_clear_fx()
 	state = BallState.FLYING
 	attack_profile = AttackProfile.PARRY
@@ -514,44 +521,6 @@ func _spawn_sonic_ring(pos: Vector3, dir: Vector3, scale_mult: float, edge_col: 
 			ring.queue_free()
 	)
 
-func _spawn_clash_ring(pos: Vector3, dir: Vector3) -> MeshInstance3D:
-	var host := get_parent()
-	if host == null:
-		return null
-	var ring := MeshInstance3D.new()
-	var q := QuadMesh.new()
-	q.size = Vector2(3.0, 3.0)
-	ring.mesh = q
-	ring.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	var mat := ShaderMaterial.new()
-	mat.shader = CLASH_RING_SHADER
-	mat.set_shader_parameter("color", Color(1.0, 0.91, 0.55, 0.95))
-	mat.set_shader_parameter("progress", 0.0)
-	mat.set_shader_parameter("seed", randf())
-	ring.material_override = mat
-	host.add_child(ring)
-	_transient_rings.append(ring)
-
-	var d := dir.normalized() if dir.length_squared() > 0.0001 else Vector3.FORWARD
-	var up := Vector3.UP if absf(d.dot(Vector3.UP)) < 0.95 else Vector3.RIGHT
-	ring.global_transform = Transform3D(Basis.looking_at(d, up), pos)
-
-	var tw := ring.create_tween()
-	tw.bind_node(ring)
-	var anim := func(t: float) -> void:
-		if not is_instance_valid(ring):
-			return
-		mat.set_shader_parameter("progress", t)
-		var sc := lerpf(0.85, 1.25, ease(t, 0.4))
-		ring.scale = Vector3(sc, sc, sc)
-	tw.tween_method(anim, 0.0, 1.0, CLASH_DURATION)
-	tw.tween_callback(func() -> void:
-		_transient_rings.erase(ring)
-		if is_instance_valid(ring):
-			ring.queue_free()
-	)
-	return ring
-
 func pick_up(player: Node) -> bool:
 	if not can_pickup():
 		return false
@@ -560,6 +529,8 @@ func pick_up(player: Node) -> bool:
 	return true
 
 func capture(player: Node) -> void:
+	if _clash_active or _clash_pending:
+		return
 	var pos := global_position
 	_enter_held_state(player)
 	_ensure_fx()
@@ -568,8 +539,7 @@ func capture(player: Node) -> void:
 	captured.emit(pos)
 
 func _enter_held_state(player: Node) -> void:
-	if _clash_active:
-		_release_clash(true)
+	_end_clash_for_operation("held")
 	state = BallState.HELD
 	attack_profile = AttackProfile.NORMAL
 	team = player.team
@@ -595,6 +565,7 @@ func _enter_held_state(player: Node) -> void:
 	collision_mask = 0
 
 func drop_from_player(player: Node) -> void:
+	_end_clash_for_operation("drop")
 	_clear_fx()
 	state = BallState.GROUND
 	attack_profile = AttackProfile.NORMAL
@@ -636,6 +607,7 @@ func drop_from_player(player: Node) -> void:
 ## voleio) até MAX_RICOCHETS, até a velocidade cair abaixo do limiar ou até
 ## tocar o chão. Não usa direção aleatória nem "homing" na resolução do rebote.
 func bounce_off_hit(pos: Vector3, incoming_vel: Vector3, victim: Node = null) -> void:
+	_end_clash_for_operation("ricochet")
 	_clear_fx()
 	if victim != null and is_instance_valid(victim):
 		_hit_history[victim.get_instance_id()] = VICTIM_IMMUNITY_TIME
@@ -722,6 +694,7 @@ func bounce_off_hit(pos: Vector3, incoming_vel: Vector3, victim: Node = null) ->
 	bounced.emit(global_position, in_speed, false)
 
 func drop_at(pos: Vector3) -> void:
+	_end_clash_for_operation("drop")
 	_clear_fx()
 	state = BallState.GROUND
 	attack_profile = AttackProfile.NORMAL
@@ -754,9 +727,8 @@ func drop_at(pos: Vector3) -> void:
 		_fx.drop(global_position)
 
 func consume() -> void:
+	_end_clash_for_operation("consume")
 	_clear_fx()
-	if _clash_active:
-		_release_clash(true)
 	state = BallState.HELD
 	attack_profile = AttackProfile.NORMAL
 	thrown_by = null
@@ -780,9 +752,13 @@ func consume() -> void:
 	_unreachable_timer = 0.0
 
 func can_pickup() -> bool:
+	if _clash_active or _clash_pending:
+		return false
 	return state == BallState.GROUND and pickable and visible and global_position.y < 1.4
 
 func can_volley_by(player: Node) -> bool:
+	if _clash_active or _clash_pending:
+		return false
 	if state != BallState.FLYING or not visible or global_position.y < 0.30:
 		return false
 	if player == null or not is_instance_valid(player):
@@ -814,8 +790,8 @@ func _process(delta: float) -> void:
 	if state == BallState.HELD or visual == null or not visual.visible:
 		return
 	_idle_time += delta
-	if _clash_active:
-		var pulse := 0.5 + 0.5 * sin(Time.get_ticks_msec() * 0.02)
+	if _clash_active or _clash_pending:
+		var pulse := 0.5 + 0.5 * sin(_clash_visual_time * 38.0)
 		_hit_flash = maxf(_hit_flash, 0.30 + 0.40 * pulse)
 		_wobble = maxf(_wobble, 0.08 + 0.10 * pulse)
 	_trail_time += delta
@@ -874,112 +850,150 @@ func _on_body_entered(body: Node) -> void:
 func _handle_ball_clash(other: Node) -> void:
 	if other == null or not is_instance_valid(other) or not (other is RigidBody3D):
 		return
-	# Se o outro jÃ¡ estÃ¡ em um choque, esta Ã© a terceira bola: cancela o lock
-	# e deixa a colisÃ£o fÃ­sica imediata acontecer como antes.
-	if bool(other.get("_clash_active")):
-		if other.get("_clash_partner") == self:
-			return
-		other.call("_cancel_ball_clash")
-		_clash_cooldown = CLASH_RELEASE_COOLDOWN
+	var d = _clash_director()
+	if d != null:
+		d.report_contact(self, other)
 		return
-	if _clash_active:
-		if other == _clash_partner:
-			return
-		_cancel_ball_clash()
+	# Fallback when the director is not present (tool scenes / ball-only tests):
+	# feedback only. The authoritative lock never lives here.
+	if _impact_vfx_cd > 0.0:
 		return
-	if _clash_cooldown > 0.0 or float(other.get("_clash_cooldown")) > 0.0:
-		return
-	var other_body := other as RigidBody3D
-	var other_pre = other_body.get("_frame_velocity")
-	var other_v: Vector3 = other_pre if other_pre is Vector3 else other_body.linear_velocity
-	var relative_speed: float = (_frame_velocity - other_v).length()
+	var other_vel: Vector3 = (other as RigidBody3D).linear_velocity
+	var relative_speed: float = (linear_velocity - other_vel).length()
 	if relative_speed < 1.8:
 		return
+	_impact_vfx_cd = 0.10
 	var normal := _contact_normal()
-	if normal.length_squared() < 0.001:
-		normal = (other_body.global_position - global_position).normalized()
-	_start_ball_clash(other, normal, relative_speed)
+	var pwr := clampf(0.10 + relative_speed / 50.0, 0.10, 0.34)
+	_impact(pwr, normal)
+	_wobble = maxf(_wobble, pwr * 0.45)
+	_bounces += 1
+	_last_impact_speed = relative_speed
+	var contact_pos := _contact_position(false)
+	_ensure_fx()
+	if _fx != null and is_instance_valid(_fx) and _camera_distance_sq() > 25.0:
+		_fx.bounce_wall(contact_pos, normal, relative_speed)
+	bounced.emit(contact_pos, relative_speed, false)
+	if game != null and game.has_method("spawn_impact_vfx") and _camera_distance_sq() > 25.0:
+		game.spawn_impact_vfx(contact_pos, relative_speed)
 
-func _start_ball_clash(other: Node, normal: Vector3, relative_speed: float) -> void:
-	if _clash_active or bool(other.get("_clash_active")):
+
+# ---------------------------------------------------------------------------
+# Power Clash hold API. The director/session owns time and physics; the ball
+# only stores its own hold state so collisions, pickup and damage stay guarded
+# from the first tick.
+# ---------------------------------------------------------------------------
+func _clash_director():
+	if game != null and is_instance_valid(game) and game.has_method("get_power_clash_director"):
+		return game.call("get_power_clash_director")
+	return null
+
+
+func clash_provisional_begin(partner: Node) -> bool:
+	if _clash_active or _clash_pending:
+		return false
+	_clash_prev_freeze = freeze
+	_clash_saved_velocity = linear_velocity
+	_clash_saved_angular = angular_velocity
+	_clash_pending = true
+	_clash_active = false
+	_clash_partner = partner
+	_clash_visual_time = 0.0
+	_clash_timer = 0.0
+	_clear_trail()
+	_smear_current = 0.0
+	_ghost_cd = 0.35
+	freeze = true
+	linear_velocity = Vector3.ZERO
+	angular_velocity = Vector3.ZERO
+	return true
+
+
+func clash_provisional_abort(restore_velocity := true) -> void:
+	if not _clash_pending:
 		return
-	var other_body := other as RigidBody3D
-	var n := other_body.global_position - global_position
-	if n.length_squared() < 0.0001:
-		n = normal
-	if n.length_squared() < 0.0001:
-		return
-	n = n.normalized()
-	var other_pre = other_body.get("_frame_velocity")
-	var vB_pre: Vector3 = other_pre if other_pre is Vector3 else other_body.linear_velocity
-	var vA_pre: Vector3 = _frame_velocity
-	var vn := (vA_pre - vB_pre).dot(n)
-	if vn <= 0.01:
-		vn = (linear_velocity - other_body.linear_velocity).dot(n)
-	if vn <= 0.01:
-		return
-	var restitution := 0.36
-	var impulse := (1.0 + restitution) * vn * 0.5
+	_clash_pending = false
+	_clash_active = false
+	freeze = _clash_prev_freeze
+	if restore_velocity:
+		linear_velocity = _clash_saved_velocity
+		angular_velocity = _clash_saved_angular
+	else:
+		linear_velocity = Vector3.ZERO
+		angular_velocity = Vector3.ZERO
+	_clash_partner = null
+	_clash_timer = 0.0
+	_clash_visual_time = 0.0
+	_frame_velocity = linear_velocity
+	_last_pos = global_position
+
+
+func clash_hold_begin(session) -> void:
+	if not _clash_pending:
+		_clash_prev_freeze = freeze
+		_clash_saved_velocity = linear_velocity
+		_clash_saved_angular = angular_velocity
+		_clear_trail()
+		_smear_current = 0.0
+		_ghost_cd = 0.35
+	_clash_pending = false
 	_clash_active = true
-	_clash_timer = CLASH_DURATION
-	_clash_partner = other
-	_clash_velocity = vA_pre - n * impulse
-	_clash_angular = angular_velocity
+	_clash_session = session
+	_clash_timer = 1.5
+	_clash_visual_time = 0.0
 	freeze = true
 	linear_velocity = Vector3.ZERO
 	angular_velocity = Vector3.ZERO
 
-	other.set("_clash_active", true)
-	other.set("_clash_timer", CLASH_DURATION)
-	other.set("_clash_partner", self)
-	other.set("_clash_velocity", vB_pre + n * impulse)
-	other.set("_clash_angular", other_body.angular_velocity)
-	other_body.freeze = true
-	other_body.linear_velocity = Vector3.ZERO
-	other_body.angular_velocity = Vector3.ZERO
 
-	_impact(0.42, n)
-	other.call("_impact", 0.42, n)
-	_bounces += 1
-	other.set("_bounces", int(other.get("_bounces")) + 1)
-	_last_impact_speed = relative_speed
-	other.set("_last_impact_speed", relative_speed)
-
-	var mid := (global_position + other_body.global_position) * 0.5
-	_clash_ring = _spawn_clash_ring(mid, n)
-	bounced.emit(mid, relative_speed, false)
-	if game != null and game.has_method("add_camera_shake"):
-		game.add_camera_shake(0.18)
-
-func _release_clash(canceled: bool) -> void:
-	if not _clash_active:
+func clash_promote(session) -> void:
+	if _clash_active and _clash_session == session:
 		return
+	_clash_pending = false
+	_clash_active = true
+	_clash_session = session
+	if _clash_timer <= 0.0:
+		_clash_timer = 1.5
+
+
+func clash_hold_end(release_velocity: Vector3, release_angular: Vector3, apply := true) -> void:
 	_clash_active = false
+	_clash_pending = false
+	_clash_session = null
+	freeze = _clash_prev_freeze
+	if apply:
+		linear_velocity = release_velocity if release_velocity.is_finite() else Vector3.ZERO
+		angular_velocity = release_angular if release_angular.is_finite() else Vector3.ZERO
+	else:
+		linear_velocity = Vector3.ZERO
+		angular_velocity = Vector3.ZERO
+	_clash_partner = null
 	_clash_timer = 0.0
-	_clash_cooldown = CLASH_RELEASE_COOLDOWN
-	freeze = false
-	collision_layer = BALL_LAYER
-	collision_mask = ACTIVE_MASK
-	linear_velocity = _clash_velocity
-	angular_velocity = _clash_angular
+	_clash_visual_time = 0.0
+	_clash_velocity = linear_velocity
+	_clash_angular = angular_velocity
 	_last_pos = global_position
+	_frame_velocity = linear_velocity
 	sleeping = false
 	can_sleep = false
-	if is_instance_valid(_clash_ring):
-		_clash_ring.queue_free()
-	_clash_ring = null
-	_clash_partner = null
-	if not canceled:
-		_impact(0.22, _clash_velocity.normalized() if _clash_velocity.length_squared() > 0.0001 else Vector3.UP)
+	_configure_trail_theme()
+	_sync_visual()
 
-func _cancel_ball_clash() -> void:
-	if not _clash_active:
+
+func _end_clash_for_operation(reason: String) -> void:
+	if not _clash_active and not _clash_pending:
 		return
-	var partner = _clash_partner
-	_release_clash(true)
-	if partner != null and is_instance_valid(partner) and bool(partner.get("_clash_active")):
-		partner.call("_release_clash", true)
-	_clash_cooldown = CLASH_RELEASE_COOLDOWN
+	var d = _clash_director()
+	if d != null and d.has_method("end_for_ball"):
+		d.call("end_for_ball", self, reason)
+		return
+	clash_provisional_abort(true)
+	_clash_active = false
+	_clash_pending = false
+	_clash_session = null
+	_clash_partner = null
+	freeze = false
+	_clash_cooldown = 0.35
 
 func _contact_normal() -> Vector3:
 	var st := PhysicsServer3D.body_get_direct_state(get_rid())
@@ -1318,10 +1332,7 @@ func _update_shadow(delta: float = 0.0) -> void:
 func _physics_process(delta: float) -> void:
 	if state == BallState.HELD:
 		return
-	if _clash_active:
-		_clash_timer -= delta
-		if _clash_timer <= 0.0:
-			_release_clash(false)
+	if _clash_active or _clash_pending:
 		return
 	if _clash_cooldown > 0.0:
 		_clash_cooldown = maxf(0.0, _clash_cooldown - delta)
@@ -1394,14 +1405,9 @@ func _is_in_dead_zone(p: Vector3) -> bool:
 	# Presa acima da altura alcançável (ex.: topo de mureta)
 	if p.y >= 1.35:
 		return true
-	var hx: float = float(game.COURT_HX) if game != null and "COURT_HX" in game else 18.0
-	var hz: float = float(game.COURT_HZ) if game != null and "COURT_HZ" in game else 9.0
-	var outer_z: float = float(game.OUTER_Z) if game != null and "OUTER_Z" in game else 10.5
-	# Dentro da quadra interna (alcançável por internos até ±17.3 em X e ±8.3 em Z + raio 1.35)
-	var in_inner_reach := absf(p.x) <= (hx - 0.1) and absf(p.z) <= (hz + 0.5)
-	# Dentro da faixa lateral dos externos (X até ±17.8, Z próximo de ±outer_z)
-	var in_outer_reach := absf(p.x) <= (hx - 0.1) and absf(absf(p.z) - outer_z) <= 1.05
-	return not (in_inner_reach or in_outer_reach)
+	if game != null and game.has_method("is_ball_in_reach"):
+		return not game.is_ball_in_reach(p)
+	return false
 
 func _is_settled() -> bool:
 	if state != BallState.GROUND:
@@ -1411,6 +1417,8 @@ func _is_settled() -> bool:
 	return linear_velocity.length() < 0.18 and angular_velocity.length() < 1.0
 
 func _check_hits() -> void:
+	if _clash_active or _clash_pending:
+		return
 	if not is_inside_tree():
 		return
 	var world := get_world_3d()
@@ -1446,6 +1454,8 @@ func _check_hits() -> void:
 		prev = sample
 
 func _handle_player_hit(collider, pos: Vector3) -> bool:
+	if _clash_active or _clash_pending:
+		return false
 	if collider == null or not is_instance_valid(collider):
 		return false
 	if not collider.has_method("is_inner"):
@@ -1522,6 +1532,7 @@ func _clear_fx() -> void:
 		_fx.clear_all()
 
 func _exit_tree() -> void:
+	_end_clash_for_operation("removed")
 	for n in _transient_rings:
 		if is_instance_valid(n):
 			n.queue_free()

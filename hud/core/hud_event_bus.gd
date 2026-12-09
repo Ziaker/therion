@@ -223,3 +223,30 @@ func control_changed(old_player: Node, new_player: Node, reason: String) -> HudE
 	fields["value"] = 1 if _valid(new_player) and bool(new_player.get("is_human")) else 0
 	return push(HudEvent.Kind.CONTROL_CHANGED, fields)
 
+
+# ---------------------------------------------------------------------------
+# Power Clash
+# ---------------------------------------------------------------------------
+func clash_started(session) -> HudEvent:
+	var fields := {
+		"value": int(session.id) if session != null else 0,
+		"amount": float(session.time_left()) if session != null else 1.5,
+		"reason": "sustain",
+		"ball_id": String(session.ball_a.name) if session != null and _valid(session.ball_a) else "",
+		"other_id": String(session.ball_b.name) if session != null and _valid(session.ball_b) else "",
+		"data": {
+			"contact": session.contact_point if session != null else Vector3.ZERO,
+			"axis": session.axis if session != null else Vector3.RIGHT,
+		},
+	}
+	return push(HudEvent.Kind.CLASH_STARTED, fields)
+
+
+func clash_ended(run_id: int, reason: String, elapsed: float, relative: float = 0.0) -> HudEvent:
+	return push(HudEvent.Kind.CLASH_ENDED, {
+		"value": run_id,
+		"amount": elapsed,
+		"reason": reason,
+		"data": {"relative_speed": relative},
+	})
+

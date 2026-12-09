@@ -41,7 +41,6 @@ const BALL_COLORS := [
 	{"key": "impact_ring", "label": "Anel de impacto", "group": "impact", "uniform": "color", "default": Color(1.0, 0.985, 0.95), "preview": "ring"},
 	{"key": "impact_dust", "label": "Poeira", "group": "impact", "uniform": "color", "default": Color(0.97, 0.97, 0.96), "preview": "dust"},
 	{"key": "impact_grains", "label": "Grãos", "group": "impact", "uniform": "color", "default": Color(0.98, 0.98, 0.97), "preview": "grains"},
-	{"key": "impact_shards", "label": "Estilhaços", "group": "impact", "uniform": "", "default": Color(0.98, 0.98, 0.97), "preview": "shards"},
 	{"key": "impact_smear", "label": "Smear do impacto", "group": "impact", "uniform": "color", "default": Color(1.0, 0.99, 0.96), "preview": "impact_smear"},
 	{"key": "capture_flash", "label": "Flash de captura", "group": "impact", "uniform": "color", "default": Color(1.0, 0.99, 0.95), "preview": "capture_flash"},
 	{"key": "sonic_core", "label": "Núcleo sônico", "group": "impact", "uniform": "core_color", "default": Color(1.0, 0.541, 0.239), "preview": "sonic"},
@@ -63,7 +62,6 @@ var _tab_buttons: Dictionary = {}
 var _tab_bodies: Dictionary = {}
 var _ball_group_buttons: Dictionary = {}
 var _ball_group_bodies: Dictionary = {}
-var _ball_outer_scroll: ScrollContainer = null
 
 var _colors: Dictionary = {}
 var _color_pickers: Dictionary = {}
@@ -207,9 +205,9 @@ func _process(delta: float) -> void:
 			_preview_ball.position.y = sin(_preview_time * 1.7) * 0.035
 		if _preview_mat != null:
 			_preview_mat.set_shader_parameter("spin_twist", fmod(_preview_time * 0.7, TAU))
-			_preview_mat.set_shader_parameter("charge_level", 0.0)
-			_preview_mat.set_shader_parameter("pickable_pulse", 0.0)
-			_preview_mat.set_shader_parameter("hit_flash", 0.0)
+			_preview_mat.set_shader_parameter("charge_level", 0.35 + 0.25 * (0.5 + 0.5 * sin(_preview_time * 2.0)))
+			_preview_mat.set_shader_parameter("pickable_pulse", 0.55 + 0.45 * (0.5 + 0.5 * sin(_preview_time * 2.6)))
+			_preview_mat.set_shader_parameter("hit_flash", maxf(0.0, sin(_preview_time * 3.2) - 0.75) * 2.0)
 	_palette_tick += delta
 	if _palette_tick >= 0.18:
 		_palette_tick = 0.0
@@ -428,7 +426,6 @@ func _build_video_tab(parent: ScrollContainer) -> void:
 
 
 func _build_ball_tab(parent: ScrollContainer) -> void:
-	_ball_outer_scroll = parent
 	var v := _scroll_body(parent)
 	var top := HBoxContainer.new()
 	top.add_theme_constant_override("separation", 18)
@@ -470,23 +467,24 @@ func _build_ball_tab(parent: ScrollContainer) -> void:
 	for group_def in [["SUPERFÍCIE", "surface"], ["SHADER", "shader"], ["RASTRO", "trail"], ["IMPACTO", "impact"]]:
 		var b := _small_tab(String(group_def[0]), String(group_def[1]))
 		groups.add_child(b)
-	var group_host := VBoxContainer.new()
-	group_host.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	group_host.add_theme_constant_override("separation", 0)
+	var group_host := Control.new()
+	group_host.custom_minimum_size = Vector2(0, 380)
+	group_host.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	v.add_child(group_host)
 	for group_def in [["surface", "SUPERFÍCIE"], ["shader", "SHADER"], ["trail", "RASTRO"], ["impact", "IMPACTO"]]:
 		var gid := String(group_def[0])
-		var gv := VBoxContainer.new()
-		gv.visible = false
-		gv.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		group_host.add_child(gv)
-		_ball_group_bodies[gid] = gv
+		var sc := _make_scroll()
+		sc.visible = false
+		sc.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+		group_host.add_child(sc)
+		_ball_group_bodies[gid] = sc
 		var grid := GridContainer.new()
 		grid.columns = 2
 		grid.add_theme_constant_override("h_separation", 10)
 		grid.add_theme_constant_override("v_separation", 8)
 		grid.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		gv.add_child(grid)
+		var sb := _scroll_body(sc)
+		sb.add_child(grid)
 		for def in BALL_COLORS:
 			if String(def.group) != gid:
 				continue
@@ -994,7 +992,7 @@ func _update_preview_colors() -> void:
 		return
 	_preview_mat.set_shader_parameter("smear_strength", 0.0)
 	_preview_mat.set_shader_parameter("impact_frame", 0.0)
-	_preview_mat.set_shader_parameter("charge_level", 0.0)
+	_preview_mat.set_shader_parameter("charge_level", 0.45)
 
 
 func _on_node_added(node: Node) -> void:
@@ -1033,8 +1031,6 @@ func _scan_node(node: Node, depth: int) -> void:
 			mat = (gp.draw_pass_1 as QuadMesh).material
 	elif node is MultiMeshInstance3D:
 		mat = (node as MultiMeshInstance3D).material_override
-		if mat is StandardMaterial3D and _near_ball((node as Node3D).global_position):
-			(mat as StandardMaterial3D).albedo_color = _with_alpha(_colors.impact_shards, 0.92)
 	if mat is ShaderMaterial:
 		var sm := mat as ShaderMaterial
 		if sm.shader != null:
@@ -1042,13 +1038,6 @@ func _scan_node(node: Node, depth: int) -> void:
 			_tint_ball_shader(node, sm, shader_path)
 	for child in node.get_children():
 		_scan_node(child, depth + 1)
-
-
-func _near_ball(pos: Vector3) -> bool:
-	for b in game.get("balls"):
-		if is_instance_valid(b) and (b as Node3D).global_position.distance_squared_to(pos) < 4.0:
-			return true
-	return false
 
 
 func _tint_ball_shader(node: Node, mat: ShaderMaterial, path: String) -> void:
@@ -1202,9 +1191,6 @@ func debug_capture() -> void:
 	_set_ball_group("surface")
 	await get_tree().create_timer(0.2).timeout
 	await _game_capture("options_ball_surface")
-	await _scroll_ball_group("surface", true)
-	await _game_capture("options_ball_surface_bottom")
-	await _scroll_ball_group("surface", false)
 	_set_ball_color("base_color", Color(0.94, 0.28, 0.18))
 	_set_ball_color("stripe_color", Color(1.0, 0.9, 0.32))
 	_set_ball_color("rim_color", Color(0.95, 1.0, 0.95))
@@ -1216,9 +1202,6 @@ func debug_capture() -> void:
 	_set_ball_color("sparks", Color(1.0, 0.82, 0.3))
 	await get_tree().create_timer(0.3).timeout
 	await _game_capture("options_ball_trail")
-	await _scroll_ball_group("trail", true)
-	await _game_capture("options_ball_trail_bottom")
-	await _scroll_ball_group("trail", false)
 	_set_ball_group("impact")
 	_set_ball_color("impact_ring", Color(1.0, 0.72, 0.25))
 	_set_ball_color("impact_dust", Color(0.92, 0.9, 0.78))
@@ -1226,15 +1209,9 @@ func debug_capture() -> void:
 	_set_ball_color("sonic_edge", Color(1.0, 0.9, 0.55))
 	await get_tree().create_timer(0.3).timeout
 	await _game_capture("options_ball_impact")
-	await _scroll_ball_group("impact", true)
-	await _game_capture("options_ball_impact_bottom")
-	await _scroll_ball_group("impact", false)
 	_set_ball_group("shader")
 	await get_tree().create_timer(0.2).timeout
 	await _game_capture("options_ball_shader")
-	await _scroll_ball_group("shader", true)
-	await _game_capture("options_ball_shader_bottom")
-	await _scroll_ball_group("shader", false)
 	await get_tree().create_timer(0.2).timeout
 	close(false)
 	game.start_match()
@@ -1243,17 +1220,6 @@ func debug_capture() -> void:
 	await get_tree().create_timer(1.0).timeout
 	await _game_capture("options_in_game_2")
 	await get_tree().create_timer(0.2).timeout
-
-
-func _scroll_ball_group(_group: String, bottom: bool) -> void:
-	if _ball_outer_scroll == null:
-		return
-	await get_tree().process_frame
-	await get_tree().process_frame
-	var bar := _ball_outer_scroll.get_v_scroll_bar()
-	_ball_outer_scroll.scroll_vertical = int(bar.max_value) if bottom else 0
-	await get_tree().process_frame
-	await get_tree().create_timer(0.08).timeout
 
 
 func _game_capture(tag: String) -> void:
@@ -1349,13 +1315,6 @@ class ColorPreview:
 					var rr := r * (0.4 + 0.9 * fmod(float(i) * 0.37 + phase * 0.4, 1.0))
 					var rad := 2.2 if kind == "sparks" else 1.6
 					draw_circle(c + Vector2(cos(a), sin(a)) * rr, rad, tint)
-			"shards":
-				for i in range(7):
-					var a := phase * 1.2 + float(i) * 0.9
-					var rr := r * (0.5 + 0.8 * fmod(float(i) * 0.31 + phase * 0.35, 1.0))
-					var p := c + Vector2(cos(a), sin(a)) * rr
-					var dir := (p - c).normalized().rotated(0.8)
-					draw_colored_polygon(PackedVector2Array([p, p + dir * 6.0, p + Vector2(-dir.y, dir.x) * 3.0]), tint)
 			"ring":
 				var rr := r * (0.5 + 0.9 * pulse)
 				draw_arc(c, rr, 0, TAU, 40, Color(tint, 0.95 - pulse * 0.5), 2.0, true)

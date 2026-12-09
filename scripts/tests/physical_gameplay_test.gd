@@ -13,6 +13,7 @@ extends SceneTree
 ## - Nenhum script de gameplay/shaders é alterado. Nenhum Engine.time_scale.
 ## - Qualquer falha é reportada e o processo sai com código 1.
 
+const SupportTerritory = preload("res://scripts/support_territory.gd")
 const MAIN_SCENE := "res://main.tscn"
 const MAX_TICKS := 180
 const PRINT_TICKS := 24
@@ -62,10 +63,13 @@ func _run() -> void:
 	# P0-B / P0-C scenarios
 	await _scenario_possession_overwrite()
 	await _scenario_outer_pass()
+	await _scenario_outer_pass(true)
 	await _scenario_player_collision()
 	await _scenario_dead_ball_recovery()
 	await _scenario_air_invasion_snap()
+	await _scenario_outer_formation()
 	await _scenario_outer_lane()
+	await _scenario_outer_reach()
 	await _scenario_outer_collision()
 	await _scenario_pass_target_validation()
 	await _scenario_rejected_pass_continuity()
@@ -858,14 +862,17 @@ func _scenario_possession_overwrite() -> void:
 # ============================================================
 # 9) P0-B: passe físico inner -> outer
 # ============================================================
-func _scenario_outer_pass() -> void:
-	var scenario := "outer_pass"
+func _scenario_outer_pass(rear: bool = false) -> void:
+	var scenario := "outer_pass_rear" if rear else "outer_pass"
 	await _reset_to_playing()
 	var passer = main.human
-	var outer = main.outer_team[0][0]
+	var outer = main.outer_team[0][1 if rear else 0]
 	passer.global_position = Vector3(4.0, 0.03, 0.0)
-	outer.global_position = Vector3(-6.0, 0.03, 10.5)
+	outer.global_position = Vector3(-19.5, 0.03, 0.0) if rear else Vector3(-6.0, 0.03, 10.5)
 	passer.set_physics_process(false)
+	if rear:
+		for p in main.inner_team[1]:
+			p.global_position.z = 6.0 if p.index < 2 else -6.0
 	# Receiver physics off: the pass must be received by the ball's hit logic,
 	# not rescued by a post-landing pickup.
 	outer.set_physics_process(false)
@@ -1016,9 +1023,9 @@ func _scenario_dead_ball_recovery() -> void:
 	var scenario := "dead_ball_recovery"
 	await _reset_to_playing()
 	var positions := [
-		Vector3(19.0, 0.28, 0.0),
-		Vector3(0.0, 0.28, 12.0),
-		Vector3(19.0, 2.68, 12.0),
+		Vector3(21.35, 0.28, 12.35),
+		Vector3(0.0, 0.28, 12.4),
+		Vector3(-21.35, 0.28, -12.35),
 	]
 	var tracked: Array = []
 	for i in range(3):
@@ -1201,44 +1208,81 @@ func _scenario_air_invasion_snap() -> void:
 	})
 
 # ============================================================
-# 13) P0-B: externo anda dentro da própria faixa lateral
+# Formation is checked against literal approved coordinates, not the spawn helper.
 # ============================================================
-func _scenario_outer_lane() -> void:
-	var scenario := "outer_lane"
+func _scenario_outer_formation() -> void:
 	await _reset_to_playing()
-	var o = main.outer_team[0][0]
-	o.global_position = Vector3(-6.0, 0.03, 10.5)
-	o.velocity = Vector3.ZERO
-	o._knockback_vel = Vector3.ZERO
-	o._ai_timer = 999.0
-	o._ai_dir = Vector3.ZERO
-	o.set_physics_process(true)
-	await _wait_phys(3)
-	var z0: float = o.global_position.z
-	o._ai_dir = Vector3(0.0, 0.0, -1.0)
-	for _i in range(30):
-		await physics_frame
-	var z_in: float = o.global_position.z
-	o._ai_dir = Vector3(0.0, 0.0, 1.0)
-	for _i in range(15):
-		await physics_frame
-	var z_out: float = o.global_position.z
+	var expected := [[Vector3(-9, 0.03, 10.5), Vector3(-19.5, 0.03, 0), Vector3(-9, 0.03, -10.5)], [Vector3(9, 0.03, -10.5), Vector3(19.5, 0.03, 0), Vector3(9, 0.03, 10.5)]]
+	var ok := true
+	var checks := {}
+	for team in range(2):
+		ok = ok and main.outer_team[team].size() == 3
+		for i in range(3):
+			var p = main.outer_team[team][i]
+			var correct: bool = p.global_position.distance_to(expected[team][i]) < 0.25
+			checks["team_%d_slot_%d" % [team, i]] = correct
+			ok = ok and correct
+	_record("outer_formation", ok, checks, {})
 
-	var checks := {
-		"moved_inside_lane": z0 - z_in > 0.30,
-		"z_not_pinned_to_spawn": absf(z_in - z0) > 0.30,
-		"stayed_in_lane": z_out >= 9.69 and z_out <= 11.21,
-	}
-	var ok: bool = z0 - z_in > 0.30 and absf(z_in - z0) > 0.30 and z_out >= 9.69 and z_out <= 11.21
-	_record(scenario, ok, checks, {
-		"z_start": z0,
-		"z_after_inward": z_in,
-		"z_after_outward": z_out,
-		"spawn_z": o._spawn_z,
-	})
+# Traverse both rear corners through physics, then return to spawn on reset.
+func _scenario_outer_lane() -> void:
+	await _reset_to_playing()
+	var checks := {}
+	var ok := true
+	for team in range(2):
+		var o = main.outer_team[team][0]
+		# Freeze other players at positions outside the route, to isolate motion.
+		for ally in main.outer_team[team]:
+			if ally != o:
+				ally.global_position = Vector3(0, 0.03, 0)
+		var side := -1.0 if team == 0 else 1.0
+		o.global_position = Vector3(side * 14, 0.03, 10.5)
+		o.velocity = Vector3.ZERO
+		o._ai_timer = 999.0
+		o.set_physics_process(true)
+		var target := Vector3(side * 12, 0.03, -10.5)
+		var stayed_legal := true
+		var max_step := 0.0
+		var passed_back := false
+		for tick in range(600):
+			var before: Vector3 = o.global_position
+			o._ai_dir = SupportTerritory.direction(before, target, team)
+			await physics_frame
+			var after: Vector3 = o.global_position
+			var x := after.x * side
+			stayed_legal = stayed_legal and x >= 0.65 and x <= 20.25 and absf(after.z) <= 11.25 and (x >= 18.65 or absf(after.z) >= 9.65)
+			max_step = maxf(max_step, Vector2(after.x - before.x, after.z - before.z).length())
+			passed_back = passed_back or (x > 18.7 and absf(after.z) < 2.0)
+			if after.distance_to(target) < 0.3:
+				break
+		var reached: bool = o.global_position.distance_to(target) < 0.3
+		var passed: bool = reached and passed_back and stayed_legal and max_step < 0.2
+		checks["team_%d_reached_through_back" % team] = passed
+		ok = ok and passed
+		o.set_physics_process(false)
+	await _reset_to_playing()
+	for team in range(2):
+		var p = main.outer_team[team][1]
+		var correct: bool = absf(absf(p.global_position.x) - 19.5) < 0.15 and absf(p.global_position.z) < 0.15
+		checks["reset_back_%d" % team] = correct
+		ok = ok and correct
+	_record("outer_lane", ok, checks, {})
+
+func _scenario_outer_reach() -> void:
+	await _reset_to_playing()
+	var o = main.outer_team[0][1]
+	var unreachable = main.balls[0]
+	var reachable = main.balls[1]
+	unreachable.drop_at(Vector3(-9, 0.28, 0))
+	reachable.drop_at(Vector3(-19.5, 0.28, 4))
+	# drop_at() aplica 0,45 s de pickup delay; esperar liberar a coleta.
+	await _wait_phys(32)
+	var selected = main.get_nearest_pickable_ball(o.global_position, o)
+	var checks := {"rear_ball_selected": selected == reachable, "interior_rejected": not SupportTerritory.can_reach_ball(unreachable.global_position, 0), "rear_not_dead": not reachable._is_in_dead_zone(reachable.global_position)}
+	_record("outer_reach", checks.values().all(func(v): return v == true), checks, {})
 
 # ============================================================
-# 14) P0-B: colisão entre externos
+# 14) P0-B: deliberate shared-corridor collision setup (not initial formation)
 # ============================================================
 func _scenario_outer_collision() -> void:
 	var scenario := "outer_collision"
@@ -1518,12 +1562,8 @@ func _reach_info(b) -> Dictionary:
 				clampf(b.global_position.z, -8.3, 8.3)
 			)
 		else:
-			var pz: float = float(p._spawn_z)
-			if absf(b.global_position.z - pz) > 1.15:
-				continue
-			var min_x_outer: float = -17.3 if int(p.team) == 0 else 0.7
-			var max_x_outer: float = -0.7 if int(p.team) == 0 else 17.3
-			target = Vector3(clampf(b.global_position.x, min_x_outer, max_x_outer), 0.03, pz)
+			target = SupportTerritory.nearest(b.global_position, p.team)
+			target.y = 0.03
 		var d: float = target.distance_to(b.global_position)
 		if d < float(best["dist"]):
 			best["dist"] = d
