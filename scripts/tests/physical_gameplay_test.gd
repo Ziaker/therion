@@ -52,6 +52,9 @@ func _run() -> void:
 	print("PHYS_TEST match_started state=%d human=%s" % [int(main.match_state), str(main.human) if main.human else "null"])
 
 	await _scenario_damage()
+	await _scenario_impact_knockback()
+	await _scenario_ally_knockback()
+	await _scenario_ko_launch()
 	await _scenario_catch()
 	await _scenario_parry()
 	await _scenario_ricochet()
@@ -162,6 +165,103 @@ func _neutralize_inner(p: Node) -> void:
 # ============================================================
 # 1) Dano + knockback + rebote (colisão física real)
 # ============================================================
+# ============================================================
+# Knockback regressions: real offensive ball contact and body collisions
+# ============================================================
+func _impact_sample(shot_speed: float, damage: float, with_ally: bool, lethal: bool) -> Dictionary:
+	await _reset_to_playing()
+	var shooter = main.human
+	var victim = main.inner_team[1][0]
+	var ally = main.inner_team[1][1]
+	shooter.global_position = Vector3(4.0, 0.03, 0.0)
+	victim.global_position = Vector3(-4.0, 0.03, 0.0)
+	ally.global_position = Vector3(-6.0 if with_ally else -14.0, 0.03, 0.0 if with_ally else 5.0)
+	main.inner_team[1][2].global_position = Vector3(-14.0, 0.03, -5.0)
+	victim.set_physics_process(true)
+	ally.set_physics_process(true)
+	_neutralize_inner(victim)
+	_neutralize_inner(ally)
+	await _wait_phys(3)
+	if lethal:
+		victim.hp = 5.0
+	var hp0: float = victim.hp
+	var ally_hp: float = ally.hp
+	var start: Vector3 = victim.global_position
+	var ally_start: Vector3 = ally.global_position
+	var b = main.balls[0]
+	var origin := Vector3(3.3, 1.1, 0.0)
+	var aim: Vector3 = victim.global_position + Vector3(0.0, 1.0, 0.0)
+	b.launch(origin, main.compute_launch_velocity(origin, aim, shot_speed), shooter, 0, damage)
+	var hit := false
+	var peak := 0.0
+	var ally_peak := 0.0
+	var rise := 0.0
+	var travel := 0.0
+	var launch_speed := 0.0
+	for i in range(150):
+		await physics_frame
+		if victim.hp < hp0:
+			if not hit:
+				launch_speed = victim.velocity.length()
+			hit = true
+		peak = maxf(peak, victim._knockback_vel.length())
+		ally_peak = maxf(ally_peak, ally._knockback_vel.length())
+		rise = maxf(rise, victim.global_position.y - start.y)
+		travel = maxf(travel, start.x - victim.global_position.x)
+	var out := {
+		"hit": hit, "peak": peak, "ally_peak": ally_peak,
+		"ally_travel": ally_start.x - ally.global_position.x,
+		"ally_hp_unchanged": is_equal_approx(ally_hp, ally.hp),
+		"rise": rise, "travel": travel, "launch_speed": launch_speed,
+		"alive": victim.alive, "visible": victim.visible,
+		"collision_layer": victim.collision_layer,
+		"collision_mask": victim.collision_mask
+	}
+	return out
+
+func _scenario_impact_knockback() -> void:
+	var normal: Dictionary = await _impact_sample(22.0, 20.0, false, false)
+	var faster: Dictionary = await _impact_sample(30.0, 20.0, false, false)
+	var power: Dictionary = await _impact_sample(30.0, 28.0, false, false)
+	var checks := {
+		"all_hits": normal.hit and faster.hit and power.hit,
+		"speed_scales_impulse": faster.peak > normal.peak + 1.0,
+		"power_scales_impulse": power.peak > faster.peak + 1.0,
+		"normal_moves_away": normal.travel > 0.5,
+		"no_remote_ally_impulse": normal.ally_peak < 0.01,
+	}
+	var ok: bool = checks.values().all(func(v): return v == true)
+	_record("impact_knockback", ok, checks, {"normal": normal, "faster": faster, "power": power})
+
+func _scenario_ally_knockback() -> void:
+	var sample: Dictionary = await _impact_sample(30.0, 28.0, true, false)
+	var checks := {
+		"hit": sample.hit,
+		"ally_received_impulse": sample.ally_peak > 2.5,
+		"ally_moved_away": sample.ally_travel > 0.3,
+		"secondary_is_weaker": sample.ally_peak < sample.peak,
+		"no_friendly_hp_damage": sample.ally_hp_unchanged,
+	}
+	var ok: bool = checks.values().all(func(v): return v == true)
+	_record("ally_knockback", ok, checks, sample)
+
+func _scenario_ko_launch() -> void:
+	var sample: Dictionary = await _impact_sample(30.0, 28.0, true, true)
+	var defeated: bool = not sample.alive
+	var victim = main.inner_team[1][0]
+	await _reset_to_playing()
+	var checks := {
+		"hit": sample.hit,
+		"ko_immediate": defeated,
+		"horizontal_blast_off": sample.travel > 10.0,
+		"vertical_blast_off": sample.rise > 3.0,
+		"non_interactive": sample.collision_layer == 0 and sample.collision_mask == 0,
+		"hidden_after_flight": not sample.visible,
+		"reset_restores_body": victim.alive and victim.visible and victim._ko_flight_left == 0.0 and victim.collision_layer == 2 and victim.collision_mask == 11,
+	}
+	var ok: bool = checks.values().all(func(v): return v == true)
+	_record("ko_launch", ok, checks, sample)
+
 func _scenario_damage() -> void:
 	var scenario := "damage"
 	await _reset_to_playing()

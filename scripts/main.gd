@@ -853,10 +853,11 @@ func on_ball_hit(victim: Node, ball: Node, hit_pos: Vector3) -> void:
 			return
 	var hit_vel: Vector3 = ball.linear_velocity
 	var dmg: float = ball.damage
+	var source: Node = ball.thrown_by
+	# Read the incoming momentum BEFORE reflection changes the ball.
+	var impulse := _ball_impact_impulse(hit_vel, dmg)
 	ball.bounce_off_hit(hit_pos, hit_vel, victim)
-	if victim.has_method("apply_knockback") and hit_vel.length_squared() > 0.1:
-		victim.apply_knockback(hit_vel.normalized() * clampf(hit_vel.length() * 0.42, 4.0, 9.5))
-	victim.take_damage(dmg, ball.thrown_by, ball)
+	victim.take_damage(dmg, source, ball, impulse)
 	if victim == human or (human != null and is_instance_valid(human) and victim.global_position.distance_to(human.global_position) < 6.0):
 		on_camera_event("hit", clampf(hit_vel.length() / 28.0, 0.4, 1.3), {"position": hit_pos})
 	_update_hud()
@@ -865,6 +866,16 @@ func on_ball_hit(victim: Node, ball: Node, hit_pos: Vector3) -> void:
 		_announce("-%d HP" % int(dmg), 0.5)
 	if match_state == MatchState.PLAYING:
 		_start_hitstop(12)
+
+## Actual impact speed includes the existing thrower's running momentum,
+## parry/volley acceleration and losses from ricochets.
+## Damage scales impulse strength without modifying HP damage.
+func _ball_impact_impulse(incoming: Vector3, damage: float) -> Vector3:
+	var horizontal := Vector3(incoming.x, 0.0, incoming.z)
+	if horizontal.length_squared() <= 0.01 or damage <= 0.0:
+		return Vector3.ZERO
+	var strength := clampf(incoming.length() * 0.52 * sqrt(damage / 20.0), 0.0, 24.0)
+	return horizontal.normalized() * strength
 
 func _on_ball_bounced(_pos: Vector3, speed: float, _is_floor: bool) -> void:
 	if match_state != MatchState.PLAYING:
@@ -914,7 +925,13 @@ func try_special(player: Node) -> void:
 		if not is_instance_valid(target) or not target.alive:
 			continue
 		_special_flash(target.global_position)
-		target.take_damage(25.0, player)
+		# The existing four-charge special is an area strike, not a projectile.
+		# Keep its damage/targets/cost; give it a stronger radial impact.
+		var away: Vector3 = target.global_position - player.global_position
+		away.y = 0.0
+		if away.length_squared() <= 0.01:
+			away = Vector3.LEFT if player.team == 0 else Vector3.RIGHT
+		target.take_damage(25.0, player, null, _ball_impact_impulse(away.normalized() * 32.0, 25.0))
 		if match_state != MatchState.PLAYING:
 			break
 	_update_hud()
