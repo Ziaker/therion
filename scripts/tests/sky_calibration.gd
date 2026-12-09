@@ -116,33 +116,36 @@ func _measure_bounce() -> void:
 	_fresh(Vector3(0.0, 3.2, 12.0), Vector3(8.0, -2.0, 0.0))
 	var prev_y: float = ball.global_position.y
 	var prev_vy: float = ball.linear_velocity.y
+	var prev_vx: float = ball.linear_velocity.x
 	var bounces: Array = []
 	for i in range(90):
 		await physics_frame
 		var y: float = ball.global_position.y
 		var vy: float = ball.linear_velocity.y
 		var vx: float = ball.linear_velocity.x
-		if sprivate_bounce(prev_y, y) or (prev_vy < -0.5 and vy > 0.5 and y <= 0.55):
+		if (prev_vy < -0.5 and vy > 0.5 and y <= 0.55):
 			bounces.append({
 				"i": i,
 				"prev_y": prev_y,
 				"y": y,
 				"prev_vy": prev_vy,
 				"vy": vy,
+				"prev_vx": prev_vx,
 				"vx": vx,
 				"pos": ball.global_position,
 			})
 		prev_y = y
 		prev_vy = vy
+		prev_vx = vx
 		if bounces.size() >= 2:
 			break
 	for b in bounces:
 		var before := absf(float(b["prev_vy"]))
 		var after := absf(float(b["vy"]))
-		print("CALIB bounce i=%d y=%.4f prev_vy=%.4f vy=%.4f e_est=%.4f vx=%.4f keep_est=%.4f pos=(%.3f,%.3f,%.3f)" % [
+		print("CALIB bounce i=%d y=%.4f prev_vy=%.4f vy=%.4f e_est=%.4f prev_vx=%.4f vx=%.4f keep_est=%.4f pos=(%.3f,%.3f,%.3f)" % [
 			int(b["i"]), float(b["y"]), float(b["prev_vy"]), float(b["vy"]),
-			after / maxf(before, 0.0001), float(b["vx"]),
-			float(b["vx"]) / 8.0,
+			after / maxf(before, 0.0001), float(b["prev_vx"]), float(b["vx"]),
+			float(b["vx"]) / maxf(float(b["prev_vx"]), 0.0001),
 			float(b["pos"].x), float(b["pos"].y), float(b["pos"].z)
 		])
 	if bounces.is_empty():
@@ -158,11 +161,15 @@ func sprivate_bounce(prev_y: float, y: float) -> bool:
 func _measure_ccd_90() -> void:
 	# dispara a 90 m/s na diagonal descendente; mede se o primeiro contato é piso
 	# e se a bola não atravessa a parede.
-	_fresh(Vector3(8.0, 6.0, 10.0), Vector3(-40.0, -60.0, -20.0))
+	_fresh(Vector3(8.0, 3.0, 10.0), Vector3(-78.0, -44.0, -8.0))
+	var bounced := []
+	var cb := func(pos: Vector3, speed: float, is_floor: bool) -> void:
+		bounced.append({"pos": pos, "speed": speed, "floor": is_floor})
+	ball.connect("bounced", cb)
 	var first_contact := ""
 	var min_clearance := 999.0
 	var max_speed := 0.0
-	for i in range(30):
+	for i in range(40):
 		await physics_frame
 		var p: Vector3 = ball.global_position
 		max_speed = maxf(max_speed, ball.linear_velocity.length())
@@ -173,6 +180,10 @@ func _measure_ccd_90() -> void:
 		if first_contact == "" and (absf(p.x) > 21.9 or absf(p.z) > 12.9):
 			first_contact = "wall"
 			print("CALIB ccd first_wall i=%d pos=(%.3f,%.3f,%.3f)" % [i, p.x, p.y, p.z])
-	print("CALIB ccd result=%s min_clearance=%.4f max_speed=%.2f state=%s" % [
-		first_contact, min_clearance, max_speed, ball.state
+	for b in bounced:
+		print("CALIB ccd bounced floor=%s speed=%.2f pos=(%.3f,%.3f,%.3f)" % [
+			str(b["floor"]), float(b["speed"]), b["pos"].x, b["pos"].y, b["pos"].z
+		])
+	print("CALIB ccd result=%s min_clearance=%.4f max_speed=%.2f state=%s bounces=%d" % [
+		first_contact, min_clearance, max_speed, ball.state, bounced.size()
 	])
