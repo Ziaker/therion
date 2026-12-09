@@ -137,6 +137,7 @@ func _run() -> void:
 	await _test_profiles()
 	await _test_adapter()
 	await _test_context()
+	await _test_hp_animation()
 	await _test_events()
 	await _test_theme_switching()
 	await _test_thresholds()
@@ -309,6 +310,29 @@ func _test_context() -> void:
 	none_snap["observed_id"] = ""
 	ctx = ctrl._context_for(none_snap)
 	_check(ctx["kind"] == "none", "context_no_character", str(ctx))
+	await _dispose(rig)
+
+
+func _test_hp_animation() -> void:
+	print("HUD_TEST GROUP hp_animation")
+	var rig := _make_rig()
+	var fake: FakeGame = rig["fake"]
+	var ctrl = rig["ctrl"]
+	await process_frame
+	ctrl.begin_preview()
+	fake.human.hp = 100.0
+	ctrl.set_preview_snapshot(_snap(rig), true)
+	fake.human.hp = 40.0
+	ctrl.set_preview_snapshot(_snap(rig), false)
+	var first_display := float(ctrl.hp_display[0][0])
+	_check(is_equal_approx(float(fake.human.hp), 40.0), "hp_number_target_immediate")
+	_check(is_equal_approx(first_display, 100.0), "hp_bar_starts_previous", str(first_display))
+	ctrl._advance(0.10)
+	var mid := float(ctrl.hp_display[0][0])
+	_check(mid < 100.0 and mid > 40.0, "hp_bar_interpolates", str(mid))
+	ctrl._advance(0.25)
+	_check(is_equal_approx(float(ctrl.hp_display[0][0]), 40.0), "hp_bar_reaches_target", str(ctrl.hp_display[0][0]))
+	ctrl.end_preview()
 	await _dispose(rig)
 
 
