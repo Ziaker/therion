@@ -51,6 +51,7 @@ var pass_target: Node = null
 var spawn_point := Vector3.ZERO
 var pickable := true
 var ricochet_count := 0
+var curve_accel := Vector3.ZERO
 
 var _pickup_delay := 0.0
 var _life := 0.0
@@ -271,6 +272,7 @@ func reset_to_spawn() -> void:
 	pass_target = null
 	pickable = true
 	ricochet_count = 0
+	curve_accel = Vector3.ZERO
 	_hit_history.clear()
 	_pickup_delay = 0.0
 	_life = 0.0
@@ -317,7 +319,8 @@ func launch(
 	dmg: float,
 	as_pass: bool = false,
 	target: Node = null,
-	profile_override: int = -1
+	profile_override: int = -1,
+	p_curve_accel: Vector3 = Vector3.ZERO
 ) -> void:
 	_end_clash_for_operation("launch")
 	_clear_fx()
@@ -329,6 +332,7 @@ func launch(
 	pass_target = target
 	pickable = false
 	ricochet_count = 0
+	curve_accel = p_curve_accel if not as_pass else Vector3.ZERO
 	_hit_history.clear()
 	_pickup_delay = 0.0
 	_life = 0.0
@@ -399,6 +403,7 @@ func deflect_parry(parrier: Node, new_vel: Vector3, bonus_damage: float = 8.0) -
 	pass_target = null
 	pickable = false
 	ricochet_count = 0
+	curve_accel = Vector3.ZERO
 	_hit_history.clear()
 	_hit_history[parrier.get_instance_id()] = VICTIM_IMMUNITY_TIME
 	damage = clampf(damage + bonus_damage, 24.0, 42.0)
@@ -560,6 +565,7 @@ func _enter_held_state(player: Node) -> void:
 	pass_target = null
 	pickable = false
 	ricochet_count = 0
+	curve_accel = Vector3.ZERO
 	_hit_history.clear()
 	freeze = true
 	visible = false
@@ -587,6 +593,7 @@ func drop_from_player(player: Node) -> void:
 	pass_target = null
 	pickable = false
 	ricochet_count = 0
+	curve_accel = Vector3.ZERO
 	_hit_history.clear()
 	freeze = false
 	visible = true
@@ -620,6 +627,7 @@ func drop_from_player(player: Node) -> void:
 ## tocar o chão. Não usa direção aleatória nem "homing" na resolução do rebote.
 func bounce_off_hit(pos: Vector3, incoming_vel: Vector3, victim: Node = null) -> void:
 	_end_clash_for_operation("ricochet")
+	curve_accel = Vector3.ZERO
 	_clear_fx()
 	if victim != null and is_instance_valid(victim):
 		_hit_history[victim.get_instance_id()] = VICTIM_IMMUNITY_TIME
@@ -715,6 +723,7 @@ func drop_at(pos: Vector3) -> void:
 	pass_target = null
 	pickable = false
 	ricochet_count = 0
+	curve_accel = Vector3.ZERO
 	_hit_history.clear()
 	freeze = false
 	visible = true
@@ -747,6 +756,7 @@ func consume() -> void:
 	is_pass = false
 	pass_target = null
 	ricochet_count = 0
+	curve_accel = Vector3.ZERO
 	_hit_history.clear()
 	visible = false
 	if visual:
@@ -839,6 +849,7 @@ func _on_body_entered(body: Node) -> void:
 		state = BallState.GROUND
 		attack_profile = AttackProfile.NORMAL
 		ricochet_count = 0
+		curve_accel = Vector3.ZERO
 		pickable = true
 		is_pass = false
 		pass_target = null
@@ -1206,7 +1217,8 @@ func _update_visual(delta: float) -> void:
 		_ball_mat.set_shader_parameter("hit_flash", _hit_flash)
 		_ball_mat.set_shader_parameter("impact_frame", 1.0 if _impact_frame_timer > 0.0 else 0.0)
 		_ball_mat.set_shader_parameter("pickable_pulse", 1.0 if is_idle_pickable else 0.0)
-		_ball_mat.set_shader_parameter("spin_twist", clampf(speed * 0.06, 0.0, 1.35) if state == BallState.FLYING else 0.0)
+		var curve_twist := clampf(curve_accel.length() * 0.08, 0.0, 1.2)
+		_ball_mat.set_shader_parameter("spin_twist", clampf(speed * 0.06 + curve_twist, 0.0, 2.2) if state == BallState.FLYING else 0.0)
 		_ball_mat.set_shader_parameter("smear_strength", _smear_current)
 		_ball_mat.set_shader_parameter("velocity_world", linear_velocity)
 		if speed > 0.1:
@@ -1424,6 +1436,9 @@ func _physics_process(delta: float) -> void:
 		_unreachable_timer = 0.0
 
 	if state == BallState.FLYING and game and game.is_playing():
+		if not is_pass and curve_accel.length_squared() > 0.01:
+			var curve_fade := clampf(1.0 - _life * 0.65, 0.25, 1.0)
+			linear_velocity += curve_accel * (curve_fade * delta)
 		_check_hits()
 		if state != BallState.FLYING:
 			return
@@ -1433,6 +1448,7 @@ func _physics_process(delta: float) -> void:
 			is_pass = false
 			pass_target = null
 			ricochet_count = 0
+			curve_accel = Vector3.ZERO
 			pickable = true
 	_update_ground_motion(delta)
 	can_sleep = state == BallState.GROUND and _is_settled()

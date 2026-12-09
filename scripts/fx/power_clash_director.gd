@@ -18,6 +18,9 @@ extends Node
 const RendererScript = preload("res://scripts/fx/power_clash_renderer.gd")
 const SessionScript = preload("res://scripts/fx/power_clash_session.gd")
 const MIN_RELATIVE_SPEED := 1.8
+## Clash exige as DUAS bolas em voo e com velocidade horizontal alta.
+## Bola parada, rolando no chao ou caindo nao entra no clash.
+const MIN_BALL_SPEED := 6.5
 const RESTITUTION := 0.36
 const COOLDOWN := 0.35
 const NORMAL_LIFE := 0.22
@@ -63,7 +66,7 @@ func _physics_process(delta: float) -> void:
 		return
 	_snapshot_pre_velocities()
 	if game.has_method("is_clash_clock_running") and not bool(game.call("is_clash_clock_running")):
-		if sessions.size() > 0 and game.match_state in [0, 3]: # MENU, RESULT
+		if (sessions.size() > 0 or provisionals.size() > 0) and game.match_state in [0, 3]: # MENU, RESULT
 			end_all("match_end")
 		return
 	_classify_provisionals()
@@ -104,6 +107,14 @@ func _process(_delta: float) -> void:
 # ---------------------------------------------------------------------------
 func report_contact(a: Node, b: Node) -> void:
 	if a == null or b == null or not is_instance_valid(a) or not is_instance_valid(b) or a == b:
+		return
+	if game == null or not is_instance_valid(game):
+		return
+	# A sessao nunca pode nascer com o relogio parado (menu, resultado, pause):
+	# ela ficaria congelada sem tick para encerrar.
+	if game.has_method("is_playing") and not bool(game.call("is_playing")):
+		return
+	if game.has_method("is_clash_clock_running") and not bool(game.call("is_clash_clock_running")):
 		return
 	if not _is_active_ball(a) or not _is_active_ball(b):
 		return
@@ -149,6 +160,14 @@ func report_contact(a: Node, b: Node) -> void:
 
 	var pre_a := _pre_velocity(a)
 	var pre_b := _pre_velocity(b)
+	# As duas precisam estar em voo (FLYING) e com velocidade horizontal alta.
+	# Bola parada, rolando ou caindo nao gera Power Clash.
+	if int(a.get("state")) != 1 or int(b.get("state")) != 1:
+		return
+	var h_a := Vector2(pre_a.x, pre_a.z).length()
+	var h_b := Vector2(pre_b.x, pre_b.z).length()
+	if h_a < MIN_BALL_SPEED or h_b < MIN_BALL_SPEED:
+		return
 	var relative := (pre_a - pre_b).length()
 	if relative < MIN_RELATIVE_SPEED:
 		return
@@ -483,8 +502,17 @@ func _update_camera() -> void:
 
 func _cleanup_invalid() -> void:
 	for p in provisionals.duplicate():
-		if not is_instance_valid(p.get("a")) or not is_instance_valid(p.get("b")):
+		var pa = p.get("a")
+		var pb = p.get("b")
+		var a_ok: bool = pa != null and is_instance_valid(pa) and not pa.is_queued_for_deletion()
+		var b_ok: bool = pb != null and is_instance_valid(pb) and not pb.is_queued_for_deletion()
+		if not a_ok or not b_ok:
+			# Nao apagar em silencio: o parceiro valido precisa ser liberado.
 			provisionals.erase(p)
+			if a_ok and pa.has_method("clash_provisional_abort"):
+				pa.call("clash_provisional_abort", true)
+			if b_ok and pb.has_method("clash_provisional_abort"):
+				pb.call("clash_provisional_abort", true)
 	for i in range(sessions.size() - 1, -1, -1):
 		var s = sessions[i]
 		if not is_instance_valid(s) or s.is_finished():

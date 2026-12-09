@@ -19,6 +19,22 @@ const ACCEL := 38.0
 const GRAVITY := 26.0
 const JUMP_VELOCITY := 9.2
 const MOMENTUM_TRANSFER := 0.35
+const KNOCKBACK_MAX := 24.0
+const KNOCKBACK_DECEL := 14.0
+const KNOCKBACK_CHAIN_TRANSFER := 0.65
+const KNOCKBACK_CHAIN_MIN := 2.5
+const KNOCKBACK_LIFT_RATIO := 0.22
+const AIRBORNE_IMPACT_THRESHOLD := 45.0
+const AIRBORNE_LIFT_RATIO := 0.5
+const KNOCKDOWN_BASE := 0.25
+const KNOCKDOWN_PER_IMPULSE := 0.03
+const KNOCKDOWN_MAX := 1.0
+const MOMENTUM_FILL_TIME := 1.2
+const MOMENTUM_DECAY_TIME := 2.0
+const MOMENTUM_MAX_RATIO := 0.8
+const SPRINT_MULT := 1.45
+const KO_FLIGHT_TIME := 1.15
+const KO_FLIGHT_GRAVITY := 21.0
 const CATCH_WINDOW := 0.28
 const CATCH_COOLDOWN := 0.45
 const PARRY_WINDOW := 0.24
@@ -32,6 +48,10 @@ const AIR_RETURN_SPEED := 10.5
 const AREA_EPS := 0.002
 const THROW_SPEED := 22.0
 const PASS_SPEED := 16.0
+const CHARGE_HOLD_DURATION := 0.55
+const CHARGE_MAX_HOLD := 0.95
+const POWER_THROW_SPEED := 31.0
+const POWER_THROW_DAMAGE := 32.0
 
 const TEAM_TEAL := Color("#62c4b5")
 const TEAM_TERRA := Color("#ef9a78")
@@ -78,6 +98,13 @@ var _held_pop := 0.0
 var _hit_flash_timer := 0.0
 var _catch_pulse := 0.0
 var _knockback_vel := Vector3.ZERO
+var _knockback_chain: Dictionary = {}
+var _knockback_damage := 0.0
+var _airborne_knockback := false
+var _knockdown_timer := 0.0
+var _knockdown_recovery := 0.0
+var _run_momentum := 0.0
+var _ko_flight_left := 0.0
 var _breath_seed := 0.0
 var _prev_flat_vel := Vector3.ZERO
 var _camera_airborne := false
@@ -108,6 +135,9 @@ var dodge: DodgeController = null
 var _throw_phase := 0 # 0 none, 1 windup, 2 follow
 var _throw_timer := 0.0
 var _throw_target := Vector3.ZERO
+var _throw_hold_active := false
+var _throw_charge := 0.0
+var _throw_hold_time := 0.0
 var _ai_dmg_override := 0.0
 
 var _ai_timer := 0.0
@@ -285,6 +315,9 @@ func reset_for_match(spawn: Vector3) -> void:
 	air_invading = false
 	_throw_phase = 0
 	_throw_timer = 0.0
+	_throw_hold_active = false
+	_throw_charge = 0.0
+	_throw_hold_time = 0.0
 	_ai_dmg_override = 0.0
 	_ai_sprint_throw = false
 	_throw_lead_velocity = Vector3.ZERO
@@ -306,6 +339,13 @@ func reset_for_match(spawn: Vector3) -> void:
 	_hit_flash_timer = 0.0
 	_catch_pulse = 0.0
 	_knockback_vel = Vector3.ZERO
+	_knockback_chain = {}
+	_ko_flight_left = 0.0
+	_airborne_knockback = false
+	_knockdown_timer = 0.0
+	_knockdown_recovery = 0.0
+	_run_momentum = 0.0
+	visible = true
 	_prev_flat_vel = Vector3.ZERO
 	collision_layer = INNER_LAYER if role == Role.INNER else OUTER_LAYER
 	collision_mask = 1 | INNER_LAYER | OUTER_LAYER
@@ -339,8 +379,17 @@ func set_human(value: bool) -> void:
 	_ai_dir = Vector3.ZERO
 	_ai_target = null
 	_ai_timer = 0.0
+	if not is_human:
+		_cancel_throw_charge()
 	if _marker_top:
 		_set_marker_visible(is_human and alive)
+
+func _cancel_throw_charge() -> void:
+	_throw_hold_active = false
+	_throw_charge = 0.0
+	_throw_hold_time = 0.0
+	_throw_phase = 0
+	_throw_timer = 0.0
 
 func _set_marker_visible(value: bool) -> void:
 	if _marker_top:
@@ -350,6 +399,7 @@ func _set_marker_visible(value: bool) -> void:
 
 func _physics_process(delta: float) -> void:
 	if not alive:
+		_step_ko_flight(delta)
 		return
 	if catch_timer > 0.0:
 		var was_open := catch_timer > 0.0
@@ -401,12 +451,23 @@ func _physics_process(delta: float) -> void:
 		elif not air_invading and is_on_floor():
 			_ai_air_seen = false
 
+	if _throw_phase == 1 and not has_ball:
+		_throw_phase = 0
+		_throw_hold_active = false
+		_throw_charge = 0.0
+		_throw_hold_time = 0.0
 	if _throw_phase == 1:
 		_throw_timer -= delta
 		if is_human and game:
 			var aim: Vector3 = game.aim_point
 			_throw_target = Vector3(aim.x, 1.0, aim.z)
-		if _throw_timer <= 0.0:
+			if _throw_timer <= 0.0:
+				if _throw_hold_active and Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT) and _throw_hold_time < CHARGE_MAX_HOLD:
+					_throw_hold_time += delta
+					_throw_charge = clampf(_throw_hold_time / CHARGE_HOLD_DURATION, 0.0, 1.0)
+				else:
+					_release_throw()
+		elif _throw_timer <= 0.0:
 			_release_throw()
 	elif _throw_phase == 2:
 		_throw_timer -= delta
@@ -473,6 +534,12 @@ func _physics_process(delta: float) -> void:
 
 	if move_dir.length_squared() > 1.0:
 		move_dir = move_dir.normalized()
+	# Acumulo de corrida: enche correndo a >=80% do sprint, decai parado.
+	var max_run := (INNER_SPEED if role == Role.INNER else OUTER_SPEED) * SPRINT_MULT
+	if sprinting and is_on_floor() and speed >= max_run * 0.8:
+		_run_momentum = minf(1.0, _run_momentum + delta / MOMENTUM_FILL_TIME)
+	else:
+		_run_momentum = maxf(0.0, _run_momentum - delta / MOMENTUM_DECAY_TIME)
 	# Pulo e combate aéreo para o jogador humano interno
 	if is_human and role == Role.INNER and game != null and game.is_playing():
 		if is_on_floor() and Input.is_key_pressed(KEY_SPACE):
@@ -480,10 +547,31 @@ func _physics_process(delta: float) -> void:
 			if game.has_method("on_camera_event"):
 				game.on_camera_event("jump", 0.6)
 
-	var tx := move_dir.x * speed + _knockback_vel.x
-	var tz := move_dir.z * speed + _knockback_vel.z
-	_knockback_vel = _knockback_vel.move_toward(Vector3.ZERO, 24.0 * delta)
-	if dodge != null and dodge.mummy_active:
+	if _knockdown_timer > 0.0:
+		# Recuperacao relativa ao impulso: corpo no chao, sem acao, ate levantar.
+		_knockdown_timer = maxf(0.0, _knockdown_timer - delta)
+		velocity.x = 0.0
+		velocity.z = 0.0
+		velocity.y -= GRAVITY * delta
+		_constrain_velocity(delta)
+		move_and_slide()
+		_animate(delta, 0.0)
+		_update_marker()
+		return
+
+	var tx := move_dir.x * speed
+	var tz := move_dir.z * speed
+	if _knockback_vel.length_squared() > 0.01:
+		# Impulso aplicado direto, sem passar pelo ACCEL: o corpo perde o
+		# controle e desliza de verdade, em vez de o amortecimento comer o golpe.
+		velocity.x = _knockback_vel.x
+		velocity.z = _knockback_vel.z
+		_knockback_vel = _knockback_vel.move_toward(Vector3.ZERO, KNOCKBACK_DECEL * delta)
+		if _knockback_vel.length_squared() <= 0.01:
+			_knockback_vel = Vector3.ZERO
+			_knockback_chain = {}
+			_knockback_damage = 0.0
+	elif dodge != null and dodge.mummy_active:
 		velocity.x = dodge.mummy_dir.x * dodge.mummy_speed
 		velocity.z = dodge.mummy_dir.z * dodge.mummy_speed
 	elif dodge != null and dodge.human_active:
@@ -500,6 +588,14 @@ func _physics_process(delta: float) -> void:
 	var fall_speed := absf(velocity.y)
 	_constrain_velocity(delta)
 	move_and_slide()
+	_transfer_chain_contacts()
+	if _airborne_knockback and is_on_floor():
+		_airborne_knockback = false
+		_knockdown_timer = _knockdown_recovery
+		# O impacto no chao encerra o deslizamento; a recuperacao assume.
+		_knockback_vel = Vector3.ZERO
+		_knockback_chain = {}
+		_knockback_damage = 0.0
 	_update_territory()
 	var grounded_now := is_on_floor()
 	if is_human and _camera_airborne and grounded_now and game != null and game.has_method("on_camera_event"):
@@ -702,14 +798,19 @@ func _animate(delta: float, speed: float) -> void:
 		var smear_val := 0.0
 		if _throw_phase == 1:
 			var wind := 1.0 - clampf(_throw_timer / 0.2, 0.0, 1.0)
-			charge = wind
-			twist_val = wind * 1.4
-			smear_val = wind * 0.42
-			held_scale = Vector3(1.0 + 0.22 * wind, 1.0 - 0.30 * wind, 1.0 + 0.22 * wind) * pop
-			held_pos.z -= 0.18 * wind
-			held_pos.y += 0.08 * wind
-			_held_mesh.rotation.y += delta * (3.0 + 18.0 * wind)
-			_held_mesh.rotation.x += delta * (2.0 + 10.0 * wind)
+			var total_c := clampf(wind * 0.45 + _throw_charge * 0.55, 0.0, 1.0)
+			charge = total_c
+			twist_val = wind * 1.2 + _throw_charge * 1.6
+			smear_val = wind * 0.35 + _throw_charge * 0.65
+			var pulse_c := 1.0 + _throw_charge * 0.14 * sin(t * 28.0)
+			held_scale = Vector3((1.0 + 0.22 * wind) * pulse_c, (1.0 - 0.26 * wind) * pulse_c, (1.0 + 0.22 * wind) * pulse_c) * pop
+			held_pos.z -= 0.18 * wind + 0.12 * _throw_charge
+			held_pos.y += 0.08 * wind + 0.06 * _throw_charge
+			if _throw_charge > 0.15:
+				held_pos.x += sin(t * 42.0) * 0.025 * _throw_charge
+				held_pos.y += cos(t * 36.0) * 0.022 * _throw_charge
+			_held_mesh.rotation.y += delta * (3.0 + 18.0 * wind + 22.0 * _throw_charge)
+			_held_mesh.rotation.x += delta * (2.0 + 10.0 * wind + 14.0 * _throw_charge)
 		else:
 			if special_points >= SPECIAL_MAX:
 				charge = 0.72 + 0.26 * sin(t * 11.0)
@@ -796,6 +897,7 @@ func force_mummy_dash() -> void:
 		dodge.start_mummy(Vector3(-1.0, 0.0, 0.0))
 
 func on_match_result(winner_team: int) -> void:
+	_cancel_throw_charge()
 	if _mummy_ap == null:
 		return
 	_mummy_result = "victory" if winner_team == team else "defeat"
@@ -817,6 +919,8 @@ func mummy_audit_play(code: String, loop := false, spd := 1.0) -> void:
 	_mummy_ap.speed_scale = spd
 	_mummy_ap.play(n)
 func _try_pickup() -> void:
+	if is_knocked():
+		return
 	if game == null or not game.is_playing():
 		return
 	if has_ball or (held_ball != null and is_instance_valid(held_ball)):
@@ -843,6 +947,8 @@ func _begin_dodge_visual(p_dir: Vector3, _p_duration: float) -> void:
 
 
 func request_dodge(p_dir: Vector3 = Vector3.ZERO) -> bool:
+	if is_knocked():
+		return false
 	if dodge == null or not is_human or not alive or game == null or not game.is_playing():
 		return false
 	var flat := Vector3(p_dir.x, 0.0, p_dir.z)
@@ -852,11 +958,44 @@ func request_dodge(p_dir: Vector3 = Vector3.ZERO) -> bool:
 		flat = Vector3(sin(visual.rotation.y), 0.0, cos(visual.rotation.y))
 	if flat.length_squared() < 0.01:
 		return false
+	if _throw_phase == 1:
+		_throw_phase = 0
+		_throw_timer = 0.0
+		_throw_hold_active = false
+		_throw_charge = 0.0
+		_throw_hold_time = 0.0
 	return dodge.request_human(flat.normalized())
 
 
 func is_invulnerable() -> bool:
 	return dodge != null and dodge.is_invulnerable()
+
+
+## Reação da IA quando um inimigo executa uma Finta perto dela (pode morder a isca).
+func on_enemy_feint(feinter: Node) -> void:
+	if is_human or not alive or role != Role.INNER or has_ball or feinter == null or feinter.team == team:
+		return
+	if catch_cd > 0.0 or dodge == null or dodge.reaction_blocked():
+		return
+	var dist := global_position.distance_to(feinter.global_position)
+	if dist > 12.5:
+		return
+	var bite_chance := clampf(remap(dist, 4.0, 12.5, 0.72, 0.25), 0.25, 0.72)
+	if randf() < bite_chance:
+		dodge.mark_reacted(feinter)
+		if randf() < 0.65:
+			catch_timer = CATCH_WINDOW
+			catch_cd = CATCH_COOLDOWN
+			_catch_pending = true
+			catch_attempt_feedback()
+		else:
+			var away: Vector3 = global_position - feinter.global_position
+			away.y = 0.0
+			var side := Vector3(-away.z, 0.0, away.x).normalized() * (1.0 if randf() < 0.5 else -1.0)
+			if _mummy_ap != null:
+				dodge.start_mummy(side)
+			else:
+				dodge.begin_block(side)
 
 
 func set_dodge_vfx_style(style: int) -> void:
@@ -869,6 +1008,8 @@ func get_dodge_vfx_style() -> int:
 
 
 func request_throw() -> void:
+	if is_knocked():
+		return
 	if not is_human or not alive or not game or not game.is_playing():
 		return
 	if throw_cd > 0.0 or _throw_phase != 0:
@@ -878,12 +1019,88 @@ func request_throw() -> void:
 		return
 	_throw_phase = 1
 	_throw_timer = 0.2
+	_throw_hold_active = true
+	_throw_charge = 0.0
+	_throw_hold_time = 0.0
 	_throw_target = Vector3(aim_target.x, 1.0, aim_target.z)
 	_throw_lead_velocity = Vector3.ZERO
 	var bus := _hud_bus()
 	if bus: bus.throw_prepared(self, held_ball)
 
+func release_throw_input() -> void:
+	_throw_hold_active = false
+	if is_human and alive and game != null and game.is_playing() and _throw_phase == 1 and _throw_timer <= 0.0:
+		var aim: Vector3 = game.aim_point
+		_throw_target = Vector3(aim.x, 1.0, aim.z)
+		_release_throw()
+
+## Finta / Pump Fake: cancela a preparação/carga do arremesso com RMB para enganar a IA inimiga.
+func request_feint() -> bool:
+	if is_knocked():
+		return false
+	if not is_human or not alive or not has_ball or _throw_phase != 1 or game == null or not game.is_playing():
+		return false
+	_throw_phase = 0
+	_throw_timer = 0.0
+	_throw_hold_active = false
+	_throw_charge = 0.0
+	_throw_hold_time = 0.0
+	throw_cd = 0.14
+	_held_pop = 1.0
+	_catch_pulse = 0.85
+	game.play_sfx("feint")
+	if game.has_method("on_player_feint"):
+		game.on_player_feint(self)
+	return true
+
+func get_throw_charge() -> float:
+	return _throw_charge if _throw_phase == 1 else 0.0
+
+## Calcula a aceleração lateral (efeito Magnus / Curveball) com base no strafe durante o arremesso.
+func compute_throw_curve_accel(target: Vector3, charge: float) -> Vector3:
+	var to_t := Vector3(target.x - global_position.x, 0.0, target.z - global_position.z)
+	if to_t.length_squared() < 0.25:
+		return Vector3.ZERO
+	var fwd := to_t.normalized()
+	var side := Vector3(-fwd.z, 0.0, fwd.x)
+	var side_speed := velocity.dot(side)
+	if absf(side_speed) < 1.5:
+		return Vector3.ZERO
+	var mag := clampf(side_speed * 2.15 * (1.0 + charge * 0.35), -15.5, 15.5)
+	return side * mag
+
+## Deslocamento lateral de uma aceleracao constante sob o damping da bola:
+## a/d * (T - K), K = (1-exp(-d*T))/d. Substitui a aproximacao 0.5*a*T^2.
+func _curve_displacement(curve: Vector3, flight_t: float) -> Vector3:
+	var d := 0.25 + float(ProjectSettings.get_setting("physics/3d/default_linear_damp", 0.1))
+	d = maxf(d, 0.001)
+	var k := (1.0 - exp(-d * flight_t)) / d
+	return curve * ((flight_t - k) / d)
+
+## Fonte unica para o lancamento real e a previa da mira.
+func get_throw_solution(target: Vector3, charge: float) -> Dictionary:
+	var origin: Vector3 = _held_mesh.global_position if is_instance_valid(_held_mesh) else global_position + Vector3(0, 1.32, 0.7)
+	var airborne := not is_on_floor() and global_position.y > 0.25
+	var base_speed := lerpf(THROW_SPEED, POWER_THROW_SPEED, clampf(charge, 0.0, 1.0))
+	var run_bonus := _run_momentum * INNER_SPEED * SPRINT_MULT * MOMENTUM_MAX_RATIO
+	var nominal_speed := base_speed * (1.12 if airborne else 1.0) + run_bonus
+	var momentum := Vector3.ZERO  # o acumulo substitui a transferencia instantanea
+	var curve := compute_throw_curve_accel(target, charge) if role == Role.INNER else Vector3.ZERO
+	# Compensa a deriva lateral do Curveball para a mira continuar sendo o alvo.
+	# O deslocamento cresce com T^2 e a curva desacelera ao longo do voo.
+	var aim_point := target
+	if curve.length_squared() > 0.01:
+		var flat_dist := Vector2(target.x - origin.x, target.z - origin.z).length()
+		var t_est := clampf(flat_dist / maxf(nominal_speed, 1.0), 0.12, 1.8)
+		aim_point = target - _curve_displacement(curve, t_est)
+		t_est = clampf(origin.distance_to(aim_point) / maxf(nominal_speed, 1.0), 0.12, 1.8)
+		aim_point = target - _curve_displacement(curve, t_est)
+	var launch_velocity: Vector3 = game.compute_launch_velocity_lead(origin, aim_point, nominal_speed, momentum, _throw_lead_velocity)
+	return {"origin": origin, "velocity": launch_velocity, "curve_accel": curve, "airborne": airborne, "nominal_speed": nominal_speed}
+
 func _try_volley() -> bool:
+	if is_knocked():
+		return false
 	if role != Role.INNER or not alive or has_ball or game == null:
 		return false
 	var best_ball: Node = null
@@ -919,13 +1136,15 @@ func _try_volley() -> bool:
 	_throw_timer = 0.16
 	throw_cd = 0.30
 	_catch_pulse = 1.0
-	game.play_sfx("throw")
+	game.play_sfx("volley")
 	if game.has_method("on_volley_executed"):
 		game.on_volley_executed(self, best_ball)
 	return true
 
 ## Tapa / Parry (custa 1 carga de especial): rebate a bola inimiga com velocidade amplificada.
 func request_parry() -> bool:
+	if is_knocked():
+		return false
 	if not alive or role != Role.INNER or not game or not game.is_playing():
 		return false
 	var charges_before := special_points
@@ -953,6 +1172,8 @@ func request_parry() -> bool:
 	return true
 
 func execute_parry(ball: Node) -> void:
+	if is_knocked():
+		return
 	if not alive or role != Role.INNER or ball == null or not is_instance_valid(ball):
 		return
 	if ball.get("_clash_active") == true or ball.get("_clash_pending") == true:
@@ -978,7 +1199,7 @@ func execute_parry(ball: Node) -> void:
 	var momentum := Vector3(velocity.x, 0.0, velocity.z)
 	var new_vel: Vector3 = game.compute_launch_velocity_lead(ball.global_position, target_pt, parry_spd, momentum, lead_vel)
 	ball.deflect_parry(self, new_vel, 8.0)
-	game.play_sfx("catch")
+	game.play_sfx("parry")
 	var bus := _hud_bus()
 	if bus: bus.parry_contact(self, ball, ball.damage)
 	if is_human and game.has_method("on_camera_event"):
@@ -1035,6 +1256,8 @@ func _try_parry_scan() -> void:
 		execute_parry(best)
 
 func request_catch() -> void:
+	if is_knocked():
+		return
 	if not is_human or not alive or role != Role.INNER or not game or not game.is_playing():
 		return
 	if has_ball or catch_cd > 0.0:
@@ -1050,6 +1273,8 @@ func catch_attempt_feedback() -> void:
 	_catch_pulse = 1.0
 
 func request_pass() -> void:
+	if is_knocked():
+		return
 	if not is_human or not alive or not has_ball or not game or not game.is_playing():
 		return
 	if _throw_phase != 0:
@@ -1060,6 +1285,8 @@ func request_pass() -> void:
 	_launch_pass(target)
 
 func request_special() -> void:
+	if is_knocked():
+		return
 	if not is_human or not alive or role != Role.INNER or not game or not game.is_playing():
 		return
 	if special_points >= SPECIAL_MAX and has_ball:
@@ -1277,8 +1504,13 @@ func _pick_throw_target() -> Node:
 	return best if best != null else game.get_nearest_enemy(self)
 
 func _begin_ai_throw(enemy: Node, dmg: float) -> void:
+	if is_knocked():
+		return
 	if not has_ball or enemy == null or not is_instance_valid(enemy):
 		return
+	_throw_hold_active = false
+	_throw_charge = 0.0
+	_throw_hold_time = 0.0
 	var d := global_position.distance_to(enemy.global_position)
 	var aim: Vector3 = enemy.global_position + Vector3(0, 1.0, 0)
 	_throw_lead_velocity = enemy.velocity
@@ -1296,23 +1528,37 @@ func _begin_ai_throw(enemy: Node, dmg: float) -> void:
 	if bus: bus.throw_prepared(self, held_ball)
 
 func _release_throw() -> void:
+	if is_knocked():
+		_throw_phase = 0
+		_cancel_throw_charge()
+		return
 	if not has_ball or held_ball == null or not is_instance_valid(held_ball):
 		_throw_phase = 0
+		_throw_hold_active = false
+		_throw_charge = 0.0
+		_throw_hold_time = 0.0
+		_ai_dmg_override = 0.0
 		return
-	var origin: Vector3 = _held_mesh.global_position if _held_mesh else global_position + Vector3(0, 1.32, 0.7)
-	var airborne := not is_on_floor() and global_position.y > 0.25
-	var throw_spd := THROW_SPEED * (1.12 if airborne else 1.0)
-	# O momentum entra como componente na direcao da mira dentro do solver,
-	# que recalcula o tempo de voo e a compensacao vertical. Somar o vetor
-	# depois da solucao (como antes) desviava a mira e errava a altura.
-	var momentum := Vector3(velocity.x, 0.0, velocity.z)
-	var launch_vel: Vector3 = game.compute_launch_velocity_lead(origin, _throw_target, throw_spd, momentum, _throw_lead_velocity)
-	var dmg := (25.0 if airborne else 20.0) if role == Role.INNER else 12.0
+	var charge := clampf(_throw_charge, 0.0, 1.0)
+	var solution := get_throw_solution(_throw_target, charge)
+	var origin: Vector3 = solution.origin
+	var launch_vel: Vector3 = solution.velocity
+	var curve_accel: Vector3 = solution.curve_accel
+	var airborne: bool = solution.airborne
+	_throw_charge = 0.0
+	_throw_hold_active = false
+	_throw_hold_time = 0.0
+	var is_power := charge >= 0.45
+	var dmg := lerpf(20.0, POWER_THROW_DAMAGE, charge) if role == Role.INNER else 12.0
+	if airborne and role == Role.INNER:
+		dmg += 5.0
 	if _ai_dmg_override > 0.0:
 		dmg = _ai_dmg_override
 		_ai_dmg_override = 0.0
+	var prof_override: int = 2 if (is_power or (airborne and role == Role.INNER)) else 0 # AttackProfile: 0 NORMAL, 2 POWER
 	var released_ball := held_ball
-	released_ball.launch(origin, launch_vel, self, team, dmg)
+	released_ball.launch(origin, launch_vel, self, team, dmg, false, null, prof_override, curve_accel)
+	_run_momentum = 0.0
 	var released_profile: int = released_ball.attack_profile
 	held_ball = null
 	has_ball = false
@@ -1321,13 +1567,20 @@ func _release_throw() -> void:
 	_throw_phase = 2
 	_throw_timer = 0.2
 	throw_cd = 0.35
-	game.play_sfx("throw")
+	game.play_sfx("power_throw" if is_power else "throw")
+	if is_human and game.has_method("spawn_combat_popup"):
+		if is_power:
+			game.spawn_combat_popup(origin, "POWER!", Color("#ff8a3d"), 1.05)
+		elif curve_accel.length_squared() > 4.0:
+			game.spawn_combat_popup(origin, "CURVE!", Color("#62e8ff"), 0.90)
 	var bus := _hud_bus()
 	if bus: bus.throw_released(self, released_ball, released_profile, dmg, airborne)
 	if game.has_method("on_camera_event"):
-		game.on_camera_event("throw", clampf(throw_spd / maxf(THROW_SPEED, 0.01), 0.6, 1.5), {
+		game.on_camera_event("throw", clampf(launch_vel.length() / maxf(THROW_SPEED, 0.01), 0.6, 1.65), {
+			"position": global_position,
 			"airborne": airborne,
 			"damage": dmg,
+			"power": is_power,
 		})
 	if game.has_method("on_player_ball_changed"):
 		game.on_player_ball_changed(self)
@@ -1360,6 +1613,8 @@ func _launch_pass(target: Node) -> void:
 		game.on_player_ball_changed(self)
 
 func catch_ball(ball: Node) -> bool:
+	if is_knocked():
+		return false
 	if not alive or role != Role.INNER or has_ball:
 		return false
 	if held_ball != null and is_instance_valid(held_ball):
@@ -1392,6 +1647,8 @@ func catch_ball(ball: Node) -> bool:
 	return true
 
 func receive_pass(ball: Node) -> bool:
+	if is_knocked():
+		return false
 	if not alive or has_ball or (held_ball != null and is_instance_valid(held_ball)):
 		var bus_fail := _hud_bus()
 		if bus_fail: bus_fail.pass_rejected(self, ball, "unavailable")
@@ -1419,7 +1676,7 @@ func receive_pass(ball: Node) -> bool:
 		game.on_player_ball_changed(self)
 	return true
 
-func take_damage(amount: float, source: Node = null, ball: Node = null) -> void:
+func take_damage(amount: float, source: Node = null, ball: Node = null, impact_impulse: Vector3 = Vector3.ZERO) -> void:
 	if role != Role.INNER or not alive:
 		return
 	var hp_before := hp
@@ -1431,25 +1688,105 @@ func take_damage(amount: float, source: Node = null, ball: Node = null) -> void:
 		var bus := _hud_bus()
 		if bus: bus.damage_applied(self, hp_before, hp, hp_before - hp, source, ball)
 	if hp <= 0.0:
-		knock_out()
+		knock_out(impact_impulse)
 
-func apply_knockback(impulse: Vector3) -> void:
-	if role != Role.INNER or not alive:
+func is_knocked() -> bool:
+	return _knockback_vel.length_squared() > 0.01 or _airborne_knockback or _knockdown_timer > 0.0
+
+func apply_knockback(impulse: Vector3, chain: Dictionary = {}, damage: float = 0.0, impact_speed: float = 0.0) -> void:
+	if not alive:
 		return
-	_knockback_vel += Vector3(impulse.x, 0.0, impulse.z)
+	var horizontal := Vector3(impulse.x, 0.0, impulse.z).limit_length(KNOCKBACK_MAX)
+	if horizontal.length_squared() <= 0.01:
+		return
+	_knockback_damage = maxf(_knockback_damage, damage)
+	_run_momentum = 0.0
+	# Nenhuma acao durante o atropelamento: cancela windup, defesa e captura.
+	_throw_phase = 0
+	_throw_timer = 0.0
+	_cancel_throw_charge()
+	catch_timer = 0.0
+	parry_timer = 0.0
+	# Um impacto direto novo nao apaga a cadeia enquanto o corpo ainda desliza:
+	# isso evita reempurrar um aliado ja visitado (auditoria KNB-004).
+	if chain.is_empty():
+		if _knockback_vel.length_squared() <= 0.01:
+			_knockback_chain = {}
+	else:
+		_knockback_chain = chain
+	_knockback_chain[get_instance_id()] = true
+	_knockback_vel = (_knockback_vel + horizontal).limit_length(KNOCKBACK_MAX)
+	sprinting = false
+	if impact_speed >= AIRBORNE_IMPACT_THRESHOLD:
+		# Bola muito rapida: arco diagonal de verdade, com colisao normal.
+		velocity.y = maxf(velocity.y, horizontal.length() * AIRBORNE_LIFT_RATIO)
+		_airborne_knockback = true
+		_knockdown_recovery = clampf(KNOCKDOWN_BASE + horizontal.length() * KNOCKDOWN_PER_IMPULSE, KNOCKDOWN_BASE, KNOCKDOWN_MAX)
+	elif is_on_floor() and horizontal.length() > 3.0:
+		velocity.y = maxf(velocity.y, minf(horizontal.length() * KNOCKBACK_LIFT_RATIO, 3.4))
 
-func knock_out() -> void:
+## Corpo em knockback que colide com aliado transfere impulso (65%) usando a
+## velocidade relativa dos dois. Dano de 1/4 entre aliados; energia conservada
+## por padrao (o doador perde o que transfere), com modo explosivo opcional.
+func _transfer_chain_contacts() -> void:
+	if _knockback_chain.is_empty() or _knockback_vel.length_squared() <= 0.01:
+		return
+	for i in range(get_slide_collision_count()):
+		var c := get_slide_collision(i)
+		var other = c.get_collider()
+		if not is_instance_valid(other) or not other.has_method("apply_knockback") or not other.alive:
+			continue
+		if other.team != team:
+			continue
+		var n := c.get_normal()
+		n.y = 0.0
+		if n.length_squared() < 0.01:
+			continue
+		n = n.normalized()
+		var other_v := Vector3.ZERO
+		if other is CharacterBody3D:
+			other_v = Vector3((other as CharacterBody3D).velocity.x, 0.0, (other as CharacterBody3D).velocity.z)
+		var dir := -n
+		var closing := maxf(0.0, (_knockback_vel - other_v).dot(dir))
+		var transferred := closing * KNOCKBACK_CHAIN_TRANSFER
+		if transferred < KNOCKBACK_CHAIN_MIN:
+			continue
+		if _knockback_chain.has(other.get_instance_id()):
+			continue
+		var conserve := true
+		if game != null and "knockback_energy_conservation" in game:
+			conserve = bool(game.knockback_energy_conservation)
+		if conserve:
+			var along := maxf(0.0, _knockback_vel.dot(dir))
+			_knockback_vel -= dir * minf(transferred, along)
+		var ally_damage := _knockback_damage * 0.25
+		other.apply_knockback(dir * transferred, _knockback_chain, ally_damage)
+		if ally_damage > 0.0 and int(other.get("role")) == 0:
+			other.take_damage(ally_damage, self, null, dir * transferred)
+
+func knock_out(impact_impulse: Vector3 = Vector3.ZERO) -> void:
 	if not alive:
 		return
 	alive = false
+	_cancel_throw_charge()
 	hp = 0.0
 	if has_ball and held_ball and is_instance_valid(held_ball):
 		held_ball.drop_from_player(self)
 	has_ball = false
 	held_ball = null
 	collision_layer = 0
-	velocity = Vector3.ZERO
 	_knockback_vel = Vector3.ZERO
+	_knockback_chain = {}
+	_run_momentum = 0.0
+	# Blast KO: o corpo sai voando de verdade; sem colisao, so apresentacao.
+	var flight_dir := Vector3(impact_impulse.x, 0.0, impact_impulse.z)
+	if flight_dir.length_squared() > 0.01:
+		var flight_speed := clampf(flight_dir.length() * 2.2, 18.0, 48.0)
+		velocity = flight_dir.normalized() * flight_speed + Vector3.UP * clampf(flight_speed * 0.55, 14.0, 26.0)
+		collision_mask = 0
+		_ko_flight_left = KO_FLIGHT_TIME
+	else:
+		velocity = Vector3.ZERO
 	_throw_phase = 0
 	catch_timer = 0.0
 	parry_timer = 0.0
@@ -1470,7 +1807,7 @@ func knock_out() -> void:
 		_held_mesh.visible = false
 	if _ko_tween != null and _ko_tween.is_valid():
 		_ko_tween.kill()
-	if _mummy_ap == null:
+	if _mummy_ap == null and _ko_flight_left <= 0.0:
 		_ko_tween = create_tween()
 		_ko_tween.set_parallel(true)
 		_ko_tween.tween_property(visual, "rotation:z", 1.5 if team == 0 else -1.5, 0.35)
@@ -1480,6 +1817,20 @@ func knock_out() -> void:
 	if bus: bus.knockout(self)
 	game.play_sfx("hit")
 	game.on_inner_knocked_out(self)
+
+func _step_ko_flight(delta: float) -> void:
+	if _ko_flight_left <= 0.0:
+		return
+	var step := minf(delta, _ko_flight_left)
+	_ko_flight_left = maxf(0.0, _ko_flight_left - step)
+	velocity.y -= KO_FLIGHT_GRAVITY * step
+	move_and_collide(velocity * step)
+	if visual:
+		visual.rotate_object_local(Vector3.RIGHT, 6.0 * step)
+		visual.rotate_object_local(Vector3.BACK, 3.5 * step)
+	if _ko_flight_left <= 0.0:
+		velocity = Vector3.ZERO
+		visible = false
 
 func _predict_ball_pos(b: Node, t: float) -> Vector3:
 	# Mesma fisica do RigidBody da bola: gravity_scale 0.5 e damp combinado.

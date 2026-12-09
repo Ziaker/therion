@@ -6,6 +6,8 @@ extends CanvasLayer
 
 const SAVE_PATH := "user://dodgeball_options.cfg"
 const BALL_SCENE: PackedScene = preload("res://assets/models/ball.glb")
+const FilterCatalog = preload("res://scripts/filters/filter_catalog.gd")
+const FilterPreviewScript = preload("res://scripts/filters/filter_preview.gd")
 
 const INK := Color("#0c1216")
 const PANEL := Color("#131b21")
@@ -80,6 +82,8 @@ var _ui_scale := 1.0
 var _camera_dynamic := true
 var _camera_profile := "ACTION"
 var _shake_scale := 1.0
+var _distant_shake := true
+var _energy_conservation := true
 var _hud_theme := "panel"
 
 var _master_slider: HSlider
@@ -105,6 +109,29 @@ var _preview_mat: ShaderMaterial
 var _preview_label: Label
 var _preview_time := 0.0
 
+var _filter_active_id := ""
+var _filter_focus_id := "print"
+var _filter_params: Dictionary = {}
+var _filter_bypass := false
+var _filter_compare := false
+var _filter_split := 0.5
+var _filter_selector: OptionButton
+var _filter_description: Label
+var _filter_param_holder: VBoxContainer
+var _filter_sliders: Dictionary = {}
+var _filter_value_labels: Dictionary = {}
+var _filter_restore_btn: Button
+var _filter_bypass_btn: Button
+var _filter_compare_btn: Button
+var _filter_split_row: HBoxContainer
+var _filter_split_slider: HSlider
+var _filter_split_value: Label
+var _filter_status: Label
+var _filter_preview = null
+var _filter_fullscreen: Control
+var _filter_fullscreen_texture: TextureRect
+var _filter_fullscreen_title: Label
+
 
 func _ready() -> void:
 	layer = 30
@@ -127,6 +154,7 @@ func setup(p_game: Node) -> void:
 	_apply_video()
 	_apply_camera()
 	_apply_hud()
+	_apply_filters()
 	_apply_ball_palette()
 	get_tree().node_added.connect(_on_node_added)
 	set_process(true)
@@ -135,6 +163,11 @@ func setup(p_game: Node) -> void:
 func _init_defaults() -> void:
 	for def in BALL_COLORS:
 		_colors[String(def.key)] = def.default
+	_filter_active_id = ""
+	_filter_focus_id = FilterCatalog.PRINT
+	_filter_params.clear()
+	for id in FilterCatalog.ORDER:
+		_filter_params[id] = FilterCatalog.default_params(id)
 	if game != null:
 		var hc = game.get("hud_controller")
 		if hc != null and hc.get("theme_id") != null:
@@ -160,11 +193,16 @@ func open() -> void:
 	if _root == null:
 		return
 	_open = true
+	_filter_bypass = false
+	_filter_compare = false
 	_root.visible = true
 	if _preview_viewport != null:
 		_preview_viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	if _filter_preview != null:
+		_filter_preview.set_active(_tab_id == "filter")
 	Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
 	_update_all_controls()
+	_apply_filters()
 	_apply_ball_palette()
 	_play_ui_sfx("pickup")
 
@@ -172,17 +210,35 @@ func open() -> void:
 func close(save_config: bool = true) -> void:
 	if _root == null:
 		return
-	if save_config:
-		_save_config()
+	if _filter_fullscreen != null and _filter_fullscreen.visible:
+		_set_filter_fullscreen(false)
+		return
+	if save_config and not _save_config():
+		if _filter_status != null:
+			_filter_status.text = "ERRO AO SALVAR user://dodgeball_options.cfg — menu mantido aberto."
+			_filter_status.add_theme_color_override("font_color", TERRA_LIGHT)
+		return
+	_filter_bypass = false
+	_filter_compare = false
+	_apply_filters()
 	_open = false
 	_root.visible = false
 	if _preview_viewport != null:
 		_preview_viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	if _filter_preview != null:
+		_filter_preview.set_active(false)
 	Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
 
 
 func is_open() -> bool:
 	return _open
+
+
+func handle_escape() -> void:
+	if _filter_fullscreen != null and _filter_fullscreen.visible:
+		_set_filter_fullscreen(false)
+	else:
+		close()
 
 
 func _unhandled_input(event: InputEvent) -> void:
@@ -191,7 +247,7 @@ func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventKey:
 		var k := event as InputEventKey
 		if k.pressed and not k.echo and k.keycode == KEY_ESCAPE:
-			close()
+			handle_escape()
 			get_viewport().set_input_as_handled()
 
 
@@ -274,7 +330,7 @@ func _build_ui() -> void:
 	rail.add_theme_constant_override("separation", 7)
 	body.add_child(rail)
 	rail.add_child(_label("SEÇÕES", 10, MUTED, HORIZONTAL_ALIGNMENT_LEFT, _title_font))
-	for tab_def in [["JOGO", "game"], ["ÁUDIO", "audio"], ["VÍDEO", "video"], ["BOLA", "ball"]]:
+	for tab_def in [["JOGO", "game"], ["ÁUDIO", "audio"], ["VÍDEO", "video"], ["BOLA", "ball"], ["FILTROS", "filter"]]:
 		var b := _tab_button(String(tab_def[0]), String(tab_def[1]))
 		rail.add_child(b)
 	var spacer := Control.new()
@@ -291,7 +347,7 @@ func _build_ui() -> void:
 	var content_host := content_margin.get_child(0) as Control
 	content_host.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	content_host.mouse_filter = Control.MOUSE_FILTER_PASS
-	for tab_def in [["JOGO", "game"], ["ÁUDIO", "audio"], ["VÍDEO", "video"], ["BOLA", "ball"]]:
+	for tab_def in [["JOGO", "game"], ["ÁUDIO", "audio"], ["VÍDEO", "video"], ["BOLA", "ball"], ["FILTROS", "filter"]]:
 		var id := String(tab_def[1])
 		var body_node := _make_scroll()
 		body_node.visible = false
@@ -302,6 +358,7 @@ func _build_ui() -> void:
 	_build_audio_tab(_tab_bodies["audio"])
 	_build_video_tab(_tab_bodies["video"])
 	_build_ball_tab(_tab_bodies["ball"])
+	_build_filter_tab(_tab_bodies["filter"])
 
 	var footer := HBoxContainer.new()
 	footer.add_theme_constant_override("separation", 10)
@@ -318,6 +375,7 @@ func _build_ui() -> void:
 	save.pressed.connect(close)
 	footer.add_child(save)
 
+	_build_filter_fullscreen()
 	_set_tab("game")
 
 
@@ -344,6 +402,20 @@ func _build_game_tab(parent: ScrollContainer) -> void:
 		_apply_camera()
 	)
 	_shake_value = _slider_value_label(_shake_slider.get_parent(), _shake_slider.value, "%d%%")
+	var distant_toggle = _toggle_row(v, "Shake em KO/cadeia distantes", _distant_shake)
+	distant_toggle.toggled.connect(func(on: bool) -> void:
+		_distant_shake = on
+		_dirty = true
+		_apply_camera()
+		_update_toggle_text(distant_toggle, on)
+	)
+	var energy_toggle = _toggle_row(v, "Cadeia conserva energia", _energy_conservation)
+	energy_toggle.toggled.connect(func(on: bool) -> void:
+		_energy_conservation = on
+		_dirty = true
+		_apply_camera()
+		_update_toggle_text(energy_toggle, on)
+	)
 
 	v.add_child(_section("HUD"))
 	_hud_option = _option_row(v, "Tema da HUD", ["PANEL BREAK", "PRINT LEAGUE", "HYPER INK"], [_hud_theme_name(_hud_theme)])
@@ -491,6 +563,372 @@ func _build_ball_tab(parent: ScrollContainer) -> void:
 				continue
 			grid.add_child(_make_color_card(def))
 	_set_ball_group("surface")
+
+
+func _build_filter_tab(parent: ScrollContainer) -> void:
+	var v := _scroll_body(parent)
+	var top := HBoxContainer.new()
+	top.add_theme_constant_override("separation", 16)
+	v.add_child(top)
+
+	var left := VBoxContainer.new()
+	left.custom_minimum_size = Vector2(460, 0)
+	left.add_theme_constant_override("separation", 6)
+	top.add_child(left)
+	var preview_panel := _panel(Color("#081015"), PANEL_LINE, 1, 5)
+	preview_panel.custom_minimum_size = Vector2(460, 266)
+	left.add_child(preview_panel)
+	var preview_margin := _margin(Control.new(), 5)
+	preview_panel.add_child(preview_margin)
+	var preview_host := preview_margin.get_child(0) as Control
+	preview_host.custom_minimum_size = Vector2(450, 253)
+	_filter_preview = FilterPreviewScript.new()
+	_filter_preview.custom_minimum_size = Vector2(450, 253)
+	preview_host.add_child(_filter_preview)
+	_filter_preview.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	left.add_child(_label("PREVIEW 3D ISOLADO · SUBVIEWPORT 960×540", 9, TEAL_LIGHT, HORIZONTAL_ALIGNMENT_CENTER, _body_font))
+
+	var preview_controls := HBoxContainer.new()
+	preview_controls.add_theme_constant_override("separation", 5)
+	left.add_child(preview_controls)
+	var pause_btn := _small_filter_button("PAUSAR")
+	pause_btn.toggle_mode = true
+	pause_btn.toggled.connect(func(on: bool) -> void:
+		if _filter_preview != null:
+			_filter_preview.pause_preview(on)
+		pause_btn.text = "RETOMAR" if on else "PAUSAR"
+	)
+	preview_controls.add_child(pause_btn)
+	var replay_btn := _small_filter_button("REPLAY")
+	replay_btn.pressed.connect(func() -> void:
+		if _filter_preview != null:
+			_filter_preview.replay()
+	)
+	preview_controls.add_child(replay_btn)
+	var noise_btn := _small_filter_button("CONGELAR RUÍDO")
+	noise_btn.toggle_mode = true
+	noise_btn.toggled.connect(func(on: bool) -> void:
+		if _filter_preview != null:
+			_filter_preview.set_noise_frozen(on)
+		noise_btn.text = "RUÍDO CONGELADO" if on else "CONGELAR RUÍDO"
+	)
+	preview_controls.add_child(noise_btn)
+	var full_btn := _small_filter_button("TELA CHEIA")
+	full_btn.pressed.connect(func() -> void: _set_filter_fullscreen(true))
+	preview_controls.add_child(full_btn)
+
+	var right := VBoxContainer.new()
+	right.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	right.add_theme_constant_override("separation", 7)
+	top.add_child(right)
+
+	right.add_child(_section("FILTRO DE IMAGEM"))
+	_filter_selector = _option_row(right, "Ativo", ["DESATIVADO", "PRINT / INK", "RGB / SIGNAL", "CRT / SCANLINES"], [FilterCatalog.display_name(_filter_active_id)])
+	_filter_selector.item_selected.connect(_on_filter_selected)
+	_filter_description = _note(FilterCatalog.description_for(_filter_active_id))
+	_filter_description.custom_minimum_size = Vector2(0, 46)
+	right.add_child(_filter_description)
+
+	var params_panel := _panel(Color("#0b1218"), PANEL_LINE, 1, 4)
+	params_panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	right.add_child(params_panel)
+	var params_margin := _margin(VBoxContainer.new(), 8)
+	params_panel.add_child(params_margin)
+	_filter_param_holder = params_margin.get_child(0) as VBoxContainer
+	_filter_param_holder.add_theme_constant_override("separation", 3)
+
+	var action_row := HBoxContainer.new()
+	action_row.add_theme_constant_override("separation", 6)
+	right.add_child(action_row)
+	_filter_restore_btn = _small_filter_button("RESTAURAR PRESET")
+	_filter_restore_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_filter_restore_btn.pressed.connect(_restore_filter_preset)
+	action_row.add_child(_filter_restore_btn)
+	_filter_bypass_btn = _small_filter_button("BYPASS")
+	_filter_bypass_btn.toggle_mode = true
+	_filter_bypass_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_filter_bypass_btn.toggled.connect(_on_filter_bypass)
+	action_row.add_child(_filter_bypass_btn)
+	_filter_compare_btn = _small_filter_button("COMPARAR A/B")
+	_filter_compare_btn.toggle_mode = true
+	_filter_compare_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_filter_compare_btn.toggled.connect(_on_filter_compare)
+	action_row.add_child(_filter_compare_btn)
+
+	_filter_split_row = HBoxContainer.new()
+	_filter_split_row.add_theme_constant_override("separation", 8)
+	_filter_split_row.visible = false
+	right.add_child(_filter_split_row)
+	var split_label := _label("DIVISOR A/B", 10, MUTED, HORIZONTAL_ALIGNMENT_LEFT, _body_font)
+	split_label.custom_minimum_size = Vector2(92, 0)
+	_filter_split_row.add_child(split_label)
+	_filter_split_slider = HSlider.new()
+	_filter_split_slider.min_value = 0.0
+	_filter_split_slider.max_value = 1.0
+	_filter_split_slider.step = 0.01
+	_filter_split_slider.value = _filter_split
+	_filter_split_slider.custom_minimum_size = Vector2(120, 28)
+	_filter_split_slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_filter_split_slider.value_changed.connect(_on_filter_split_changed)
+	_filter_split_row.add_child(_filter_split_slider)
+	_filter_split_value = _label("%d%%" % int(round(_filter_split * 100.0)), 10, YELLOW, HORIZONTAL_ALIGNMENT_RIGHT, _body_font)
+	_filter_split_value.custom_minimum_size = Vector2(46, 0)
+	_filter_split_row.add_child(_filter_split_value)
+
+	_filter_status = _note("")
+	right.add_child(_filter_status)
+	right.add_child(_note("A HUD, os menus e o retículo não entram no filtro. O ColorRect do passe é MOUSE_FILTER_IGNORE; a captura fica na CanvasLayer 5, abaixo da HUD (10) e das opções (30)."))
+	_update_filter_controls()
+
+
+func _build_filter_fullscreen() -> void:
+	_filter_fullscreen = Control.new()
+	_filter_fullscreen.name = "FilterFullscreen"
+	_filter_fullscreen.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_filter_fullscreen.mouse_filter = Control.MOUSE_FILTER_STOP
+	_filter_fullscreen.visible = false
+	_root.add_child(_filter_fullscreen)
+	var bg := ColorRect.new()
+	bg.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	bg.color = Color(0.005, 0.008, 0.010, 0.97)
+	bg.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_filter_fullscreen.add_child(bg)
+	var margin := _margin(VBoxContainer.new(), 22)
+	margin.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_filter_fullscreen.add_child(margin)
+	var col := margin.get_child(0) as VBoxContainer
+	col.add_theme_constant_override("separation", 10)
+	var header := HBoxContainer.new()
+	header.add_theme_constant_override("separation", 12)
+	col.add_child(header)
+	_filter_fullscreen_title = _label("FILTRO — INSPEÇÃO EM TELA CHEIA", 12, TEAL_LIGHT, HORIZONTAL_ALIGNMENT_LEFT, _title_font)
+	_filter_fullscreen_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	header.add_child(_filter_fullscreen_title)
+	var close_btn := _button("FECHAR [ESC]", true)
+	close_btn.custom_minimum_size = Vector2(170, 38)
+	close_btn.pressed.connect(func() -> void: _set_filter_fullscreen(false))
+	header.add_child(close_btn)
+	_filter_fullscreen_texture = TextureRect.new()
+	_filter_fullscreen_texture.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_filter_fullscreen_texture.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_filter_fullscreen_texture.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	_filter_fullscreen_texture.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+	_filter_fullscreen_texture.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	col.add_child(_filter_fullscreen_texture)
+
+
+func _small_filter_button(text: String) -> Button:
+	var b := _button(text, false)
+	b.custom_minimum_size = Vector2(96, 30)
+	b.add_theme_font_size_override("font_size", 9)
+	return b
+
+
+func _set_filter_fullscreen(on: bool) -> void:
+	if _filter_fullscreen == null:
+		return
+	if on and _filter_preview != null:
+		_filter_fullscreen_texture.texture = _filter_preview.get_texture()
+		_filter_fullscreen_title.text = "FILTRO %s — INSPEÇÃO EM TELA CHEIA" % FilterCatalog.display_name(_filter_active_id)
+	_filter_fullscreen.visible = on
+	if on and _filter_preview != null:
+		_filter_preview.set_active(true)
+
+
+func _on_filter_selected(idx: int) -> void:
+	var ids := ["", FilterCatalog.PRINT, FilterCatalog.SIGNAL, FilterCatalog.SCAN]
+	_filter_active_id = String(ids[clampi(idx, 0, ids.size() - 1)])
+	if _filter_active_id != "":
+		_filter_focus_id = _filter_active_id
+	_filter_bypass = false
+	_filter_compare = false
+	_dirty = true
+	_apply_filters()
+	_update_filter_controls()
+	_play_ui_sfx("pickup")
+
+
+func _on_filter_param_changed(id: String, key: String, value: float) -> void:
+	if not FilterCatalog.has_filter(id):
+		return
+	var clean := FilterCatalog.sanitize_param(id, key, value)
+	_filter_params[id][key] = clean
+	var label_key := "%s:%s" % [id, key]
+	if _filter_value_labels.has(label_key):
+		(_filter_value_labels[label_key] as Label).text = FilterCatalog.format_value(id, key, clean)
+	_dirty = true
+	_apply_filters()
+
+
+func _restore_filter_preset() -> void:
+	if _filter_active_id == "":
+		return
+	_filter_params[_filter_active_id] = FilterCatalog.default_params(_filter_active_id)
+	_dirty = true
+	_apply_filters()
+	_update_filter_controls()
+	_play_ui_sfx("pickup")
+
+
+func _on_filter_bypass(on: bool) -> void:
+	if _filter_active_id == "":
+		_filter_bypass = false
+	else:
+		_filter_bypass = on
+	_apply_filters()
+	_update_filter_controls()
+
+
+func _on_filter_compare(on: bool) -> void:
+	if _filter_active_id == "":
+		_filter_compare = false
+	else:
+		_filter_compare = on
+		_filter_bypass = false
+		_dirty = true
+	_apply_filters()
+	_update_filter_controls()
+
+
+func _on_filter_split_changed(value: float) -> void:
+	_filter_split = clampf(value, 0.0, 1.0)
+	if _filter_split_value != null:
+		_filter_split_value.text = "%d%%" % int(round(_filter_split * 100.0))
+	_apply_filters()
+
+
+func _update_filter_controls() -> void:
+	if _filter_selector == null:
+		return
+	var ids := ["", FilterCatalog.PRINT, FilterCatalog.SIGNAL, FilterCatalog.SCAN]
+	var idx := ids.find(_filter_active_id)
+	_filter_selector.select(maxi(idx, 0))
+	_filter_description.text = FilterCatalog.description_for(_filter_active_id)
+	var active := _filter_active_id != ""
+	_filter_restore_btn.disabled = not active
+	_filter_bypass_btn.disabled = not active
+	_filter_compare_btn.disabled = not active
+	_filter_bypass_btn.set_pressed_no_signal(_filter_bypass)
+	_filter_bypass_btn.text = "BYPASS ON" if _filter_bypass else "BYPASS"
+	_filter_compare_btn.set_pressed_no_signal(_filter_compare)
+	_filter_compare_btn.text = "A/B ON" if _filter_compare else "COMPARAR A/B"
+	_filter_split_row.visible = _filter_compare
+	_filter_split_slider.set_value_no_signal(_filter_split)
+	_filter_split_value.text = "%d%%" % int(round(_filter_split * 100.0))
+	if _filter_status != null:
+		_filter_status.remove_theme_color_override("font_color")
+		if not active:
+			_filter_status.text = "DESATIVADO · sem passe e sem BackBufferCopy. A tela segue direta."
+		elif _filter_bypass:
+			_filter_status.text = "BYPASS · framebuffer original, sem passe."
+		else:
+			_filter_status.text = "ATIVO · %s · CanvasLayer 5 · ruído temporal 24 Hz · referência 960×540." % FilterCatalog.display_name(_filter_active_id)
+			_filter_status.add_theme_color_override("font_color", TEAL_LIGHT)
+	_rebuild_filter_params()
+	if _filter_preview != null:
+		_filter_preview.apply_state(_filter_active_id, _filter_params.get(_filter_active_id, {}), _filter_compare, _filter_split, _filter_bypass)
+
+
+func _rebuild_filter_params() -> void:
+	if _filter_param_holder == null:
+		return
+	for child in _filter_param_holder.get_children():
+		_filter_param_holder.remove_child(child)
+		child.queue_free()
+	_filter_sliders.clear()
+	_filter_value_labels.clear()
+	var focus := _filter_focus_id
+	if not FilterCatalog.has_filter(focus):
+		focus = FilterCatalog.PRINT
+	var enabled := _filter_active_id != ""
+	for key in FilterCatalog.param_keys(focus):
+		var p := FilterCatalog.param_def(focus, key)
+		if p.is_empty():
+			continue
+		var row := HBoxContainer.new()
+		row.add_theme_constant_override("separation", 8)
+		_filter_param_holder.add_child(row)
+		var label := _label(String(p["label"]), 10, TEXT, HORIZONTAL_ALIGNMENT_LEFT, _body_font)
+		label.custom_minimum_size = Vector2(142, 0)
+		row.add_child(label)
+		var slider := HSlider.new()
+		slider.min_value = float(p["min"])
+		slider.max_value = float(p["max"])
+		slider.step = float(p["step"])
+		slider.value = float(_filter_params[focus][key])
+		slider.custom_minimum_size = Vector2(80, 28)
+		slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		slider.editable = enabled
+		slider.value_changed.connect(func(value: float) -> void: _on_filter_param_changed(focus, key, value))
+		row.add_child(slider)
+		var value_label := _label(FilterCatalog.format_value(focus, key, float(_filter_params[focus][key])), 10, YELLOW, HORIZONTAL_ALIGNMENT_RIGHT, _body_font)
+		value_label.custom_minimum_size = Vector2(64, 0)
+		row.add_child(value_label)
+		_filter_sliders["%s:%s" % [focus, key]] = slider
+		_filter_value_labels["%s:%s" % [focus, key]] = value_label
+
+
+func _apply_filters() -> void:
+	if game != null:
+		var fx = game.get("filter_fx")
+		if fx != null:
+			var values: Dictionary = _filter_params.get(_filter_active_id, {}) if _filter_active_id != "" else {}
+			fx.load_state(_filter_active_id, values)
+			fx.set_compare(_filter_compare, _filter_split)
+			fx.set_bypass(_filter_bypass)
+	if _filter_preview != null:
+		_filter_preview.apply_state(_filter_active_id, _filter_params.get(_filter_active_id, {}), _filter_compare, _filter_split, _filter_bypass)
+
+
+func debug_apply_filter(id: String, values: Dictionary = {}) -> void:
+	_filter_active_id = id if FilterCatalog.has_filter(id) else ""
+	if _filter_active_id != "":
+		_filter_focus_id = _filter_active_id
+		var base: Dictionary = _filter_params.get(_filter_active_id, FilterCatalog.default_params(_filter_active_id))
+		_filter_params[_filter_active_id] = FilterCatalog.sanitize_params(_filter_active_id, values if not values.is_empty() else base)
+	_filter_bypass = false
+	_filter_compare = false
+	_apply_filters()
+	_update_filter_controls()
+
+
+func debug_set_param(id: String, key: String, value: float) -> void:
+	if not FilterCatalog.has_filter(id):
+		return
+	if _filter_active_id != id:
+		debug_apply_filter(id)
+	_filter_params[id][key] = FilterCatalog.sanitize_param(id, key, value)
+	_apply_filters()
+	var label_key := "%s:%s" % [id, key]
+	if _filter_value_labels.has(label_key):
+		(_filter_value_labels[label_key] as Label).text = FilterCatalog.format_value(id, key, float(_filter_params[id][key]))
+
+
+func debug_set_compare(on: bool, split_value: float = 0.5) -> void:
+	_filter_compare = on
+	_filter_split = clampf(split_value, 0.0, 1.0)
+	_apply_filters()
+	_update_filter_controls()
+
+
+func debug_set_bypass(on: bool) -> void:
+	_filter_bypass = on
+	_apply_filters()
+	_update_filter_controls()
+
+
+func debug_get_filter_state() -> Dictionary:
+	return {
+		"active": _filter_active_id,
+		"focus": _filter_focus_id,
+		"params": _filter_params.duplicate(true),
+		"compare": _filter_compare,
+		"split": _filter_split,
+		"bypass": _filter_bypass,
+		"selector_index": _filter_selector.selected if _filter_selector != null else -1,
+		"preview": _filter_preview != null,
+		"fullscreen": _filter_fullscreen != null and _filter_fullscreen.visible,
+	}
 
 
 func _build_ball_preview_scene() -> void:
@@ -653,6 +1091,8 @@ func _set_tab(id: String) -> void:
 		b.add_theme_color_override("font_color", CREAM if on else TEXT)
 	for key in _tab_bodies.keys():
 		(_tab_bodies[key] as Control).visible = String(key) == id
+	if _filter_preview != null:
+		_filter_preview.set_active(id == "filter" and _open)
 
 
 func _set_ball_group(id: String) -> void:
@@ -836,6 +1276,7 @@ func _update_all_controls() -> void:
 				_fps_option.select(i)
 	if _hud_option != null:
 		_hud_option.select(["panel", "zine", "hyper"].find(_hud_theme))
+	_update_filter_controls()
 
 
 # ============================================================
@@ -890,6 +1331,8 @@ func _apply_camera() -> void:
 		else:
 			game._snap_camera_baseline()
 	game.set("camera_shake_scale", _shake_scale)
+	game.set("distant_camera_events", _distant_shake)
+	game.set("knockback_energy_conservation", _energy_conservation)
 
 
 func _apply_hud() -> void:
@@ -1091,7 +1534,12 @@ func _alpha_of(mat: ShaderMaterial, param: String, fallback: float) -> float:
 # ============================================================
 func _load_config() -> void:
 	var cfg := ConfigFile.new()
-	if cfg.load(SAVE_PATH) != OK:
+	var load_err := cfg.load(SAVE_PATH)
+	if load_err != OK:
+		for id in FilterCatalog.ORDER:
+			_filter_params[id] = FilterCatalog.default_params(id)
+		_filter_active_id = ""
+		_filter_focus_id = FilterCatalog.PRINT
 		return
 	_master = float(cfg.get_value("audio", "master", _master))
 	_sfx = float(cfg.get_value("audio", "sfx", _sfx))
@@ -1104,6 +1552,8 @@ func _load_config() -> void:
 	_camera_dynamic = bool(cfg.get_value("camera", "dynamic", _camera_dynamic))
 	_camera_profile = String(cfg.get_value("camera", "profile", _camera_profile))
 	_shake_scale = float(cfg.get_value("camera", "shake_scale", _shake_scale))
+	_distant_shake = bool(cfg.get_value("camera", "distant_shake", _distant_shake))
+	_energy_conservation = bool(cfg.get_value("camera", "energy_conservation", _energy_conservation))
 	_hud_theme = String(cfg.get_value("hud", "theme", _hud_theme))
 	for def in BALL_COLORS:
 		var key := String(def.key)
@@ -1111,12 +1561,29 @@ func _load_config() -> void:
 		var c: Color = Color.from_string(html, def.default)
 		c.a = 1.0
 		_colors[key] = c
+	var active_value = cfg.get_value("filters", "active", "")
+	if typeof(active_value) == TYPE_STRING and FilterCatalog.has_filter(String(active_value)):
+		_filter_active_id = String(active_value)
+	else:
+		_filter_active_id = ""
+	if _filter_active_id != "":
+		_filter_focus_id = _filter_active_id
+	for id in FilterCatalog.ORDER:
+		var defaults := FilterCatalog.default_params(id)
+		var values := {}
+		for key in FilterCatalog.param_keys(id):
+			var raw = cfg.get_value("filter_" + id, key, defaults[key])
+			values[key] = FilterCatalog.sanitize_param(id, key, raw)
+		_filter_params[id] = values
 
 
-func _save_config() -> void:
+func _save_config() -> bool:
 	if not _dirty:
-		return
+		return true
 	var cfg := ConfigFile.new()
+	var load_err := cfg.load(SAVE_PATH)
+	if load_err != OK and load_err != ERR_FILE_NOT_FOUND:
+		push_warning("Nao foi possivel ler %s antes de salvar (%s); gravando somente as chaves conhecidas." % [SAVE_PATH, error_string(load_err)])
 	cfg.set_value("audio", "master", _master)
 	cfg.set_value("audio", "sfx", _sfx)
 	cfg.set_value("audio", "muted", _muted)
@@ -1128,12 +1595,22 @@ func _save_config() -> void:
 	cfg.set_value("camera", "dynamic", _camera_dynamic)
 	cfg.set_value("camera", "profile", _camera_profile)
 	cfg.set_value("camera", "shake_scale", _shake_scale)
+	cfg.set_value("camera", "distant_shake", _distant_shake)
+	cfg.set_value("camera", "energy_conservation", _energy_conservation)
 	cfg.set_value("hud", "theme", _hud_theme)
 	for def in BALL_COLORS:
 		var key := String(def.key)
 		cfg.set_value("ball_colors", key, (_colors[key] as Color).to_html(true))
-	cfg.save(SAVE_PATH)
+	cfg.set_value("filters", "active", _filter_active_id)
+	for id in FilterCatalog.ORDER:
+		for key in FilterCatalog.param_keys(id):
+			cfg.set_value("filter_" + id, key, float(_filter_params[id][key]))
+	var save_err := cfg.save(SAVE_PATH)
+	if save_err != OK:
+		push_error("Falha ao salvar %s: %s" % [SAVE_PATH, error_string(save_err)])
+		return false
 	_dirty = false
+	return true
 
 
 func _reset_defaults() -> void:
@@ -1149,6 +1626,13 @@ func _reset_defaults() -> void:
 	_camera_profile = "ACTION"
 	_shake_scale = 1.0
 	_hud_theme = "panel"
+	_filter_active_id = ""
+	_filter_focus_id = FilterCatalog.PRINT
+	for id in FilterCatalog.ORDER:
+		_filter_params[id] = FilterCatalog.default_params(id)
+	_filter_bypass = false
+	_filter_compare = false
+	_filter_split = 0.5
 	for def in BALL_COLORS:
 		_colors[String(def.key)] = def.default
 		if _color_previews.has(String(def.key)):
@@ -1178,6 +1662,7 @@ func _reset_defaults() -> void:
 	_apply_video()
 	_apply_camera()
 	_apply_hud()
+	_apply_filters()
 	_apply_ball_palette()
 	_update_all_controls()
 	_play_ui_sfx("pickup")
@@ -1224,6 +1709,26 @@ func debug_capture() -> void:
 	_set_ball_group("shader")
 	await get_tree().create_timer(0.2).timeout
 	await _game_capture("options_ball_shader")
+	_set_tab("filter")
+	debug_apply_filter("")
+	await get_tree().create_timer(0.6).timeout
+	await _game_capture("options_filter_raw")
+	debug_apply_filter("print")
+	await get_tree().create_timer(0.4).timeout
+	await _game_capture("options_filter")
+	debug_set_compare(true, 0.5)
+	await get_tree().create_timer(0.4).timeout
+	await _game_capture("options_filter_ab")
+	debug_set_compare(false)
+	debug_set_bypass(true)
+	await get_tree().create_timer(0.3).timeout
+	await _game_capture("options_filter_bypass")
+	debug_set_bypass(false)
+	_set_filter_fullscreen(true)
+	await get_tree().create_timer(0.4).timeout
+	await _game_capture("options_filter_fullscreen")
+	_set_filter_fullscreen(false)
+	debug_apply_filter("")
 	await get_tree().create_timer(0.2).timeout
 	close(false)
 	game.start_match()

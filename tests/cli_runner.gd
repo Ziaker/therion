@@ -87,6 +87,11 @@ func _neutralize(p: Node) -> void:
 	p.catch_timer = 0.0
 	p.parry_cd = 999.0
 	p.parry_timer = 0.0
+	var dg = p.get("dodge")
+	if dg != null:
+		dg.react_cd = 999.0
+		dg.ai_timer = 0.0
+		dg.human_active = false
 	p.special_points = 0
 	p.throw_cd = 999.0
 	p._throw_phase = 0
@@ -804,7 +809,10 @@ func _use_ai(p: Node) -> Node:
 	p._ai_timer = 0.0
 	p._ai_jump_cd = 0.0
 	p._ai_volley_cd = 0.0
-	p._ai_dodge_timer = 0.0
+	var dg = p.get("dodge")
+	if dg != null:
+		dg.ai_timer = 0.0
+		dg.react_cd = 0.0
 	p.catch_cd = 0.0
 	p.catch_timer = 0.0
 	p.parry_cd = 0.0
@@ -828,7 +836,10 @@ func _run_ai_parry_controlled() -> void:
 	for attempt in range(5):
 		_place(ai, Vector3(4.0, 0.03, 0.0))
 		ai.velocity = Vector3.ZERO
-		ai._ai_dodge_timer = 0.0
+		var dg_ai = ai.get("dodge")
+		if dg_ai != null:
+			dg_ai.ai_timer = 0.0
+			dg_ai.react_cd = 0.0
 		ai.hp = 100.0
 		ai.special_points = 1
 		for bb in game.balls:

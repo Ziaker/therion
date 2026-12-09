@@ -6,6 +6,8 @@ const BallScript = preload("res://scripts/ball.gd")
 const CameraEngine = preload("res://scripts/camera/camera_engine.gd")
 const CameraNoise = preload("res://scripts/camera/camera_noise.gd")
 const OptionsMenuScript = preload("res://scripts/options_menu.gd")
+const FilterControllerScript = preload("res://scripts/filters/filter_controller.gd")
+const FilterCatalog = preload("res://scripts/filters/filter_catalog.gd")
 const HudEventsScript = preload("res://hud/core/hud_event_bus.gd")
 const HudControllerScript = preload("res://hud/core/hud_controller.gd")
 const HudLabScene: PackedScene = preload("res://hud/lab/hud_lab.tscn")
@@ -48,6 +50,11 @@ const CREAM := Color("#f4f1de")
 var match_state: int = MatchState.MENU
 var time_left := MATCH_TIME
 var _match_id := 0
+var _result_show_token := 0
+## Shake de camera em KO/cadeia distantes do humano (opcao nas configuracoes).
+var distant_camera_events := true
+## Cadeia conserva energia por padrao; o modo explosivo fica como alternativa.
+var knockback_energy_conservation := true
 var _autoplay := false
 var _lock_aim := false
 var _last_aim := Vector3.ZERO
@@ -71,6 +78,7 @@ var outer_spawns: Array = []
 var camera: Camera3D
 var camera_engine = null
 var options_menu = null
+var filter_fx = null
 var reticle: Node3D
 var aim_point := Vector3.ZERO
 var _camera_lab_root: Control = null
@@ -138,6 +146,7 @@ func _ready() -> void:
 	_build_ui()
 	_build_camera_lab()
 	_build_audio()
+	_build_filter_fx()
 	_build_options_menu()
 	show_menu()
 	_snap_camera()
@@ -159,8 +168,9 @@ func _process(delta: float) -> void:
 			if reticle:
 				reticle.visible = true
 				reticle.global_position = Vector3(p.x, 0.045, p.z)
-				reticle.rotation.y += delta * (2.6 if human.has_ball else 0.8)
-				var s := 1.0 + (0.08 * sin(Time.get_ticks_msec() * 0.01) if human.has_ball else 0.0)
+				var charge_now: float = float(human.get_throw_charge()) if human.has_method("get_throw_charge") else 0.0
+				reticle.rotation.y += delta * (2.6 + charge_now * 9.0 if human.has_ball else 0.8)
+				var s := (1.0 + charge_now * 0.35) + (0.08 * sin(Time.get_ticks_msec() * (0.01 + charge_now * 0.02)) if human.has_ball else 0.0)
 				reticle.scale = Vector3(s, 1.0, s)
 		else:
 			if reticle:
@@ -224,7 +234,10 @@ func _unhandled_input(event: InputEvent) -> void:
 		if event is InputEventKey:
 			var ok := event as InputEventKey
 			if ok.pressed and not ok.echo and ok.keycode == KEY_ESCAPE:
-				options_menu.close()
+				if options_menu.has_method("handle_escape"):
+					options_menu.handle_escape()
+				else:
+					options_menu.close()
 				get_viewport().set_input_as_handled()
 		return
 	if event is InputEventMouseButton:
@@ -234,8 +247,15 @@ func _unhandled_input(event: InputEvent) -> void:
 				human.request_throw()
 				get_viewport().set_input_as_handled()
 			elif mb.button_index == MOUSE_BUTTON_RIGHT and match_state == MatchState.PLAYING and human and human.is_human:
-				human.request_catch()
+				if human.has_ball and int(human.get("_throw_phase")) == 1 and human.has_method("request_feint"):
+					human.request_feint()
+				else:
+					human.request_catch()
 				get_viewport().set_input_as_handled()
+		else:
+			if mb.button_index == MOUSE_BUTTON_LEFT and match_state == MatchState.PLAYING and human and human.is_human:
+				if human.has_method("release_throw_input"):
+					human.release_throw_input()
 		return
 	if event is InputEventKey:
 		var k := event as InputEventKey
@@ -682,6 +702,15 @@ func on_volley_executed(_player: Node, _ball: Node) -> void:
 	add_camera_shake(0.18)
 	_announce("VOLEIO!", 0.55)
 
+func on_player_feint(feinter: Node) -> void:
+	if feinter == null or not is_instance_valid(feinter):
+		return
+	_announce("FINTA!", 0.40)
+	var enemy_team := 1 if feinter.team == 0 else 0
+	for enemy in inner_team[enemy_team]:
+		if is_instance_valid(enemy) and enemy.alive and enemy.has_method("on_enemy_feint"):
+			enemy.on_enemy_feint(feinter)
+
 func get_nearest_enemy(player: Node) -> Node:
 	var best: Node = null
 	var best_d := 1e9
@@ -790,11 +819,11 @@ func inner_should_pursue(asker: Node, ball: Node) -> bool:
 	if ball == null or not is_instance_valid(ball):
 		return true
 	var target: Vector3 = ball.global_position
-	var own := asker.global_position.distance_to(target)
+	var own: float = asker.global_position.distance_to(target)
 	for ally in inner_team[asker.team]:
 		if ally == asker or not is_instance_valid(ally) or not ally.alive or ally.has_ball:
 			continue
-		var other := ally.global_position.distance_to(target)
+		var other: float = ally.global_position.distance_to(target)
 		if other < own - 0.05 or (absf(other - own) <= 0.05 and ally.index < asker.index):
 			return false
 	return true
@@ -857,6 +886,7 @@ func compute_launch_velocity_lead(origin: Vector3, target: Vector3, speed: float
 # fluxo
 # ============================================================
 func show_menu() -> void:
+	_result_show_token += 1
 	_match_id += 1
 	if hud_events: hud_events.begin_match(_match_id)
 	_end_hitstop()
@@ -899,6 +929,7 @@ func _reset_all() -> void:
 		_update_time_label()
 
 func start_match() -> void:
+	_result_show_token += 1
 	_match_id += 1
 	if hud_events: hud_events.begin_match(_match_id)
 	# Ordem segura (igual a _end_match): devolve hitstop antes de liberar clash.
@@ -995,7 +1026,8 @@ func _switch_camera_focus() -> void:
 func on_inner_knocked_out(player: Node) -> void:
 	if match_state != MatchState.PLAYING:
 		return
-	if player == human or (human != null and is_instance_valid(human) and player.global_position.distance_to(human.global_position) < 6.0):
+	play_sfx("ko")
+	if player == human or (distant_camera_events and human != null and is_instance_valid(human) and player.global_position.distance_to(human.global_position) < 6.0):
 		on_camera_event("ko", 0.9, {"position": player.global_position})
 	_update_hud()
 	var alive0 := _alive_inner(0)
@@ -1010,6 +1042,22 @@ func on_inner_knocked_out(player: Node) -> void:
 		_switch_camera_focus()
 		_announce("INTERNO NOCAUTEADO — TROCA AUTOMÁTICA", 1.0)
 
+func _ball_impact_impulse(incoming: Vector3, damage: float, victim: Node = null, source: Node = null) -> Vector3:
+	var horizontal := Vector3(incoming.x, 0.0, incoming.z)
+	var strength := clampf(incoming.length() * 0.52 * sqrt(damage / 20.0), 0.0, 24.0)
+	if strength <= 0.01:
+		return Vector3.ZERO
+	var dir := Vector3.ZERO
+	if horizontal.length_squared() > 0.01:
+		dir = horizontal.normalized()
+	elif victim != null and source != null and is_instance_valid(victim) and is_instance_valid(source):
+		dir = Vector3(victim.global_position.x - source.global_position.x, 0.0, victim.global_position.z - source.global_position.z)
+		if dir.length_squared() > 0.0001:
+			dir = dir.normalized()
+	if dir.length_squared() < 0.0001:
+		dir = Vector3.FORWARD
+	return dir * strength
+
 func on_ball_hit(victim: Node, ball: Node, hit_pos: Vector3) -> void:
 	if match_state != MatchState.PLAYING:
 		return
@@ -1021,7 +1069,7 @@ func on_ball_hit(victim: Node, ball: Node, hit_pos: Vector3) -> void:
 		return
 	if victim.parry_timer > 0.0 and not victim.has_ball:
 		victim.execute_parry(ball)
-		if victim == human or (human != null and is_instance_valid(human) and victim.global_position.distance_to(human.global_position) < 6.0):
+		if victim == human or (distant_camera_events and human != null and is_instance_valid(human) and victim.global_position.distance_to(human.global_position) < 6.0):
 			on_camera_event("parry", 1.0, {"position": victim.global_position})
 		_update_hud()
 		_announce("PARRY!", 0.65)
@@ -1029,7 +1077,7 @@ func on_ball_hit(victim: Node, ball: Node, hit_pos: Vector3) -> void:
 		return
 	if victim.catch_timer > 0.0 and not victim.has_ball:
 		if victim.catch_ball(ball):
-			if victim == human or (human != null and is_instance_valid(human) and victim.global_position.distance_to(human.global_position) < 6.0):
+			if victim == human or (distant_camera_events and human != null and is_instance_valid(human) and victim.global_position.distance_to(human.global_position) < 6.0):
 				on_camera_event("catch", 0.7, {"position": victim.global_position})
 			_update_hud()
 			_announce("CATCH! +1 ESPECIAL", 0.6)
@@ -1039,11 +1087,12 @@ func on_ball_hit(victim: Node, ball: Node, hit_pos: Vector3) -> void:
 		return
 	var hit_vel: Vector3 = ball.linear_velocity
 	var dmg: float = ball.damage
+	var impulse: Vector3 = _ball_impact_impulse(hit_vel, dmg, victim, ball.thrown_by)
 	ball.bounce_off_hit(hit_pos, hit_vel, victim)
-	if victim.has_method("apply_knockback") and hit_vel.length_squared() > 0.1:
-		victim.apply_knockback(hit_vel.normalized() * clampf(hit_vel.length() * 0.42, 4.0, 9.5))
-	victim.take_damage(dmg, ball.thrown_by, ball)
-	if victim == human or (human != null and is_instance_valid(human) and victim.global_position.distance_to(human.global_position) < 6.0):
+	if victim.has_method("apply_knockback") and impulse.length_squared() > 0.01:
+		victim.apply_knockback(impulse, {}, dmg, hit_vel.length())
+	victim.take_damage(dmg, ball.thrown_by, ball, impulse)
+	if victim == human or (distant_camera_events and human != null and is_instance_valid(human) and victim.global_position.distance_to(human.global_position) < 6.0):
 		on_camera_event("hit", clampf(hit_vel.length() / 28.0, 0.4, 1.3), {"position": hit_pos})
 	_update_hud()
 	play_sfx("hit")
@@ -1093,7 +1142,7 @@ func try_special(player: Node) -> void:
 	if hud_events:
 		hud_events.special_used(player, 4, special_targets)
 	play_sfx("special")
-	if player == human or (human != null and is_instance_valid(human) and player.global_position.distance_to(human.global_position) < 6.0):
+	if player == human or (distant_camera_events and human != null and is_instance_valid(human) and player.global_position.distance_to(human.global_position) < 6.0):
 		on_camera_event("special", 1.0, {"position": player.global_position})
 	_announce("SUPER BALL STRIKE!", 1.0)
 	var enemy_team := 1 if player.team == 0 else 0
@@ -1101,7 +1150,12 @@ func try_special(player: Node) -> void:
 		if not is_instance_valid(target) or not target.alive:
 			continue
 		_special_flash(target.global_position)
-		target.take_damage(25.0, player)
+		var away: Vector3 = target.global_position - player.global_position
+		away.y = 0.0
+		if away.length_squared() < 0.0001:
+			away = Vector3.RIGHT
+		var special_impulse: Vector3 = _ball_impact_impulse(away.normalized() * 20.0, 25.0, target, player)
+		target.take_damage(25.0, player, null, special_impulse)
 		if match_state != MatchState.PLAYING:
 			break
 	_update_hud()
@@ -1170,7 +1224,17 @@ func _end_match(winner_team: int, reason: String) -> void:
 	if reticle: reticle.visible = false
 	play_sfx("win" if winner_team == 0 else "lose")
 	if result_root:
-		result_root.visible = true
+		# Apresentacao atrasada: a vitoria ja esta decidida, mas o Blast KO
+		# final precisa de ~1 s antes do overlay cobrir o corpo.
+		result_root.visible = false
+	_result_show_token += 1
+	var result_token := _result_show_token
+	var result_tw := create_tween()
+	result_tw.tween_interval(0.9)
+	result_tw.tween_callback(func() -> void:
+		if result_token == _result_show_token and match_state == MatchState.RESULT and result_root:
+			result_root.visible = true
+	)
 	if result_title:
 		result_title.text = "VITÓRIA!" if winner_team == 0 else "DERROTA"
 		result_title.add_theme_color_override("font_color", TEAL_LIGHT if winner_team == 0 else TERRA_LIGHT)
@@ -1389,6 +1453,11 @@ func _update_camera_lab() -> void:
 		+ "ameacas %d  drift %.3f m" % [int(m.get("threat_count", 0)), float(m.get("drift", 0.0))]
 	)
 
+func _build_filter_fx() -> void:
+	filter_fx = FilterControllerScript.new()
+	filter_fx.name = "FilterFX"
+	add_child(filter_fx)
+
 func _build_options_menu() -> void:
 	options_menu = OptionsMenuScript.new()
 	options_menu.name = "OptionsMenu"
@@ -1572,7 +1641,7 @@ func _build_hud() -> void:
 	var cm := _margin(VBoxContainer.new(), 8)
 	cpanel.add_child(cm)
 	var cv := cm.get_child(0) as VBoxContainer
-	cv.add_child(_label("WASD mover   ·   SHIFT correr   ·   MOUSE mirar   ·   LMB arremessar   ·   RMB pegar (timing)", 11, TEXT, HORIZONTAL_ALIGNMENT_CENTER, body_font))
+	cv.add_child(_label("WASD mover   ·   SHIFT correr   ·   MOUSE mirar   ·   LMB toque=arremesso / segurar=Força   ·   RMB pegar / finta (na carga)", 11, TEXT, HORIZONTAL_ALIGNMENT_CENTER, body_font))
 	cv.add_child(_label("ESPAÇO pular · C esquiva · V estilo smear (Blink/Echo) · F tapa (1 MP) · Q passar · E especial · TAB trocar", 11, MUTED, HORIZONTAL_ALIGNMENT_CENTER, body_font))
 
 	var ann_center := CenterContainer.new()
@@ -1714,7 +1783,7 @@ func _build_menu() -> void:
 		l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		rules.add_child(l)
 	v.add_child(rules)
-	v.add_child(_label("WASD mover · SHIFT correr · MOUSE mirar · LMB arremessar · RMB pegar · Q passar · E especial · TAB trocar · T smear em todos · ESC pausa", 11, MUTED, HORIZONTAL_ALIGNMENT_CENTER, body_font))
+	v.add_child(_label("WASD mover · SHIFT correr · C esquiva · LMB toque/segurar=Força · RMB pegar / finta · Q passar · E especial · TAB trocar · T smear · ESC pausa", 11, MUTED, HORIZONTAL_ALIGNMENT_CENTER, body_font))
 
 	var buttons := HBoxContainer.new()
 	buttons.alignment = BoxContainer.ALIGNMENT_CENTER
@@ -1850,6 +1919,29 @@ func _build_audio() -> void:
 		var sweep := sin(TAU * (320.0 + 480.0 * t) * t) * 0.14 * exp(-t * 16.0)
 		return air + sweep
 	)
+	_add_sfx("parry", 0.24, func(t: float) -> float:
+		var clang := (sin(TAU * 980.0 * t) * 0.28 + sin(TAU * 1470.0 * t) * 0.20 + sin(TAU * 2210.0 * t) * 0.12) * exp(-t * 18.0)
+		var punch := sin(TAU * (150.0 - 90.0 * t) * t) * 0.45 * exp(-t * 24.0)
+		return clang + punch
+	)
+	_add_sfx("volley", 0.18, func(t: float) -> float:
+		var snap := (sin(TAU * (1100.0 - 750.0 * t) * t) * 0.28 + randf_range(-1, 1) * 0.22 * exp(-t * 45.0)) * exp(-t * 22.0)
+		var sub := sin(TAU * (180.0 - 110.0 * t) * t) * 0.36 * exp(-t * 20.0)
+		return snap + sub
+	)
+	_add_sfx("power_throw", 0.26, func(t: float) -> float:
+		var boom := sin(TAU * (165.0 - 115.0 * t) * t) * 0.52 * exp(-t * 14.0)
+		var whoosh := (sin(TAU * (520.0 - 320.0 * t) * t) * 0.22 + randf_range(-1, 1) * 0.20) * exp(-t * 18.0)
+		return boom + whoosh
+	)
+	_add_sfx("feint", 0.09, func(t: float) -> float:
+		return sin(TAU * (640.0 - 280.0 * t) * t) * 0.22 * exp(-t * 36.0)
+	)
+	_add_sfx("ko", 0.48, func(t: float) -> float:
+		var sub_drop := sin(TAU * (135.0 * exp(-t * 3.8)) * t) * 0.58 * exp(-t * 5.2)
+		var crack := randf_range(-1, 1) * 0.35 * exp(-t * 38.0)
+		return sub_drop + crack
+	)
 
 func _add_sfx(sfx_name: String, duration: float, gen: Callable) -> void:
 	var rate := 22050
@@ -1901,6 +1993,615 @@ func _capture(tag: String) -> void:
 	var img := get_viewport().get_texture().get_image()
 	var err := img.save_png(path)
 	print("CAPTURE ", path, " err=", err)
+
+func _capture_to(path: String) -> void:
+	await RenderingServer.frame_post_draw
+	var img := get_viewport().get_texture().get_image()
+	var global := ProjectSettings.globalize_path(path)
+	DirAccess.make_dir_recursive_absolute(global.get_base_dir())
+	var err := img.save_png(global)
+	print("CAPTURE ", path, " err=", err, " size=%dx%d" % [img.get_width(), img.get_height()])
+
+
+func _cmd_arg(prefix: String, fallback: String = "") -> String:
+	for a in OS.get_cmdline_user_args():
+		if String(a).begins_with(prefix):
+			return String(a).substr(prefix.length())
+	return fallback
+
+
+func _filter_id_name(id: String) -> String:
+	return id if id != "" else "off"
+
+
+func _prepare_filter_reference() -> TextureRect:
+	DisplayServer.window_set_size(Vector2i(960, 540))
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var layer := CanvasLayer.new()
+	layer.name = "FilterReferenceLayer"
+	layer.layer = 3
+	add_child(layer)
+	var tr := TextureRect.new()
+	tr.name = "FilterReferenceImage"
+	tr.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	var ref_img := Image.load_from_file(ProjectSettings.globalize_path("res://captures/filter_ref_source.png"))
+	if ref_img != null:
+		tr.texture = ImageTexture.create_from_image(ref_img)
+	tr.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	tr.stretch_mode = TextureRect.STRETCH_SCALE
+	tr.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	layer.add_child(tr)
+	if hud_root:
+		hud_root.visible = false
+	if reticle:
+		reticle.visible = false
+	if menu_root:
+		menu_root.visible = false
+	if result_root:
+		result_root.visible = false
+	if pause_root:
+		pause_root.visible = false
+	if options_menu != null and options_menu.is_open():
+		options_menu.close(false)
+	options_menu.debug_apply_filter("")
+	filter_fx.freeze_noise_at(0)
+	return tr
+
+
+func _test_filters() -> void:
+	var failures: Array[String] = []
+	var checks := [0]
+	var check := func(cond: bool, label: String) -> void:
+		checks[0] += 1
+		if not cond:
+			failures.append(label)
+	check.call(filter_fx != null, "filter_fx_existe")
+	check.call(options_menu != null, "options_existe")
+	if filter_fx == null or options_menu == null:
+		print("FILTER_TEST ok=false checks=%d failures=%s" % [checks[0], failures])
+		get_tree().quit(1)
+		return
+	check.call(filter_fx.get_layer_number() == 5, "layer_5")
+	var mat: ShaderMaterial = filter_fx.get_material()
+	check.call(mat != null and mat.shader != null, "shader_material")
+	if filter_fx.has_method("get_children"):
+		var has_backbuffer := false
+		var has_rect := false
+		for node in filter_fx.find_children("*", "BackBufferCopy", true, false):
+			has_backbuffer = true
+		for node in filter_fx.find_children("*", "ColorRect", true, false):
+			var cr := node as ColorRect
+			if cr != null and cr.name == "FilterPass":
+				has_rect = true
+				check.call(cr.mouse_filter == Control.MOUSE_FILTER_IGNORE, "pass_mouse_ignore")
+		check.call(has_backbuffer, "backbuffer_existe")
+		check.call(has_rect, "filter_rect_existe")
+	options_menu.open()
+	options_menu._set_tab("filter")
+	await get_tree().process_frame
+	var preview = options_menu._filter_preview
+	check.call(preview != null, "preview_existe")
+	if preview != null:
+		check.call(preview.get_preview_viewport() != null, "preview_viewport")
+		check.call(preview.get_preview_viewport().size == Vector2i(960, 540), "preview_960x540")
+		check.call(preview.get_preview_viewport().render_target_update_mode == SubViewport.UPDATE_ALWAYS, "preview_render_ativo")
+		preview.pause_preview(true)
+		check.call(preview.is_paused(), "preview_pausa")
+		preview.pause_preview(false)
+		preview.set_noise_frozen(true)
+		check.call(preview.is_noise_frozen(), "preview_ruido_congela")
+		preview.set_noise_frozen(false)
+		preview.replay()
+	options_menu._set_tab("game")
+	await get_tree().process_frame
+	if preview != null:
+		check.call(preview.get_preview_viewport().render_target_update_mode == SubViewport.UPDATE_DISABLED, "preview_suspende_oculto")
+	var expected_modes := {"print": 0, "signal": 4, "scan": 5}
+	var expected_strength := {"print": 0.90, "signal": 0.85, "scan": 1.0}
+	for id in FilterCatalog.ORDER:
+		options_menu.debug_apply_filter(id)
+		check.call(filter_fx.get_style_id() == id, "active_" + id)
+		check.call(filter_fx.is_pass_enabled(), "pass_on_" + id)
+		check.call(int(mat.get_shader_parameter("mode")) == int(expected_modes[id]), "mode_" + id)
+		check.call(is_equal_approx(float(mat.get_shader_parameter("strength")), float(expected_strength[id])), "default_strength_" + id)
+		for key in FilterCatalog.param_keys(id):
+			var value: float = filter_fx.get_param(key)
+			var p := FilterCatalog.param_def(id, key)
+			check.call(is_equal_approx(value, float(p["default"])), "default_%s_%s" % [id, key])
+		var s_key := "%s:strength" % id
+		if options_menu._filter_sliders.has(s_key):
+			var slider: HSlider = options_menu._filter_sliders[s_key]
+			check.call(is_equal_approx(slider.value, float(expected_strength[id])), "slider_default_" + id)
+	options_menu.debug_apply_filter("print")
+	options_menu.debug_set_param("print", "strength", 0.0)
+	check.call(not filter_fx.is_pass_enabled(), "strength_zero_sem_passe")
+	options_menu.debug_set_param("print", "strength", 0.90)
+	check.call(filter_fx.is_pass_enabled(), "strength_restaura_passe")
+	options_menu.debug_set_bypass(true)
+	check.call(not filter_fx.is_pass_enabled(), "bypass_sem_passe")
+	options_menu.debug_set_bypass(false)
+	check.call(filter_fx.is_pass_enabled(), "bypass_restaura")
+	options_menu.debug_set_compare(true, 0.37)
+	check.call(is_equal_approx(float(mat.get_shader_parameter("split")), 0.37), "split_uniform")
+	check.call(bool(mat.get_shader_parameter("compare")), "compare_uniform")
+	options_menu.debug_set_compare(false)
+	check.call(FilterCatalog.has_filter("print") and FilterCatalog.has_filter("signal") and FilterCatalog.has_filter("scan"), "ids")
+	options_menu.debug_apply_filter("print")
+	options_menu.debug_set_param("print", "detail", 9.0)
+	options_menu._restore_filter_preset()
+	check.call(is_equal_approx(filter_fx.get_param("detail"), 5.2), "restaura_preset")
+	check.call(not FilterCatalog.has_filter("cel") and not FilterCatalog.has_filter("ps1") and not FilterCatalog.has_filter("film"), "apenas_3_filtros")
+	check.call(is_equal_approx(FilterCatalog.sanitize_param("print", "detail", 999.0), 12.0), "sanitize_max")
+	check.call(is_equal_approx(FilterCatalog.sanitize_param("print", "detail", -5.0), 2.0), "sanitize_min")
+	check.call(is_equal_approx(FilterCatalog.sanitize_param("signal", "strength", 2.0), 1.0), "sanitize_strength")
+	check.call(is_equal_approx(FilterCatalog.sanitize_param("scan", "detail", 3.13), 3.25), "sanitize_step")
+	# Persistencia: preserva uma chave desconhecida e restaura o arquivo original.
+	var original := PackedByteArray()
+	var had_file := FileAccess.file_exists("user://dodgeball_options.cfg")
+	if had_file:
+		original = FileAccess.get_file_as_bytes("user://dodgeball_options.cfg")
+	var seed_cfg := ConfigFile.new()
+	seed_cfg.load("user://dodgeball_options.cfg")
+	seed_cfg.set_value("concurrent_test", "sentinel", "preservar")
+	seed_cfg.save("user://dodgeball_options.cfg")
+	options_menu.debug_apply_filter("signal", {"strength": 0.42, "detail": 7.25, "grain": 0.11, "tone": 0.87})
+	options_menu._dirty = true
+	var saved: bool = options_menu._save_config()
+	check.call(saved, "save_ok")
+	var reread := ConfigFile.new()
+	check.call(reread.load("user://dodgeball_options.cfg") == OK, "reload_ok")
+	check.call(String(reread.get_value("concurrent_test", "sentinel", "")) == "preservar", "preserva_chave_concorrente")
+	check.call(String(reread.get_value("filters", "active", "")) == "signal", "persiste_ativo")
+	check.call(is_equal_approx(float(reread.get_value("filter_signal", "detail", 0.0)), 7.25), "persiste_detail")
+	check.call(is_equal_approx(float(reread.get_value("filter_signal", "tone", 0.0)), 0.87), "persiste_tone")
+	check.call(is_equal_approx(float(reread.get_value("filter_print", "detail", 0.0)), 5.2), "persiste_print_default")
+	options_menu._filter_active_id = ""
+	options_menu._filter_params["signal"]["grain"] = 0.0
+	options_menu._load_config()
+	check.call(options_menu._filter_active_id == "signal", "load_restaura_ativo")
+	check.call(is_equal_approx(float(options_menu._filter_params["signal"]["grain"]), 0.11), "load_restaura_grain")
+	check.call(is_equal_approx(float(options_menu._filter_params["signal"]["detail"]), 7.25), "load_restaura_detail")
+	var bad_cfg := ConfigFile.new()
+	bad_cfg.load("user://dodgeball_options.cfg")
+	bad_cfg.set_value("filters", "active", "cel")
+	bad_cfg.set_value("filter_print", "detail", "abc")
+	bad_cfg.set_value("filter_signal", "strength", 99.0)
+	bad_cfg.save("user://dodgeball_options.cfg")
+	options_menu._load_config()
+	check.call(options_menu._filter_active_id == "", "load_id_invalido_desativa")
+	check.call(is_equal_approx(float(options_menu._filter_params["print"]["detail"]), 5.2), "load_tipo_invalido_default")
+	check.call(is_equal_approx(float(options_menu._filter_params["signal"]["strength"]), 1.0), "load_limite_clamp")
+	options_menu.debug_apply_filter("scan")
+	options_menu._dirty = true
+	options_menu.close(true)
+	var close_cfg := ConfigFile.new()
+	check.call(close_cfg.load("user://dodgeball_options.cfg") == OK, "close_salva_cfg")
+	check.call(String(close_cfg.get_value("filters", "active", "")) == "scan", "close_persiste_ativo")
+	if had_file:
+		var f := FileAccess.open("user://dodgeball_options.cfg", FileAccess.WRITE)
+		if f != null:
+			f.store_buffer(original)
+			f.close()
+	else:
+		DirAccess.remove_absolute(ProjectSettings.globalize_path("user://dodgeball_options.cfg"))
+	options_menu.debug_apply_filter("")
+	options_menu.close(false)
+	var ok := failures.is_empty()
+	print("FILTER_TEST ok=%s checks=%d failures=%s active=%s" % [ok, checks[0], failures, filter_fx.get_style_id()])
+	await get_tree().process_frame
+	get_tree().quit(0 if ok else 1)
+
+
+func _capture_filter_stills() -> void:
+	_autoplay = true
+	start_match()
+	await get_tree().create_timer(2.4).timeout
+	get_tree().paused = true
+	filter_fx.freeze_noise_at(0)
+	options_menu.debug_apply_filter("")
+	await get_tree().process_frame
+	await _capture_to("res://captures/filter_still_off_hud.png")
+	for id in FilterCatalog.ORDER:
+		options_menu.debug_apply_filter(id)
+		filter_fx.freeze_noise_at(0)
+		await get_tree().process_frame
+		await get_tree().process_frame
+		await _capture_to("res://captures/filter_still_%s_hud.png" % id)
+	if hud_root:
+		hud_root.visible = false
+	if reticle:
+		reticle.visible = false
+	for id in FilterCatalog.ORDER:
+		options_menu.debug_apply_filter(id)
+		filter_fx.freeze_noise_at(0)
+		await get_tree().process_frame
+		await get_tree().process_frame
+		await _capture_to("res://captures/filter_still_%s_clean.png" % id)
+	if hud_root:
+		hud_root.visible = true
+	options_menu.debug_apply_filter("signal")
+	options_menu.debug_set_compare(true, 0.5)
+	filter_fx.freeze_noise_at(0)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	await _capture_to("res://captures/filter_still_ab_hud.png")
+	options_menu.debug_set_compare(false)
+	options_menu.debug_set_bypass(true)
+	filter_fx.freeze_noise_at(0)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	await _capture_to("res://captures/filter_still_bypass_hud.png")
+	options_menu.debug_set_bypass(false)
+	options_menu.debug_apply_filter("")
+	get_tree().paused = false
+	await get_tree().create_timer(0.2).timeout
+	get_tree().quit()
+
+
+func _capture_filter_reference_source() -> void:
+	DisplayServer.window_set_size(Vector2i(960, 540))
+	await get_tree().process_frame
+	await get_tree().process_frame
+	_autoplay = true
+	start_match()
+	await get_tree().create_timer(1.8).timeout
+	_snap_camera()
+	await get_tree().create_timer(0.35).timeout
+	get_tree().paused = true
+	if hud_root:
+		hud_root.visible = false
+	if reticle:
+		reticle.visible = false
+	if menu_root:
+		menu_root.visible = false
+	var ref_cam := Camera3D.new()
+	ref_cam.fov = 52.0
+	ref_cam.near = 0.05
+	ref_cam.far = 120.0
+	add_child(ref_cam)
+	ref_cam.position = Vector3(18.5, 10.8, 17.5)
+	ref_cam.look_at(Vector3(-0.5, 0.55, 0.0), Vector3.UP)
+	ref_cam.current = true
+	options_menu.debug_apply_filter("")
+	filter_fx.freeze_noise_at(0)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	await _capture_to("res://captures/filter_ref_source.png")
+	get_tree().paused = false
+	get_tree().quit()
+
+
+func _capture_filter_reference_outputs() -> void:
+	var _tr := await _prepare_filter_reference()
+	await get_tree().process_frame
+	await get_tree().process_frame
+	await _capture_to("res://captures/filter_ref_off.png")
+	for id in FilterCatalog.ORDER:
+		options_menu.debug_apply_filter(id)
+		filter_fx.freeze_noise_at(0)
+		await get_tree().process_frame
+		await get_tree().process_frame
+		await _capture_to("res://captures/filter_ref_%s.png" % id)
+	options_menu.debug_apply_filter("")
+	await get_tree().process_frame
+	get_tree().quit()
+
+
+func _capture_filter_sweep() -> void:
+	var _tr := await _prepare_filter_reference()
+	await get_tree().process_frame
+	await get_tree().process_frame
+	for id in FilterCatalog.ORDER:
+		options_menu.debug_apply_filter(id)
+		filter_fx.freeze_noise_at(0)
+		await get_tree().process_frame
+		await get_tree().process_frame
+		await _capture_to("res://captures/filter_sweep_%s_default.png" % id)
+		for key in FilterCatalog.param_keys(id):
+			var p := FilterCatalog.param_def(id, key)
+			options_menu.debug_set_param(id, key, float(p["min"]))
+			filter_fx.freeze_noise_at(0)
+			await get_tree().process_frame
+			await _capture_to("res://captures/filter_sweep_%s_%s_min.png" % [id, key])
+			options_menu.debug_set_param(id, key, float(p["max"]))
+			filter_fx.freeze_noise_at(0)
+			await get_tree().process_frame
+			await _capture_to("res://captures/filter_sweep_%s_%s_max.png" % [id, key])
+			options_menu.debug_set_param(id, key, float(p["default"]))
+	filter_fx.freeze_noise_at(0)
+	options_menu.debug_apply_filter("")
+	get_tree().quit()
+
+
+func _run_filter_demo() -> void:
+	_autoplay = true
+	start_match()
+	var layer := CanvasLayer.new()
+	layer.layer = 25
+	add_child(layer)
+	var label := Label.new()
+	label.set_anchors_and_offsets_preset(Control.PRESET_TOP_WIDE)
+	label.position.y = 22
+	label.custom_minimum_size = Vector2(0, 48)
+	label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	label.add_theme_font_override("font", title_font)
+	label.add_theme_font_size_override("font_size", 26)
+	label.add_theme_color_override("font_color", Color("#ffe066"))
+	label.add_theme_color_override("font_outline_color", Color("#0c1216"))
+	label.add_theme_constant_override("outline_size", 6)
+	layer.add_child(label)
+	var ids := [FilterCatalog.PRINT, FilterCatalog.SIGNAL, FilterCatalog.SCAN]
+	var index := 0
+	for _i in range(4):
+		var id := String(ids[index % ids.size()])
+		label.text = FilterCatalog.display_name(id) + "  ·  PÓS-PROCESSAMENTO EM TEMPO REAL"
+		options_menu.debug_apply_filter(id)
+		index += 1
+		await get_tree().create_timer(4.5).timeout
+	label.text = "DESATIVADO"
+	options_menu.debug_apply_filter("")
+	await get_tree().create_timer(1.0).timeout
+	get_tree().quit()
+
+
+func _animate_slider(slider: HSlider, from_value: float, to_value: float, duration: float) -> void:
+	if slider == null:
+		return
+	slider.value = from_value
+	var elapsed := 0.0
+	while elapsed < duration:
+		await get_tree().process_frame
+		elapsed += get_process_delta_time()
+		var k := clampf(elapsed / maxf(duration, 0.0001), 0.0, 1.0)
+		slider.value = lerpf(from_value, to_value, k)
+	slider.value = to_value
+
+
+func _run_filter_slider_demo() -> void:
+	_autoplay = true
+	start_match()
+	await get_tree().create_timer(1.0).timeout
+	_set_paused(true)
+	options_menu.open()
+	options_menu._set_tab("filter")
+	await get_tree().create_timer(0.8).timeout
+	for id in FilterCatalog.ORDER:
+		options_menu.debug_apply_filter(id)
+		await get_tree().create_timer(0.35).timeout
+		for key in ["strength", "detail"]:
+			var slider: HSlider = options_menu._filter_sliders.get("%s:%s" % [id, key])
+			if slider == null:
+				continue
+			var default_value := float(FilterCatalog.param_def(id, key)["default"])
+			var max_value := float(FilterCatalog.param_def(id, key)["max"])
+			var min_value := float(FilterCatalog.param_def(id, key)["min"])
+			await _animate_slider(slider, default_value, max_value, 1.30)
+			await _animate_slider(slider, max_value, min_value, 0.80)
+			await _animate_slider(slider, min_value, default_value, 0.80)
+		await get_tree().create_timer(0.30).timeout
+	options_menu.debug_apply_filter(FilterCatalog.SIGNAL)
+	options_menu.debug_set_compare(true, 0.5)
+	await get_tree().create_timer(0.35).timeout
+	var split_slider: HSlider = options_menu._filter_split_slider
+	await _animate_slider(split_slider, 0.5, 0.92, 1.10)
+	await _animate_slider(split_slider, 0.92, 0.08, 1.10)
+	await _animate_slider(split_slider, 0.08, 0.5, 0.80)
+	options_menu.debug_set_compare(false)
+	await get_tree().create_timer(0.30).timeout
+	options_menu.debug_set_bypass(true)
+	await get_tree().create_timer(0.90).timeout
+	options_menu.debug_set_bypass(false)
+	await get_tree().create_timer(0.60).timeout
+	options_menu.close(false)
+	get_tree().paused = false
+	await get_tree().create_timer(0.4).timeout
+	get_tree().quit()
+
+
+func _capture_filter_reticle() -> void:
+	_autoplay = false
+	start_match()
+	await get_tree().create_timer(1.2).timeout
+	get_tree().paused = true
+	if hud_root:
+		hud_root.visible = true
+	if reticle:
+		reticle.visible = true
+		reticle.global_position = Vector3(0.0, 0.045, 0.0)
+		reticle.rotation.y = 0.35
+		reticle.scale = Vector3(1.08, 1.0, 1.08)
+	filter_fx.freeze_noise_at(0)
+	options_menu.debug_apply_filter("")
+	await get_tree().process_frame
+	await get_tree().process_frame
+	await _capture_to("res://captures/filter_reticle_off.png")
+	for id in FilterCatalog.ORDER:
+		options_menu.debug_apply_filter(id)
+		filter_fx.freeze_noise_at(0)
+		if reticle:
+			reticle.visible = true
+			reticle.global_position = Vector3(0.0, 0.045, 0.0)
+		await get_tree().process_frame
+		await get_tree().process_frame
+		await _capture_to("res://captures/filter_reticle_%s.png" % id)
+	options_menu.debug_apply_filter("")
+	get_tree().paused = false
+	get_tree().quit()
+
+
+func _capture_filter_resolutions() -> void:
+	_autoplay = true
+	start_match()
+	await get_tree().create_timer(1.4).timeout
+	get_tree().paused = true
+	filter_fx.freeze_noise_at(0)
+	for target in [Vector2i(1280, 720), Vector2i(1280, 800), Vector2i(1920, 1080)]:
+		DisplayServer.window_set_size(target)
+		await get_tree().process_frame
+		await get_tree().process_frame
+		await get_tree().process_frame
+		var tag := "%dx%d" % [target.x, target.y]
+		for id in FilterCatalog.ORDER:
+			options_menu.debug_apply_filter(id)
+			filter_fx.freeze_noise_at(0)
+			await get_tree().process_frame
+			await get_tree().process_frame
+			await _capture_to("res://captures/filter_res_%s_%s.png" % [tag, id])
+	options_menu.debug_apply_filter("")
+	get_tree().paused = false
+	get_tree().quit()
+
+
+func _run_filter_bench() -> void:
+	var requested := _cmd_arg("--bench-filter=", "off")
+	_autoplay = true
+	start_match()
+	await get_tree().create_timer(0.8).timeout
+	get_tree().paused = true
+	var cam := Camera3D.new()
+	cam.fov = 52.0
+	cam.near = 0.05
+	cam.far = 120.0
+	add_child(cam)
+	cam.position = Vector3(18.5, 10.8, 17.5)
+	cam.look_at(Vector3(-0.5, 0.55, 0.0), Vector3.UP)
+	cam.current = true
+	options_menu.debug_apply_filter(requested if requested != "off" else "")
+	filter_fx.freeze_noise_at(0)
+	var size := DisplayServer.window_get_size()
+	print("FILTER_BENCH start mode=%s size=%dx%d" % [requested, size.x, size.y])
+	await get_tree().create_timer(8.0, true).timeout
+	print("FILTER_BENCH end mode=%s" % requested)
+	get_tree().quit()
+
+
+func _run_filter_bench_reference() -> void:
+	var requested := _cmd_arg("--bench-filter=", "off")
+	var _tr := await _prepare_filter_reference()
+	DisplayServer.window_set_size(Vector2i(1600, 900))
+	await get_tree().process_frame
+	await get_tree().process_frame
+	await get_tree().process_frame
+	get_viewport().disable_3d = true
+	options_menu.debug_apply_filter(requested if requested != "off" else "")
+	filter_fx.freeze_noise_at(0)
+	var size := DisplayServer.window_get_size()
+	print("FILTER_BENCH_REF start mode=%s size=%dx%d" % [requested, size.x, size.y])
+	await get_tree().create_timer(8.0, true).timeout
+	print("FILTER_BENCH_REF end mode=%s" % requested)
+	get_tree().quit()
+
+
+func _test_filter_preview_animation() -> void:
+	_autoplay = true
+	start_match()
+	await get_tree().create_timer(0.8).timeout
+	_set_paused(true)
+	options_menu.open()
+	options_menu._set_tab("filter")
+	options_menu.debug_apply_filter("print")
+	var preview = options_menu._filter_preview
+	var ok := preview != null
+	var puffs := 0
+	if preview != null:
+		preview.replay()
+		await get_tree().create_timer(0.8).timeout
+		await RenderingServer.frame_post_draw
+		var img_a: Image = preview.get_preview_viewport().get_texture().get_image()
+		img_a.save_png("res://captures/filter_preview_a.png")
+		var a_bytes := img_a.get_data()
+		await get_tree().create_timer(1.2).timeout
+		await RenderingServer.frame_post_draw
+		var img_b: Image = preview.get_preview_viewport().get_texture().get_image()
+		img_b.save_png("res://captures/filter_preview_b.png")
+		var b_bytes := img_b.get_data()
+		var diff := 0
+		for i in range(0, mini(a_bytes.size(), b_bytes.size()), 97):
+			if a_bytes[i] != b_bytes[i]:
+				diff += 1
+		puffs = 0
+		for child in preview._stage.get_children():
+			if String(child.name).begins_with("ImpactPuff") or child.has_method("configure"):
+				puffs += 1
+		print("FILTER_PREVIEW_TEST ok=%s diff_samples=%d puffs=%d size=%s" % [ok and diff > 0, diff, puffs, str(preview.get_preview_viewport().size)])
+	options_menu.close(false)
+	get_tree().paused = false
+	await get_tree().create_timer(0.2).timeout
+	get_tree().quit(0 if ok else 1)
+
+
+func _debug_filter_layout() -> void:
+	_autoplay = true
+	start_match()
+	await get_tree().create_timer(0.8).timeout
+	_set_paused(true)
+	options_menu.open()
+	options_menu._set_tab("filter")
+	options_menu.debug_apply_filter("print")
+	await get_tree().create_timer(1.0).timeout
+	var preview = options_menu._filter_preview
+	if preview != null:
+		var chain: Node = preview
+		for depth in range(9):
+			if chain is Control:
+				print("FILTER_LAYOUT %d %s pos=%s size=%s vis=%s" % [depth, chain.name, (chain as Control).global_position, (chain as Control).size, (chain as Control).is_visible_in_tree()])
+			else:
+				print("FILTER_LAYOUT %d %s %s" % [depth, chain.name, chain.get_class()])
+			chain = chain.get_parent()
+			if chain == null:
+				break
+		await RenderingServer.frame_post_draw
+		var img: Image = preview.get_preview_viewport().get_texture().get_image()
+		img.save_png("res://captures/filter_layout_direct.png")
+	await _capture_to("res://captures/filter_layout_root.png")
+	options_menu.close(false)
+	get_tree().paused = false
+	get_tree().quit()
+
+
+func _capture_filter_ab() -> void:
+	_autoplay = true
+	start_match()
+	await get_tree().create_timer(1.6).timeout
+	get_tree().paused = true
+	options_menu.debug_apply_filter("signal")
+	filter_fx.freeze_noise_at(0)
+	for split in [0.25, 0.75]:
+		options_menu.debug_set_compare(true, split)
+		filter_fx.freeze_noise_at(0)
+		await get_tree().process_frame
+		await get_tree().process_frame
+		await _capture_to("res://captures/filter_ab_%d.png" % int(split * 100.0))
+	options_menu.debug_set_compare(false)
+	options_menu.debug_apply_filter("")
+	get_tree().paused = false
+	get_tree().quit()
+
+
+func _filter_persist_write() -> void:
+	options_menu.debug_apply_filter("scan", {"strength": 0.42, "detail": 6.25, "grain": 0.33, "tone": 0.77})
+	options_menu._dirty = true
+	options_menu.close(true)
+	var state: Dictionary = options_menu.debug_get_filter_state()
+	print("FILTER_PERSIST_WRITE active=%s params=%s" % [state.get("active", ""), state.get("params", {})])
+	await get_tree().process_frame
+	get_tree().quit()
+
+
+func _filter_persist_read() -> void:
+	await get_tree().create_timer(0.4).timeout
+	var state: Dictionary = options_menu.debug_get_filter_state()
+	var fx_state: Dictionary = filter_fx.get_state()
+	print("FILTER_PERSIST_READ active=%s fx=%s params=%s" % [state.get("active", ""), fx_state.get("active", ""), state.get("params", {})])
+	var ok := String(state.get("active", "")) == "scan" and String(fx_state.get("active", "")) == "scan"
+	ok = ok and is_equal_approx(float(state["params"]["scan"]["strength"]), 0.42)
+	ok = ok and is_equal_approx(float(state["params"]["scan"]["detail"]), 6.25)
+	ok = ok and is_equal_approx(float(state["params"]["scan"]["grain"]), 0.33)
+	ok = ok and is_equal_approx(float(state["params"]["scan"]["tone"]), 0.77)
+	print("FILTER_PERSIST ok=%s" % ok)
+	get_tree().quit(0 if ok else 1)
+
 
 func _handle_cmdline() -> void:
 	var args := OS.get_cmdline_user_args()
@@ -2142,6 +2843,54 @@ func _handle_cmdline() -> void:
 		return
 	if args.has("--capture-options"):
 		_capture_options.call_deferred()
+		return
+	if args.has("--filter-test"):
+		_test_filters.call_deferred()
+		return
+	if args.has("--capture-filter"):
+		_capture_filter_stills.call_deferred()
+		return
+	if args.has("--filter-demo"):
+		_run_filter_demo.call_deferred()
+		return
+	if args.has("--filter-slider-demo"):
+		_run_filter_slider_demo.call_deferred()
+		return
+	if args.has("--filter-reference-source"):
+		_capture_filter_reference_source.call_deferred()
+		return
+	if args.has("--filter-reference"):
+		_capture_filter_reference_outputs.call_deferred()
+		return
+	if args.has("--filter-sweep"):
+		_capture_filter_sweep.call_deferred()
+		return
+	if args.has("--capture-filter-reticle"):
+		_capture_filter_reticle.call_deferred()
+		return
+	if args.has("--filter-resolutions"):
+		_capture_filter_resolutions.call_deferred()
+		return
+	if args.has("--filter-bench"):
+		_run_filter_bench.call_deferred()
+		return
+	if args.has("--filter-bench-ref"):
+		_run_filter_bench_reference.call_deferred()
+		return
+	if args.has("--filter-preview-test"):
+		_test_filter_preview_animation.call_deferred()
+		return
+	if args.has("--filter-layout"):
+		_debug_filter_layout.call_deferred()
+		return
+	if args.has("--filter-persist-write"):
+		_filter_persist_write.call_deferred()
+		return
+	if args.has("--filter-persist-read"):
+		_filter_persist_read.call_deferred()
+		return
+	if args.has("--capture-filter-ab"):
+		_capture_filter_ab.call_deferred()
 		return
 	if args.has("--smear-all"):
 		_test_smear_all.call_deferred()

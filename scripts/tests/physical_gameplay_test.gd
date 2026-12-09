@@ -82,6 +82,20 @@ func _run() -> void:
 	await _scenario_ai_target_selection()
 	await _scenario_volley_accuracy()
 	await _scenario_parry_accuracy()
+	await _scenario_pass_cancels_windup()
+	await _scenario_parry_clash_guard()
+	await _scenario_clash_clear_restores()
+	await _scenario_throw_variants()
+	await _scenario_ai_defense_decision()
+	await _scenario_ai_pass_intent()
+	await _scenario_parry_whiff_cost()
+	await _scenario_ai_ball_pursuit()
+	await _scenario_overlap_contact()
+	await _scenario_knockback_impact()
+	await _scenario_knockback_chain()
+	await _scenario_ko_blast()
+	await _scenario_airborne_knockback()
+	await _scenario_run_momentum()
 
 	var all_ok := true
 	var failed: Array = []
@@ -125,7 +139,10 @@ func _reset_to_playing() -> void:
 		p._throw_timer = 0.0
 		p._ai_timer = 999.0
 		p._ai_dir = Vector3.ZERO
-		p._ai_dodge_timer = 0.0
+		var dg = p.get("dodge")
+		if dg != null:
+			dg.react_cd = 999.0
+			dg.ai_timer = 0.0
 		p._ai_jump_want = false
 		p._ai_invade = false
 		p.air_invading = false
@@ -165,7 +182,10 @@ func _neutralize_inner(p: Node) -> void:
 	p.parry_timer = 0.0
 	p._ai_timer = 999.0
 	p._ai_dir = Vector3.ZERO
-	p._ai_dodge_timer = 0.0
+	var dg = p.get("dodge")
+	if dg != null:
+		dg.react_cd = 999.0
+		dg.ai_timer = 0.0
 	p._ai_jump_want = false
 	p._ai_invade = false
 	p.velocity = Vector3.ZERO
@@ -1563,7 +1583,6 @@ func _scenario_throw_accuracy() -> void:
 	var checks := {
 		"standing_hits": float(s["min_distance"]) < 0.9,
 		"moving_hits": float(m["min_distance"]) < 0.9,
-		"momentum_faster": int(m["best_tick"]) < int(s["best_tick"]),
 	}
 	var ok: bool = checks.values().all(func(v): return v == true)
 	_record(scenario, ok, checks, samples)
@@ -1784,6 +1803,580 @@ func _scenario_parry_accuracy() -> void:
 	}
 	var ok: bool = checks.values().all(func(v): return v == true)
 	_record(scenario, ok, checks, {"min_distance": min_d, "profile_at_parry": profile_at_parry, "team_at_parry": team_at_parry})
+
+func _scenario_pass_cancels_windup() -> void:
+	var scenario := "pass_cancels_windup"
+	await _reset_to_playing()
+	var h = main.human
+	var mate = main.inner_team[0][1]
+	var enemy = main.inner_team[1][0]
+	h.global_position = Vector3(6.0, 0.03, 0.0)
+	mate.global_position = Vector3(10.0, 0.03, 0.0)
+	enemy.global_position = Vector3(-4.0, 0.03, 0.0)
+	h.set_physics_process(true)
+	mate.set_physics_process(false)
+	enemy.set_physics_process(false)
+	_neutralize_inner(h)
+	h.catch_cd = 999.0
+	h.parry_cd = 999.0
+	h.throw_cd = 0.0
+	h._throw_phase = 0
+	h.has_ball = false
+	h.held_ball = null
+	var b = main.balls[0]
+	b.reset_to_spawn()
+	b.capture(h)
+	h.has_ball = true
+	h.held_ball = b
+	main.aim_point = enemy.global_position + Vector3(0.0, 1.0, 0.0)
+	h.aim_target = main.aim_point
+	h.request_throw()
+	var phase_after_request: int = int(h._throw_phase)
+	h._launch_pass(mate)
+	var phase_after_pass: int = int(h._throw_phase)
+	var b2 = main.balls[1]
+	b2.reset_to_spawn()
+	b2.capture(h)
+	h.has_ball = true
+	h.held_ball = b2
+	await _wait_phys(30)
+	var phantom_throw: bool = not bool(h.has_ball)
+	var checks := {
+		"windup_started": phase_after_request == 1,
+		"pass_cancels_phase": phase_after_pass == 0,
+		"no_phantom_throw": not phantom_throw,
+		"second_ball_still_held": h.has_ball and h.held_ball == b2,
+	}
+	var ok: bool = checks.values().all(func(v): return v == true)
+	_record(scenario, ok, checks, {"phase_after_request": phase_after_request, "phase_after_pass": phase_after_pass})
+
+func _scenario_parry_clash_guard() -> void:
+	var scenario := "parry_clash_guard"
+	await _reset_to_playing()
+	var h = main.human
+	h.global_position = Vector3(4.0, 0.03, 0.0)
+	h.set_physics_process(false)
+	_neutralize_inner(h)
+	var b = main.balls[0]
+	b.reset_to_spawn()
+	b.state = BALL_FLYING
+	b.team = 1
+	b.global_position = Vector3(5.0, 1.0, 0.0)
+	b.linear_velocity = Vector3(-10.0, 0.0, 0.0)
+	b._clash_pending = true
+	var profile0: int = int(b.attack_profile)
+	var vel0: Vector3 = b.linear_velocity
+	h.parry_timer = 0.24
+	h.special_points = 1
+	h.execute_parry(b)
+	var checks := {
+		"profile_unchanged": int(b.attack_profile) == profile0,
+		"team_unchanged": int(b.team) == 1,
+		"still_pending": b._clash_pending == true,
+		"velocity_unchanged": b.linear_velocity.distance_to(vel0) < 0.01,
+	}
+	var ok: bool = checks.values().all(func(v): return v == true)
+	_record(scenario, ok, checks, {"profile": int(b.attack_profile)})
+
+func _scenario_clash_clear_restores() -> void:
+	var scenario := "clash_clear_restores"
+	await _reset_to_playing()
+	var p = main.inner_team[0][1]
+	p.set_physics_process(false)
+	_neutralize_inner(p)
+	p.has_ball = false
+	p.held_ball = null
+	var b = main.balls[0]
+	b.reset_to_spawn()
+	b.state = BALL_FLYING
+	b.team = 1
+	b.global_position = Vector3(4.0, 1.0, 0.0)
+	b.linear_velocity = Vector3.ZERO
+	b._clash_pending = true
+	b._clash_saved_velocity = Vector3(6.0, 1.0, 0.0)
+	b._clash_saved_angular = Vector3.ZERO
+	b.freeze = true
+	var catch_ok: bool = p.catch_ball(b)
+	var checks := {
+		"catch_rejected": not catch_ok,
+		"pending_cleared": b._clash_pending == false,
+		"not_frozen": b.freeze == false,
+		"velocity_restored": absf(b.linear_velocity.x - 6.0) < 0.01,
+	}
+	var ok: bool = checks.values().all(func(v): return v == true)
+	_record(scenario, ok, checks, {"velocity_x": b.linear_velocity.x, "freeze": b.freeze})
+
+func _throw_case(vel: Vector3, hold_ticks: int, airborne: bool) -> Dictionary:
+	await _reset_to_playing()
+	var h = main.human
+	var enemy = main.inner_team[1][0]
+	h.global_position = Vector3(6.0, 2.2 if airborne else 0.03, 0.0)
+	enemy.global_position = Vector3(-4.0, 0.03, 0.0)
+	enemy.set_physics_process(false)
+	h.set_physics_process(true)
+	_neutralize_inner(h)
+	h.catch_cd = 999.0
+	h.parry_cd = 999.0
+	h.throw_cd = 0.0
+	h._throw_phase = 0
+	h.has_ball = false
+	h.held_ball = null
+	var b = main.balls[0]
+	b.reset_to_spawn()
+	b.capture(h)
+	h.has_ball = true
+	h.held_ball = b
+	if h._held_mesh:
+		h._held_mesh.visible = true
+	main._lock_aim = true
+	var target := Vector3(-4.0, 1.0, 0.0)
+	main.aim_point = target
+	h.aim_target = target
+	h.request_throw()
+	var released_damage := 0.0
+	for i in range(30):
+		if i < hold_ticks:
+			h.velocity = vel
+		await physics_frame
+		if not h.has_ball:
+			released_damage = b.damage
+			break
+	var min_d := 999.0
+	var best_tick := -1
+	for i in range(90):
+		await physics_frame
+		var d: float = b.global_position.distance_to(target)
+		if d < min_d:
+			min_d = d
+			best_tick = i
+		if b.state == BALL_GROUND:
+			break
+	return {"min_distance": min_d, "best_tick": best_tick, "damage": released_damage, "airborne": airborne}
+
+func _scenario_throw_variants() -> void:
+	var scenario := "throw_variants"
+	var samples := {}
+	samples["lateral"] = await _throw_case(Vector3(0.0, 0.0, 9.0), 30, false)
+	samples["diagonal"] = await _throw_case(Vector3(-6.0, 0.0, 6.0), 30, false)
+	samples["aerial"] = await _throw_case(Vector3.ZERO, 30, true)
+	samples["braking"] = await _throw_case(Vector3(-9.0, 0.0, 0.0), 6, false)
+	var checks := {}
+	for name in samples:
+		checks["%s_hits" % name] = float(samples[name]["min_distance"]) < 0.9
+	checks["aerial_damage_25"] = int(samples["aerial"]["damage"]) == 25
+	checks["lateral_not_deflected"] = float(samples["lateral"]["min_distance"]) < 0.9
+	var ok: bool = checks.values().all(func(v): return v == true)
+	_record(scenario, ok, checks, samples)
+
+func _ai_threat_setup(ball_pos: Vector3, ball_vel: Vector3, special: int, catch_cd_value: float) -> Dictionary:
+	await _reset_to_playing()
+	var ai = main.inner_team[0][1]
+	var enemy = main.inner_team[1][0]
+	ai.global_position = Vector3(-2.0, 0.03, 0.0)
+	enemy.global_position = Vector3(8.0, 0.03, 0.0)
+	ai.set_physics_process(false)
+	enemy.set_physics_process(false)
+	_neutralize_inner(ai)
+	ai.catch_cd = catch_cd_value
+	ai.parry_cd = 0.0
+	ai.special_points = special
+	ai.has_ball = false
+	ai.held_ball = null
+	ai._catch_skill = 1.0
+	if ai.get("dodge") != null:
+		ai.dodge.react_cd = 0.0
+		ai.dodge.ai_timer = 0.0
+	var b = main.balls[0]
+	b.reset_to_spawn()
+	b.state = BALL_FLYING
+	b.team = 1
+	b.is_pass = false
+	b.global_position = ball_pos
+	b.linear_velocity = ball_vel
+	return {"ai": ai, "ball": b}
+
+func _scenario_ai_defense_decision() -> void:
+	var scenario := "ai_defense_decision"
+	# catch: bola no peito, aproximando, t ~0.28
+	var s1 = await _ai_threat_setup(Vector3(-2.0, 1.0, 3.2), Vector3(0.0, 0.0, -10.0), 0, 0.0)
+	s1["ai"]._try_catch_scan_ai()
+	var catch_opened: bool = float(s1["ai"].catch_timer) > 0.0
+	# bola se afastando nao pode abrir captura
+	var s2 = await _ai_threat_setup(Vector3(-2.0, 1.0, 1.0), Vector3(0.0, 0.0, 10.0), 0, 0.0)
+	s2["ai"]._try_catch_scan_ai()
+	var away_ignored: bool = float(s2["ai"].catch_timer) == 0.0 and int(s2["ai"].special_points) == 0
+	# bola acima da cabeca nao e ameaca
+	var s3 = await _ai_threat_setup(Vector3(-2.0, 2.8, 3.5), Vector3(0.0, 0.0, -10.0), 0, 0.0)
+	s3["ai"]._try_catch_scan_ai()
+	var high_ignored: bool = float(s3["ai"].catch_timer) == 0.0
+	# parry frontal: gasta a carga e abre a janela (catch bloqueado)
+	var s4 = await _ai_threat_setup(Vector3(-2.0, 1.0, 2.2), Vector3(0.0, 0.0, -10.0), 1, 999.0)
+	seed(12345)
+	var parried := false
+	for _i in range(40):
+		var ai4 = s4["ai"]
+		if ai4.get("dodge") != null:
+			ai4.dodge.react_cd = 0.0
+			ai4.dodge.ai_timer = 0.0
+		ai4._try_catch_scan_ai()
+		if int(ai4.special_points) == 0 and float(ai4.parry_timer) > 0.0:
+			parried = true
+			break
+	var parry_cost_paid: bool = parried and int(s4["ai"].special_points) == 0
+	# bola por tras: sem parry, carga preservada
+	var s5 = await _ai_threat_setup(Vector3(-5.2, 1.0, 0.0), Vector3(10.0, 0.0, 0.0), 1, 999.0)
+	seed(777)
+	for _i in range(10):
+		var ai5 = s5["ai"]
+		if ai5.get("dodge") != null:
+			ai5.dodge.react_cd = 0.0
+			ai5.dodge.ai_timer = 0.0
+		ai5._try_catch_scan_ai()
+	var behind_no_cost: bool = int(s5["ai"].special_points) == 1 and float(s5["ai"].parry_cd) == 0.0
+	var checks := {
+		"approaching_opens_catch": catch_opened,
+		"away_ball_ignored": away_ignored,
+		"above_head_ignored": high_ignored,
+		"front_ball_parried": parried,
+		"parry_paid_one_charge": parry_cost_paid,
+		"behind_ball_no_charge": behind_no_cost,
+	}
+	var ok: bool = checks.values().all(func(v): return v == true)
+	_record(scenario, ok, checks, {})
+
+func _scenario_ai_pass_intent() -> void:
+	var scenario := "ai_pass_intent"
+	await _reset_to_playing()
+	var ai = main.inner_team[0][2]
+	var mate = main.inner_team[0][1]
+	var enemy = main.inner_team[1][0]
+	ai.global_position = Vector3(0.0, 0.03, 0.0)
+	mate.global_position = Vector3(0.0, 0.03, 6.0)
+	enemy.global_position = Vector3(3.0, 0.03, 0.0)
+	for p in [ai, mate, enemy]:
+		p.set_physics_process(false)
+		p.velocity = Vector3.ZERO
+	_neutralize_inner(ai)
+	ai.has_ball = false
+	ai.held_ball = null
+	var b = main.balls[0]
+	b.reset_to_spawn()
+	b.capture(ai)
+	ai.has_ball = true
+	ai.held_ball = b
+	ai._outer_pass_cd = 0.0
+	ai._ai_throw_cd = 999.0
+	ai._throw_phase = 0
+	seed(7)
+	var passed := false
+	for _i in range(80):
+		ai._ai_inner_think()
+		if not ai.has_ball:
+			passed = true
+			break
+	var checks := {
+		"ai_attempted_pass": passed,
+		"ball_is_pass": b.is_pass == true,
+		"pass_target_is_mate": b.pass_target == mate,
+		"possession_released": not ai.has_ball,
+	}
+	var ok: bool = checks.values().all(func(v): return v == true)
+	_record(scenario, ok, checks, {"pass_target": String(b.pass_target.name) if b.pass_target != null else ""})
+
+func _scenario_parry_whiff_cost() -> void:
+	var scenario := "parry_whiff_cost"
+	await _reset_to_playing()
+	var p = main.inner_team[0][1]
+	p.set_physics_process(false)
+	_neutralize_inner(p)
+	p.has_ball = false
+	p.special_points = 1
+	p.parry_cd = 0.0
+	p.parry_timer = 0.0
+	for b in main.balls:
+		b.reset_to_spawn()
+	var requested: bool = p.request_parry()
+	var spent: int = p.special_points
+	var window_open: bool = float(p.parry_timer) > 0.0
+	# sem bola no alcance, a janela fecha e a carga nao volta
+	p.parry_timer = 0.0
+	var checks := {
+		"attempt_accepted": requested,
+		"one_charge_spent": spent == 0,
+		"window_opened": window_open,
+		"charge_not_refunded": int(p.special_points) == 0,
+	}
+	var ok: bool = checks.values().all(func(v): return v == true)
+	_record(scenario, ok, checks, {"charges_after": p.special_points})
+
+func _scenario_ai_ball_pursuit() -> void:
+	var scenario := "ai_ball_pursuit"
+	await _reset_to_playing()
+	var a = main.inner_team[0][1]
+	var b = main.inner_team[0][2]
+	var enemy = main.inner_team[1][0]
+	var other_ally = main.inner_team[0][0]
+	a.global_position = Vector3(0.0, 0.03, 0.0)
+	b.global_position = Vector3(5.0, 0.03, 0.0)
+	enemy.global_position = Vector3(-6.0, 0.03, 0.0)
+	other_ally.global_position = Vector3(0.0, 0.03, -8.0)
+	for p in [a, b, enemy, other_ally]:
+		p.set_physics_process(false)
+		_neutralize_inner(p)
+	var ball = main.balls[0]
+	ball.reset_to_spawn()
+	ball.state = BALL_GROUND
+	ball.global_position = Vector3(10.0, 0.28, 0.0)
+	ball.linear_velocity = Vector3.ZERO
+	ball.pickable = true
+	ball.visible = true
+	ball._pickup_delay = 0.0
+	var a_pursues: bool = main.inner_should_pursue(a, ball)
+	var b_pursues: bool = main.inner_should_pursue(b, ball)
+	a._ai_timer = 0.0
+	b._ai_timer = 0.0
+	a._ai_dir = Vector3.ZERO
+	b._ai_dir = Vector3.ZERO
+	a._ai_jump_cd = 999.0
+	b._ai_jump_cd = 999.0
+	a._ai_volley_cd = 999.0
+	b._ai_volley_cd = 999.0
+	a._ai_inner_think()
+	b._ai_inner_think()
+	var b_forward: float = b._ai_dir.normalized().dot(Vector3(1.0, 0.0, 0.0))
+	var checks := {
+		"only_one_pursues": a_pursues != b_pursues,
+		"closest_pursues": b_pursues and not a_pursues,
+		"closest_moves_to_ball": b_forward > 0.8,
+	}
+	var ok: bool = checks.values().all(func(v): return v == true)
+	_record(scenario, ok, checks, {"a_pursues": a_pursues, "b_pursues": b_pursues, "b_forward": b_forward})
+
+func _scenario_overlap_contact() -> void:
+	var scenario := "overlap_contact"
+	await _reset_to_playing()
+	var shooter = main.human
+	var near = main.inner_team[1][0]
+	var far = main.inner_team[1][1]
+	shooter.global_position = Vector3(4.0, 0.03, 0.0)
+	near.global_position = Vector3(-4.0, 0.03, 0.0)
+	far.global_position = Vector3(-4.2, 0.03, 0.55)
+	shooter.set_physics_process(false)
+	near.set_physics_process(false)
+	far.set_physics_process(false)
+	_neutralize_inner(shooter)
+	_neutralize_inner(near)
+	_neutralize_inner(far)
+	var b = main.balls[0]
+	var origin := Vector3(3.3, 1.1, 0.12)
+	var target := Vector3(-4.0, 1.0, 0.12)
+	b.launch(origin, main.compute_launch_velocity(origin, target, 26.0), shooter, 0, 20.0)
+	var hit_tick := -1
+	for i in range(60):
+		await physics_frame
+		if near.hp < 100.0 or far.hp < 100.0:
+			hit_tick = i
+			break
+	await _wait_phys(10)
+	var near_damaged: bool = near.hp < 100.0
+	var far_damaged: bool = far.hp < 100.0
+	var checks := {
+		"someone_hit": hit_tick >= 0,
+		"only_closest_hit": near_damaged and not far_damaged,
+		"no_duplicate_hit": is_equal_approx(near.hp, 80.0),
+	}
+	var ok: bool = checks.values().all(func(v): return v == true)
+	_record(scenario, ok, checks, {"near_hp": near.hp, "far_hp": far.hp, "hit_tick": hit_tick})
+
+func _scenario_knockback_impact() -> void:
+	var scenario := "knockback_impact"
+	await _reset_to_playing()
+	var shooter = main.human
+	var victim = main.inner_team[1][0]
+	shooter.global_position = Vector3(6.0, 0.03, 0.0)
+	victim.global_position = Vector3(-2.0, 0.03, 0.0)
+	shooter.set_physics_process(false)
+	victim.set_physics_process(true)
+	_neutralize_inner(shooter)
+	_neutralize_inner(victim)
+	var b = main.balls[0]
+	var origin := Vector3(5.2, 1.1, 0.0)
+	var target: Vector3 = victim.global_position + Vector3(0.0, 1.0, 0.0)
+	b.launch(origin, main.compute_launch_velocity(origin, target, 28.0), shooter, 0, 20.0)
+	var x0: float = victim.global_position.x
+	var peak := 0.0
+	var max_step := 0.0
+	var last: Vector3 = victim.global_position
+	var hit := false
+	for _i in range(100):
+		await physics_frame
+		peak = maxf(peak, victim._knockback_vel.length())
+		max_step = maxf(max_step, victim.global_position.distance_to(last))
+		last = victim.global_position
+		if victim.hp < 100.0:
+			hit = true
+	var dx: float = victim.global_position.x - x0
+	var checks := {
+		"hit": hit,
+		"impulse_peak_ge_8": peak >= 8.0,
+		"moved_away_ge_1m": dx <= -1.0,
+		"no_teleport": max_step <= 1.0,
+	}
+	var ok: bool = checks.values().all(func(v): return v == true)
+	_record(scenario, ok, checks, {"peak": peak, "dx": dx, "max_step": max_step})
+
+func _scenario_knockback_chain() -> void:
+	var scenario := "knockback_chain"
+	await _reset_to_playing()
+	var a = main.inner_team[0][0]
+	var b = main.inner_team[0][1]
+	var c = main.inner_team[0][2]
+	a.global_position = Vector3(2.0, 0.03, 0.0)
+	b.global_position = Vector3(3.6, 0.03, 0.0)
+	c.global_position = Vector3(5.2, 0.03, 0.0)
+	for p in [a, b, c]:
+		p.set_physics_process(true)
+		_neutralize_inner(p)
+	a.apply_knockback(Vector3(14.0, 0.0, 0.0))
+	var b_peak := 0.0
+	var c_peak := 0.0
+	for _i in range(30):
+		await physics_frame
+		b_peak = maxf(b_peak, b._knockback_vel.length())
+		c_peak = maxf(c_peak, c._knockback_vel.length())
+	var b_before: float = b._knockback_vel.length()
+	a.apply_knockback(Vector3(10.0, 0.0, 0.0))
+	var b_after := b_before
+	for _i in range(30):
+		await physics_frame
+		b_after = maxf(b_after, b._knockback_vel.length())
+	var checks := {
+		"b_received_impulse": b_peak >= 2.5,
+		"c_received_chain": c_peak > 0.0,
+		"b_moved": b.global_position.x > 3.7,
+		"chain_not_repeated": b_after <= b_peak + 0.5,
+	}
+	var ok: bool = checks.values().all(func(v): return v == true)
+	_record(scenario, ok, checks, {"b_peak": b_peak, "c_peak": c_peak, "b_after": b_after})
+
+func _scenario_ko_blast() -> void:
+	var scenario := "ko_blast"
+	await _reset_to_playing()
+	var shooter = main.human
+	var victim = main.inner_team[1][0]
+	shooter.global_position = Vector3(6.0, 0.03, 0.0)
+	victim.global_position = Vector3(-2.0, 0.03, 0.0)
+	shooter.set_physics_process(false)
+	victim.set_physics_process(true)
+	_neutralize_inner(shooter)
+	_neutralize_inner(victim)
+	victim.hp = 5.0
+	var b = main.balls[0]
+	var origin := Vector3(5.2, 1.1, 0.0)
+	var target: Vector3 = victim.global_position + Vector3(0.0, 1.0, 0.0)
+	b.launch(origin, main.compute_launch_velocity(origin, target, 30.0), shooter, 0, 20.0)
+	var y0: float = victim.global_position.y
+	var max_y := y0
+	for _i in range(70):
+		await physics_frame
+		max_y = maxf(max_y, victim.global_position.y)
+	var mask_after: int = victim.collision_mask
+	var rise: float = max_y - y0
+	var hidden := false
+	for _i in range(80):
+		await physics_frame
+		if not victim.visible:
+			hidden = true
+			break
+	var checks := {
+		"ko_happened": not victim.alive,
+		"launched_up": rise > 3.0,
+		"collisions_off": mask_after == 0,
+		"hidden_after_flight": hidden,
+	}
+	var ok: bool = checks.values().all(func(v): return v == true)
+	_record(scenario, ok, checks, {"rise": rise, "mask": mask_after, "alive": victim.alive})
+
+func _scenario_airborne_knockback() -> void:
+	var scenario := "airborne_knockback"
+	await _reset_to_playing()
+	var shooter = main.human
+	var victim = main.inner_team[1][0]
+	shooter.global_position = Vector3(6.0, 0.03, 0.0)
+	victim.global_position = Vector3(-2.0, 0.03, 0.0)
+	shooter.set_physics_process(false)
+	victim.set_physics_process(true)
+	_neutralize_inner(shooter)
+	_neutralize_inner(victim)
+	var b = main.balls[0]
+	var origin := Vector3(5.2, 1.1, 0.0)
+	var target: Vector3 = victim.global_position + Vector3(0.0, 1.0, 0.0)
+	b.launch(origin, main.compute_launch_velocity(origin, target, 50.0), shooter, 0, 20.0)
+	var y0: float = victim.global_position.y
+	var max_y := y0
+	var landed := false
+	var recovery_seen := false
+	for _i in range(180):
+		await physics_frame
+		max_y = maxf(max_y, victim.global_position.y)
+		if max_y > y0 + 0.5 and victim.is_on_floor():
+			landed = true
+		if float(victim._knockdown_timer) > 0.0:
+			recovery_seen = true
+	var checks := {
+		"airborne_arc": max_y - y0 > 1.0,
+		"landed": landed,
+		"recovery_timer": recovery_seen,
+		"recovered": not victim.is_knocked(),
+	}
+	var ok: bool = checks.values().all(func(v): return v == true)
+	_record(scenario, ok, checks, {"rise": max_y - y0, "recovery": victim._knockdown_recovery})
+
+func _scenario_run_momentum() -> void:
+	var scenario := "run_momentum"
+	await _reset_to_playing()
+	var h = main.human
+	h.set_physics_process(false)
+	_neutralize_inner(h)
+	h.has_ball = false
+	h.held_ball = null
+	var target := Vector3(-4.0, 1.0, 0.0)
+	var base_sol: Dictionary = h.get_throw_solution(target, 0.0)
+	h._run_momentum = 1.0
+	var boosted_sol: Dictionary = h.get_throw_solution(target, 0.0)
+	var base_speed: float = float(base_sol["nominal_speed"])
+	var boosted_speed: float = float(boosted_sol["nominal_speed"])
+	h.global_position = Vector3(6.0, 0.03, 0.0)
+	h.set_physics_process(true)
+	var b = main.balls[0]
+	b.reset_to_spawn()
+	b.capture(h)
+	h.has_ball = true
+	h.held_ball = b
+	h._run_momentum = 1.0
+	h.throw_cd = 0.0
+	h._throw_phase = 0
+	main._lock_aim = true
+	main.aim_point = target
+	h.aim_target = target
+	h.request_throw()
+	for _i in range(30):
+		await physics_frame
+		if not h.has_ball:
+			break
+	var after: float = h._run_momentum
+	var ball_speed: float = b.linear_velocity.length()
+	h._run_momentum = 1.0
+	await _wait_phys(130)
+	var decayed: float = h._run_momentum
+	var checks := {
+		"meter_adds_speed": boosted_speed > base_speed + 6.0,
+		"release_consumes": after == 0.0,
+		"ball_launched_faster": ball_speed > base_speed + 5.0,
+		"meter_decays": decayed < 0.05,
+	}
+	var ok: bool = checks.values().all(func(v): return v == true)
+	_record(scenario, ok, checks, {"base": base_speed, "boosted": boosted_speed, "ball": ball_speed, "decayed": decayed})
 
 # ============================================================
 # Helpers de resultado / telemetria

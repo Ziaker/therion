@@ -144,22 +144,16 @@ func _scenario_transfer() -> void:
 	await get_tree().physics_frame
 	var start_b: Vector3 = b.global_position
 	_launch(a, Vector3(-1.4, 0.72, 0.0), Vector3(9.5, 0.0, 0.0))
-	var started := await _wait_session(120)
-	if not started:
-		_fail(name, "session_not_started", {})
-		return
-	var s = director.sessions[0]
-	var ticks := 0
-	while not s.ended and ticks < 240:
-		await get_tree().physics_frame
-		ticks += 1
+	# Bola rapida x bola parada: NAO e Power Clash (exige as duas em voo e rapidas).
+	var started := await _wait_session(60)
+	await _wait_physics(30)
 	var moved: bool = b.global_position.distance_to(start_b) > 0.15 or b.linear_velocity.length() > 0.4
-	_record(name, started and s.end_reason == "natural" and moved and b.state == BALL_GROUND and b.visible, {
-		"ticks": ticks,
+	_record(name, (not started) and _session_count() == 0 and moved, {
+		"clash_started": started,
+		"sessions": _session_count(),
 		"b_speed": b.linear_velocity.length(),
 		"b_state": b.state,
 		"b_moved": moved,
-		"reason": s.end_reason,
 	}, name)
 
 
@@ -461,7 +455,7 @@ func _scenario_four_plus() -> void:
 				before_clash += 1
 	for i in range(4):
 		var d: Vector3 = dirs[i].normalized()
-		_launch(balls[i], Vector3(0.0, 1.05, 0.0) + d * 0.41, -d * 6.0)
+		_launch(balls[i], Vector3(0.0, 1.05, 0.0) + d * 0.41, -d * 8.0)
 	for _i in range(100):
 		await get_tree().physics_frame
 	var normal := int(director.pending_4plus) > 0
@@ -634,19 +628,32 @@ func _scenario_axis_variants() -> void:
 		Vector3(-0.8, 1.05, -0.8), Vector3(9.0, 0.0, 9.0),
 		Vector3(0.8, 1.05, 0.8), Vector3(-9.0, 0.0, -9.0), 0.5)
 	all_ok = all_ok and bool(ok)
-	ok = await _run_variant("variant_vertical",
-		Vector3(0.0, 0.75, 0.0), Vector3(0.0, 9.0, 0.0),
-		Vector3(0.0, 2.15, 0.0), Vector3(0.0, -9.0, 0.0), 0.0)
-	all_ok = all_ok and bool(ok)
 	ok = await _run_variant("variant_asymmetric",
 		Vector3(-0.9, 1.05, 0.0), Vector3(12.0, 0.0, 0.0),
-		Vector3(0.9, 1.05, 0.0), Vector3(-3.0, 0.0, 0.0), 0.5)
+		Vector3(0.9, 1.05, 0.0), Vector3(-7.0, 0.0, 0.0), 0.5)
 	all_ok = all_ok and bool(ok)
+	var vertical_ok := await _vertical_no_clash("variant_vertical")
+	all_ok = all_ok and vertical_ok
 	ok = await _run_variant("variant_high_speed",
 		Vector3(-1.1, 1.05, 0.0), Vector3(30.0, 0.0, 0.0),
 		Vector3(1.1, 1.05, 0.0), Vector3(-30.0, 0.0, 0.0), 0.5)
 	all_ok = all_ok and bool(ok)
-	_record("axis_variants", all_ok, {"diagonal": true, "vertical": true, "asymmetric": true, "high_speed": true}, "axis_variants")
+	_record("axis_variants", all_ok, {"diagonal": true, "vertical_no_clash": true, "asymmetric": true, "high_speed": true}, "axis_variants")
+
+## Duas bolas subindo/descendo na vertical nao podem gerar clash (sem velocidade
+## horizontal util). Confirma a regra e que nenhuma sessao nasce.
+func _vertical_no_clash(name: String) -> bool:
+	_prepare()
+	var a = game.balls[0]
+	var b = game.balls[1]
+	a.gravity_scale = 0.0
+	b.gravity_scale = 0.0
+	_launch(a, Vector3(0.0, 0.75, 0.0), Vector3(0.0, 9.0, 0.0))
+	_launch(b, Vector3(0.0, 2.15, 0.0), Vector3(0.0, -9.0, 0.0))
+	var started := await _wait_session(60)
+	var ok: bool = not started and _session_count() == 0
+	_record(name, ok, {"clash_started": started, "sessions": _session_count()}, name)
+	return ok
 
 
 func _run_variant(name: String, pa: Vector3, va: Vector3, pb: Vector3, vb: Vector3, gravity: float) -> bool:
