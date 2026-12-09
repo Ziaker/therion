@@ -100,9 +100,9 @@ func _run_duel() -> void:
 	var s = game.power_clash_director.sessions[0]
 	if s != null and s.renderer != null:
 		print("CLASH_CAP_METRICS ", s.renderer.call("metrics"))
-	await _wait(0.65)
+	await _wait(0.85)
 	_still("v6_clash_sustain")
-	await _wait(0.83)
+	await _wait(0.14)
 	_still("v6_clash_release")
 	await _wait(0.5)
 	_still("v6_clash_after")

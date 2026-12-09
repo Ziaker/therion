@@ -26,6 +26,13 @@ const MATCH_TIME := 180.0
 const BALL_COUNT := 6
 const SFX_POOL_SIZE := 3
 
+## Propriedades fisicas da bola (ver scripts/ball.gd em _ready).
+## O damping do corpo combina com o default do projeto; por isso o solver soma
+## os dois. Mantidos aqui para o calculo balistico e os testes.
+const BALL_LINEAR_DAMP := 0.25
+const BALL_GRAVITY_SCALE := 0.5
+const THROW_MOMENTUM_TRANSFER := 0.35
+
 const INK := Color("#0c1216")
 const PANEL := Color("#131b21")
 const PANEL_LINE := Color("#2b3943")
@@ -337,9 +344,9 @@ func is_clash_clock_running() -> bool:
 func get_power_clash_director() -> Node:
 	return power_clash_director
 
-func set_clash_camera_envelope(value: float) -> void:
-	if camera_engine != null and camera_engine.has_method("set_clash_envelope"):
-		camera_engine.set_clash_envelope(clampf(value, 0.0, 1.0))
+func set_clash_camera_envelope(value: float, contact: Vector3 = Vector3.ZERO) -> void:
+	if camera_engine != null and camera_engine.has_method("set_clash_context"):
+		camera_engine.set_clash_context(contact, clampf(value, 0.0, 1.0))
 
 func _build_power_clash() -> void:
 	if power_clash_director != null and is_instance_valid(power_clash_director):
@@ -754,19 +761,37 @@ func support_should_pursue(asker: Node, ball: Node) -> bool:
 			return false
 	return true
 
-func compute_launch_velocity(origin: Vector3, target: Vector3, speed: float) -> Vector3:
+## Solucao balistica exata para o RigidBody da bola.
+## A bola usa gravity_scale=0.5 e linear_damp=0.25; o damping do corpo COMBINA
+## com physics/3d/default_linear_damp (0.1 por padrao), entao o amortecimento
+## efetivo e 0.35. A solucao antiga usava 0.25 e ignorava a damp da gravidade.
+##
+## Com amortecimento linear d e gravidade g, a posicao no tempo T e:
+##   horizontal: p = p0 + v0 * K,           K = (1 - exp(-d*T)) / d
+##   vertical:   y = y0 + (v0y + g/d)*K - (g/d)*T
+## Resolvendo para v0 que passa exatamente pelo alvo em T.
+##
+## `momentum` e a velocidade horizontal do arremessador. A componente na
+## direcao da mira altera a velocidade efetiva (correr para frente acelera,
+## para tras freia); a componente lateral e descartada para a bola nao desviar
+## da mira. O tempo T e recalculado com a velocidade efetiva.
+func compute_launch_velocity(origin: Vector3, target: Vector3, speed: float, momentum: Vector3 = Vector3.ZERO) -> Vector3:
 	var flat := Vector3(target.x - origin.x, 0, target.z - origin.z)
 	var dist := flat.length()
 	if dist < 0.05:
 		return Vector3(0, 2, 1).normalized() * speed
-	# Compensa linear_damp (0.25) e gravity_scale (0.5) configurados em ball.gd
-	var g := float(ProjectSettings.get_setting("physics/3d/default_gravity", 9.8)) * 0.5
-	var damp := 0.25
-	var t := dist / maxf(speed, 1.0)
-	var damp_factor := (1.0 - exp(-damp * t)) / damp if damp > 0.001 else t
-	var horiz_speed := dist / maxf(damp_factor, 0.02)
-	var vy := (target.y - origin.y + 0.5 * g * t * t) / maxf(damp_factor, 0.02)
-	return Vector3(flat.x / dist * horiz_speed, vy, flat.z / dist * horiz_speed)
+	var dir := flat / dist
+	var damp := BALL_LINEAR_DAMP + float(ProjectSettings.get_setting("physics/3d/default_linear_damp", 0.1))
+	damp = maxf(damp, 0.001)
+	var g := float(ProjectSettings.get_setting("physics/3d/default_gravity", 9.8)) * BALL_GRAVITY_SCALE
+	var along := momentum.dot(dir)
+	var effective := clampf(speed + along * THROW_MOMENTUM_TRANSFER, speed * 0.55, speed * 1.45)
+	var t := dist / maxf(effective, 1.0)
+	var k := (1.0 - exp(-damp * t)) / damp
+	k = maxf(k, 0.02)
+	var horiz := dist / k
+	var vy := (target.y - origin.y + (g / damp) * t) / k - g / damp
+	return Vector3(dir.x * horiz, vy, dir.z * horiz)
 
 # ============================================================
 # fluxo
@@ -964,16 +989,17 @@ func _on_ball_bounced(_pos: Vector3, speed: float, _is_floor: bool) -> void:
 		return
 	play_sfx("bounce", clampf(0.82 + speed * 0.035, 0.85, 1.55))
 
-func on_pass_received(receiver: Node, ball: Node) -> void:
+func on_pass_received(receiver: Node, ball: Node) -> bool:
 	if receiver == null or not is_instance_valid(receiver) or not receiver.alive:
-		return
+		return false
 	if receiver.receive_pass(ball):
 		play_sfx("pass")
 		if receiver == human:
 			on_camera_event("catch", 0.5, {"position": receiver.global_position})
 		_update_hud()
-	# Receptor ocupado/inválido: a bola continua física no ar. Não usar
-	# drop_at(), que teleportava a bola para os pés do receptor com velocidade zero.
+		return true
+	# Receptor ocupado/inválido: a bola continua física no ar.
+	return false
 
 func try_special(player: Node) -> void:
 	if match_state != MatchState.PLAYING:
@@ -1843,20 +1869,36 @@ func _handle_cmdline() -> void:
 		await get_tree().create_timer(7.0).timeout
 		get_tree().quit()
 		return
+	if args.has("--capture-mummy-match"):
+		_autoplay = true
+		start_match()
+		await get_tree().create_timer(1.0).timeout
+		_capture_focus = inner_team[1][0]
+		_snap_camera()
+		await get_tree().create_timer(120.0).timeout
+		get_tree().quit()
+		return
 	if args.has("--showcase-dodge"):
 		_autoplay = true
 		start_match()
 		await get_tree().create_timer(1.0).timeout
 		var md = inner_team[1][0]
+		var spawn: Vector3 = inner_spawns[1][0]
 		_capture_focus = md
-		_snap_camera()
+		var cam2 := Camera3D.new()
+		cam2.fov = 48.0
+		add_child(cam2)
+		cam2.global_position = spawn + Vector3(0, 3.2, 9.0)
+		cam2.look_at(spawn + Vector3(0, 1.0, 0), Vector3.UP)
+		cam2.current = true
 		var t := 0.0
 		var next_dash := 2.0
 		while t < 60.0:
 			await get_tree().create_timer(0.5).timeout
 			t += 0.5
 			if t >= next_dash:
-				if is_instance_valid(md) and md.has_method("force_mummy_dash"):
+				if is_instance_valid(md):
+					md.reset_for_match(spawn)
 					md.force_mummy_dash()
 				next_dash += 9.0
 		get_tree().quit()
@@ -1866,23 +1908,38 @@ func _handle_cmdline() -> void:
 		start_match()
 		await get_tree().create_timer(1.0).timeout
 		var md = inner_team[1][0]
-		if camera_engine and camera_engine.has_method("set_enabled"):
-			camera_engine.set_enabled(false)
-		var start := Vector3(-8.0, 0.03, 0.0)
-		md.global_position = start
-		md.velocity = Vector3.ZERO
-		_capture_focus = md
-		camera.global_position = start + Vector3(0, 2.6, 6.5)
-		camera.look_at(start + Vector3(0, 1.0, 0), Vector3.UP)
-		camera.current = true
 		var dashes := 10
+		var start := Vector3(-8.0, 0.03, 0.0)
+		_capture_focus = md
+		md.global_position = start
+		var box := AABB()
+		var has_box := false
+		for _m in md.find_children("*", "MeshInstance3D", true, false):
+			var _mi := _m as MeshInstance3D
+			if _mi == null or _mi.mesh == null:
+				continue
+			var _b: AABB = _mi.global_transform * _mi.mesh.get_aabb()
+			if not has_box:
+				box = _b
+				has_box = true
+			else:
+				box = box.merge(_b)
+		var focus_pos: Vector3 = md.global_position + Vector3(0, 1.0, 0)
+		if has_box:
+			focus_pos = box.get_center()
+		var cam2 := Camera3D.new()
+		cam2.fov = 42.0
+		add_child(cam2)
+		cam2.global_position = focus_pos + Vector3(0, 2.0, 6.0)
+		cam2.look_at(focus_pos + Vector3(0, 0.1, 0), Vector3.UP)
+		cam2.current = true
 		for i in range(dashes):
 			md.global_position = start
 			md.velocity = Vector3.ZERO
 			await get_tree().create_timer(1.2).timeout
 			Engine.time_scale = 0.18
 			md.force_mummy_dash()
-			await get_tree().create_timer(2.6).timeout
+			await get_tree().create_timer(2.6, true, false, true).timeout
 			Engine.time_scale = 1.0
 			await get_tree().create_timer(1.8).timeout
 		await get_tree().create_timer(1.0).timeout
@@ -2029,6 +2086,9 @@ func _handle_cmdline() -> void:
 		return
 	if args.has("--parry-test"):
 		_test_parry.call_deferred()
+		return
+	if args.has("--dodge-test"):
+		_test_human_dodge.call_deferred()
 		return
 
 
@@ -2982,6 +3042,82 @@ func _test_hitstop() -> void:
 	print("HITSTOP_TEST ticks=%d frozen=%s" % [elapsed, frozen])
 	await get_tree().create_timer(0.1).timeout
 	get_tree().quit(0 if elapsed == 12 and frozen else 1)
+
+func _test_human_dodge() -> void:
+	_autoplay = false
+	start_match()
+	for p in players:
+		if is_instance_valid(p) and p != human:
+			p.set_physics_process(false)
+	if human == null or not is_instance_valid(human):
+		get_tree().quit(1)
+		return
+	var target = inner_team[1][0] if inner_team[1].size() > 0 else null
+	if target != null and is_instance_valid(target):
+		target.global_position = Vector3(2.0, 0.03, -4.0)
+		target.velocity = Vector3.ZERO
+		target.catch_cd = 999.0
+		target.catch_timer = 0.0
+		if target.has_method("set_physics_process"):
+			target.set_physics_process(false)
+	for b in balls:
+		if is_instance_valid(b):
+			b.reset_to_spawn()
+			b.freeze = true
+			b.set_physics_process(false)
+			b.collision_layer = 0
+			b.collision_mask = 0
+	human.global_position = Vector3(8.0, 0.03, 0.0)
+	human.velocity = Vector3.ZERO
+	var b = balls[0] if balls.size() > 0 else null
+	var attacker = target if target != null else (inner_team[1][1] if inner_team[1].size() > 1 else null)
+	if b != null and is_instance_valid(b) and attacker != null and is_instance_valid(attacker):
+		b.reset_to_spawn()
+		b.freeze = false
+		b.set_physics_process(true)
+		b.collision_layer = 4
+		b.collision_mask = 5
+		var origin: Vector3 = human.global_position + Vector3(-7.0, 1.2, 0.0)
+		var aim: Vector3 = human.global_position + Vector3(0.0, 1.0, 0.0)
+		b.launch(origin, (aim - origin).normalized() * 20.0, attacker, 1, 20.0)
+	await get_tree().create_timer(0.12).timeout
+	human.request_dodge(get_camera_movement_basis().x)
+	await get_tree().create_timer(0.06).timeout
+	print("DODGE_TEST active=%s pos=%s hp=%.0f" % [
+		str(human._human_dodge_active), str(human.global_position), human.hp
+	])
+	await get_tree().create_timer(0.15).timeout
+	await _capture("human_dodge_mid")
+	await get_tree().create_timer(0.25).timeout
+	await _capture("human_dodge_end")
+	var mate = inner_team[0][1] if inner_team[0].size() > 1 else null
+	if mate != null and is_instance_valid(mate):
+		mate.global_position = Vector3(5.0, 0.03, -3.0)
+		mate.velocity = Vector3.ZERO
+		mate.set_physics_process(true)
+		mate._ai_dodge_dir = Vector3(-1.0, 0.0, 0.0)
+		mate._ai_dodge_timer = 0.24
+		mate._begin_dodge_visual(mate._ai_dodge_dir, 0.24)
+		await get_tree().create_timer(0.15).timeout
+		await _capture("ai_dodge")
+		await get_tree().create_timer(0.35).timeout
+		mate.set_physics_process(false)
+	if target != null and is_instance_valid(target) and bool(target.get("alive")):
+		target.set_physics_process(true)
+		if target.has_method("force_mummy_dash"):
+			target.force_mummy_dash()
+		await get_tree().create_timer(0.2).timeout
+		await _capture("mummy_dash")
+		await get_tree().create_timer(0.5).timeout
+		target.set_physics_process(false)
+	print("DODGE_TEST_END hp=%.0f human_pos=%s mummy_pos=%s" % [
+		human.hp,
+		str(human.global_position),
+		str(target.global_position) if target != null and is_instance_valid(target) else "",
+	])
+	await get_tree().create_timer(0.2).timeout
+	get_tree().quit()
+
 
 func _test_parry() -> void:
 	_autoplay = false

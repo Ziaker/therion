@@ -1,5 +1,7 @@
 $ErrorActionPreference = "Continue"
 $godot = "$env:LOCALAPPDATA\Temp\opencode\tools\godot\Godot_v4.7.2-stable_win64_console.exe"
+$gui = "$env:LOCALAPPDATA\Temp\opencode\godot\Godot_v4.7.2-stable_win64.exe"
+if (-not (Test-Path $godot)) { $godot = $gui }
 $project = Split-Path -Parent $PSScriptRoot
 $logs = Join-Path $project "captures\v5_tests"
 New-Item -ItemType Directory -Force -Path $logs | Out-Null
@@ -25,8 +27,19 @@ foreach ($scenario in $scenarios) {
     # Até 2 tentativas apenas quando o processo não chega a imprimir TEST_RESULT
     # (falha de inicialização do Godot); um teste que imprime ok=false não é repetido.
     for ($attempt = 1; $attempt -le 2; $attempt++) {
-        $out = & $godot --headless --path $project res://tests/cli_runner.tscn -- "--test=$scenario" 2>&1
-        $code = $LASTEXITCODE
+        $stdout = Join-Path $logs "$scenario.stdout.log"
+        $stderr = Join-Path $logs "$scenario.stderr.log"
+        if ($godot -like "*_console.exe") {
+            $out = & $godot --headless --path $project res://tests/cli_runner.tscn -- "--test=$scenario" 2>&1
+            $code = $LASTEXITCODE
+        } else {
+            $arg = "--headless --path `"$project`" res://tests/cli_runner.tscn -- --test=$scenario"
+            $proc = Start-Process -FilePath $godot -ArgumentList $arg -Wait -PassThru -NoNewWindow -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+            $code = $proc.ExitCode
+            $out = @()
+            if (Test-Path $stdout) { $out += Get-Content $stdout }
+            if (Test-Path $stderr) { $out += Get-Content $stderr }
+        }
         $result = ($out | Select-String -Pattern "TEST_RESULT" | Select-Object -Last 1).Line
         if ($result) { break }
         Start-Sleep -Milliseconds 500

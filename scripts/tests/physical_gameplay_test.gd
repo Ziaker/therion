@@ -74,6 +74,14 @@ func _run() -> void:
 	await _scenario_pass_target_validation()
 	await _scenario_rejected_pass_continuity()
 	await _scenario_territory_velocity_return()
+	await _scenario_territory_band()
+	await _scenario_throw_accuracy()
+	await _scenario_capture_atomic()
+	await _scenario_ai_threat_prediction()
+	await _scenario_ai_sprint_windup()
+	await _scenario_ai_target_selection()
+	await _scenario_volley_accuracy()
+	await _scenario_parry_accuracy()
 
 	var all_ok := true
 	var failed: Array = []
@@ -1212,7 +1220,7 @@ func _scenario_air_invasion_snap() -> void:
 # ============================================================
 func _scenario_outer_formation() -> void:
 	await _reset_to_playing()
-	var expected := [[Vector3(-9, 0.03, 10.5), Vector3(-19.5, 0.03, 0), Vector3(-9, 0.03, -10.5)], [Vector3(9, 0.03, -10.5), Vector3(19.5, 0.03, 0), Vector3(9, 0.03, 10.5)]]
+	var expected := [[Vector3(-18.7, 0.03, 10.5), Vector3(-19.5, 0.03, 0), Vector3(-18.7, 0.03, -10.5)], [Vector3(18.7, 0.03, -10.5), Vector3(19.5, 0.03, 0), Vector3(18.7, 0.03, 10.5)]]
 	var ok := true
 	var checks := {}
 	for team in range(2):
@@ -1464,6 +1472,318 @@ func _scenario_territory_velocity_return() -> void:
 		"velocity_x": vx,
 		"air_invading": h.air_invading,
 	})
+
+# ============================================================
+# Fase 1 - regressoes mecanicas
+# ============================================================
+func _scenario_territory_band() -> void:
+	var scenario := "territory_band"
+	await _reset_to_playing()
+	var t0 = main.inner_team[0][1]
+	var t1 = main.inner_team[1][1]
+	for p in [t0, t1]:
+		p.set_physics_process(true)
+		p._ai_timer = 999.0
+		p._ai_dir = Vector3.ZERO
+		p.has_ball = false
+		p.held_ball = null
+		p.velocity = Vector3.ZERO
+	t0.global_position = Vector3(12.0, 0.03, 0.0)
+	t1.global_position = Vector3(-12.0, 0.03, 0.0)
+	await _wait_phys(2)
+	var x0: float = t0.global_position.x
+	var x1: float = t1.global_position.x
+	await _wait_phys(40)
+	var checks := {
+		"team0_stays": absf(t0.global_position.x - x0) < 0.8,
+		"team1_stays": absf(t1.global_position.x - x1) < 0.8,
+		"team1_not_pulled_to_center": t1.global_position.x < -10.0,
+	}
+	var ok: bool = checks.values().all(func(v): return v == true)
+	_record(scenario, ok, checks, {
+		"team0_x": t0.global_position.x,
+		"team1_x": t1.global_position.x,
+	})
+
+func _scenario_throw_accuracy() -> void:
+	var scenario := "throw_accuracy"
+	var samples := {}
+	for moving in [false, true]:
+		await _reset_to_playing()
+		var h = main.human
+		var enemy = main.inner_team[1][0]
+		h.global_position = Vector3(6.0, 0.03, 0.0)
+		enemy.global_position = Vector3(-4.0, 0.03, 0.0)
+		enemy.set_physics_process(false)
+		h.set_physics_process(true)
+		_neutralize_inner(h)
+		h.catch_cd = 999.0
+		h.parry_cd = 999.0
+		h.throw_cd = 0.0
+		h._throw_phase = 0
+		h.has_ball = false
+		h.held_ball = null
+		var b = main.balls[0]
+		b.capture(h)
+		h.has_ball = true
+		h.held_ball = b
+		if h._held_mesh:
+			h._held_mesh.visible = true
+		main._lock_aim = true
+		var target := Vector3(-4.0, 1.0, 0.0)
+		main.aim_point = target
+		h.aim_target = target
+		h.request_throw()
+		for _i in range(30):
+			if moving:
+				h.velocity = Vector3(-9.0, h.velocity.y, 0.0)
+			await physics_frame
+			if not h.has_ball:
+				break
+		var min_d := 999.0
+		var flight := 0
+		var best_tick := -1
+		for _i in range(90):
+			await physics_frame
+			flight += 1
+			var d: float = b.global_position.distance_to(target)
+			if d < min_d:
+				min_d = d
+				best_tick = flight
+			if b.state == BALL_GROUND:
+				break
+		samples["moving" if moving else "standing"] = {
+			"min_distance": min_d,
+			"flight_ticks": flight,
+			"best_tick": best_tick,
+			"ball_state": int(b.state),
+		}
+	var s: Dictionary = samples["standing"]
+	var m: Dictionary = samples["moving"]
+	var checks := {
+		"standing_hits": float(s["min_distance"]) < 0.9,
+		"moving_hits": float(m["min_distance"]) < 0.9,
+		"momentum_faster": int(m["best_tick"]) < int(s["best_tick"]),
+	}
+	var ok: bool = checks.values().all(func(v): return v == true)
+	_record(scenario, ok, checks, samples)
+
+func _scenario_capture_atomic() -> void:
+	var scenario := "capture_atomic"
+	await _reset_to_playing()
+	var p = main.inner_team[0][1]
+	p.set_physics_process(false)
+	_neutralize_inner(p)
+	p.has_ball = false
+	p.held_ball = null
+	p.special_points = 0
+	var b = main.balls[0]
+	b.reset_to_spawn()
+	b._clash_pending = true
+	var catch_ok: bool = p.catch_ball(b)
+	var pending_after: bool = b._clash_pending
+	var charges_after: int = p.special_points
+	var held_after: bool = p.has_ball
+	var state_after: int = int(b.state)
+	var b2 = main.balls[1]
+	b2.reset_to_spawn()
+	b2._clash_pending = true
+	var pass_ok: bool = p.receive_pass(b2)
+	var checks := {
+		"catch_rejected": not catch_ok,
+		"no_possession": not held_after,
+		"no_charge": charges_after == 0,
+		"clash_cleared": not pending_after,
+		"ball_not_held": state_after != BALL_HELD,
+		"pass_rejected": not pass_ok,
+		"pass_no_possession": not p.has_ball,
+	}
+	var ok: bool = checks.values().all(func(v): return v == true)
+	_record(scenario, ok, checks, {
+		"catch_ok": catch_ok,
+		"pending_after": pending_after,
+		"charges_after": charges_after,
+		"state_after": state_after,
+	})
+
+func _scenario_ai_threat_prediction() -> void:
+	var scenario := "ai_threat_prediction"
+	await _reset_to_playing()
+	var p = main.inner_team[0][1]
+	p.set_physics_process(false)
+	p.global_position = Vector3(0.0, 0.03, 0.0)
+	var b = main.balls[0]
+	b.reset_to_spawn()
+	b.state = BALL_FLYING
+	b.team = 1
+	b.is_pass = false
+	b.global_position = Vector3(0.0, 2.6, 4.0)
+	b.linear_velocity = Vector3(0.0, 0.0, -12.0)
+	var high_t: float = p._ball_threat_time(b)
+	b.global_position = Vector3(0.0, 1.0, 4.0)
+	var low_t: float = p._ball_threat_time(b)
+	var checks := {
+		"ball_above_head_ignored": high_t < 0.0,
+		"chest_ball_is_threat": low_t > 0.0,
+		"threat_time_plausible": low_t > 0.05 and low_t < 0.55,
+	}
+	var ok: bool = checks.values().all(func(v): return v == true)
+	_record(scenario, ok, checks, {"high_t": high_t, "low_t": low_t})
+
+func _scenario_ai_sprint_windup() -> void:
+	var scenario := "ai_sprint_windup"
+	await _reset_to_playing()
+	var ai = main.inner_team[0][2]
+	var enemy = main.inner_team[1][0]
+	ai.global_position = Vector3(6.0, 0.03, 0.0)
+	enemy.global_position = Vector3(-6.0, 0.03, 0.0)
+	enemy.set_physics_process(false)
+	ai.set_physics_process(true)
+	_neutralize_inner(ai)
+	ai.catch_cd = 999.0
+	ai.parry_cd = 999.0
+	ai.throw_cd = 0.0
+	ai._throw_phase = 0
+	ai.has_ball = false
+	ai.held_ball = null
+	var b = main.balls[0]
+	b.reset_to_spawn()
+	b.capture(ai)
+	ai.has_ball = true
+	ai.held_ball = b
+	ai._ai_timer = 999.0
+	ai._begin_ai_throw(enemy, 20.0)
+	var sprint_flag: bool = ai._ai_sprint_throw
+	var speed_max := 0.0
+	for _i in range(14):
+		await physics_frame
+		speed_max = maxf(speed_max, Vector2(ai.velocity.x, ai.velocity.z).length())
+	var checks := {
+		"sprint_flag": sprint_flag,
+		"windup_moves_fast": speed_max > 7.5,
+		"still_winding_up": int(ai._throw_phase) == 1,
+	}
+	var ok: bool = checks.values().all(func(v): return v == true)
+	_record(scenario, ok, checks, {"speed_max": speed_max, "phase": int(ai._throw_phase)})
+
+func _scenario_ai_target_selection() -> void:
+	var scenario := "ai_target_selection"
+	await _reset_to_playing()
+	var ai = main.inner_team[0][2]
+	var enemy_a = main.inner_team[1][0]
+	var enemy_b = main.inner_team[1][1]
+	var ally = main.inner_team[0][0]
+	ai.global_position = Vector3(0.0, 0.03, 0.0)
+	enemy_a.global_position = Vector3(-4.0, 0.03, 0.0)
+	enemy_b.global_position = Vector3(-4.0, 0.03, 6.0)
+	ally.global_position = Vector3(2.0, 0.03, 0.0)
+	for p in [ai, enemy_a, enemy_b, ally]:
+		p.velocity = Vector3.ZERO
+		p.set_physics_process(false)
+	ai._ai_timer = 999.0
+	ai.has_ball = false
+	ally._throw_phase = 1
+	ally._throw_target = enemy_a.global_position + Vector3(0.0, 1.0, 0.0)
+	await _wait_phys(2)
+	var picked = ai._pick_throw_target()
+	var checks := {
+		"picked_valid": picked != null and is_instance_valid(picked),
+		"avoids_ally_target": picked == enemy_b,
+		"not_the_obvious_nearest": picked != enemy_a,
+	}
+	var ok: bool = checks.values().all(func(v): return v == true)
+	_record(scenario, ok, checks, {
+		"picked": String(picked.name) if picked != null and is_instance_valid(picked) else "",
+	})
+
+func _scenario_volley_accuracy() -> void:
+	var scenario := "volley_accuracy"
+	await _reset_to_playing()
+	var h = main.human
+	var enemy = main.inner_team[1][0]
+	h.global_position = Vector3(4.0, 0.03, 0.0)
+	enemy.global_position = Vector3(-4.0, 0.03, 0.0)
+	enemy.set_physics_process(false)
+	h.set_physics_process(true)
+	_neutralize_inner(h)
+	h.catch_cd = 999.0
+	h.parry_cd = 999.0
+	h.throw_cd = 0.0
+	h.has_ball = false
+	h.held_ball = null
+	var b = main.balls[0]
+	b.reset_to_spawn()
+	b.state = BALL_FLYING
+	b.team = 0
+	b.ricochet_count = 1
+	b.is_pass = false
+	b.damage = 20.0
+	b.global_position = Vector3(4.6, 2.3, 0.0)
+	b.linear_velocity = Vector3(-2.0, 0.0, 0.0)
+	var target: Vector3 = enemy.global_position + Vector3(0.0, 1.0, 0.0)
+	main.aim_point = target
+	h.aim_target = target
+	var launched: bool = h._try_volley()
+	var min_d := 999.0
+	var closest_tick := -1
+	for i in range(60):
+		await physics_frame
+		var d: float = b.global_position.distance_to(target)
+		if d < min_d:
+			min_d = d
+			closest_tick = i
+		if b.state == BALL_GROUND:
+			break
+	var checks := {
+		"volley_launched": launched,
+		"reaches_target": min_d < 1.2,
+		"fast_arrival": closest_tick >= 0 and closest_tick < 40,
+	}
+	var ok: bool = checks.values().all(func(v): return v == true)
+	_record(scenario, ok, checks, {"min_distance": min_d, "closest_tick": closest_tick, "profile": int(b.attack_profile)})
+
+func _scenario_parry_accuracy() -> void:
+	var scenario := "parry_accuracy"
+	await _reset_to_playing()
+	var h = main.human
+	var enemy = main.inner_team[1][0]
+	h.global_position = Vector3(4.0, 0.03, 0.0)
+	enemy.global_position = Vector3(-4.0, 0.03, 0.0)
+	enemy.set_physics_process(false)
+	h.set_physics_process(true)
+	_neutralize_inner(h)
+	h.has_ball = false
+	h.held_ball = null
+	h.special_points = 1
+	h.parry_timer = 0.24
+	var b = main.balls[0]
+	b.reset_to_spawn()
+	b.state = BALL_FLYING
+	b.team = 1
+	b.is_pass = false
+	b.damage = 20.0
+	b.global_position = Vector3(5.2, 1.0, 0.0)
+	b.linear_velocity = Vector3(-18.0, 0.0, 0.0)
+	main.aim_point = enemy.global_position + Vector3(0.0, 1.0, 0.0)
+	h.aim_target = main.aim_point
+	main.on_ball_hit(h, b, b.global_position)
+	var profile_at_parry: int = int(b.attack_profile)
+	var team_at_parry: int = int(b.team)
+	await _wait_no_hitstop()
+	var target: Vector3 = enemy.global_position + Vector3(0.0, 1.0, 0.0)
+	var min_d := 999.0
+	for _i in range(80):
+		await physics_frame
+		min_d = minf(min_d, b.global_position.distance_to(target))
+		if b.state == BALL_GROUND:
+			break
+	var checks := {
+		"parried": profile_at_parry == 3,
+		"team_flipped": team_at_parry == 0,
+		"reaches_target": min_d < 1.2,
+	}
+	var ok: bool = checks.values().all(func(v): return v == true)
+	_record(scenario, ok, checks, {"min_distance": min_d, "profile_at_parry": profile_at_parry, "team_at_parry": team_at_parry})
 
 # ============================================================
 # Helpers de resultado / telemetria

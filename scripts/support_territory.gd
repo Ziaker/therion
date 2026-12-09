@@ -14,10 +14,14 @@ static func side(team: int) -> float:
 
 static func spawn(team: int, index: int) -> Vector3:
 	var s := side(team)
+	# Corredores horizontais: os suportes ficam nos cantos (junto ao corredor
+	# vertical), nao no meio do corredor. O terceiro fica no meio do corredor
+	# traseiro, sem duplicar a coluna vertical.
+	var corner_x := COURT_HX + MARGIN
 	match index:
-		0: return Vector3(s * COURT_HX * 0.5, 0.03, -s * OUTER_Z)
+		0: return Vector3(s * corner_x, 0.03, -s * OUTER_Z)
 		1: return Vector3(s * OUTER_X, 0.03, 0.0)
-		_: return Vector3(s * COURT_HX * 0.5, 0.03, s * OUTER_Z)
+		_: return Vector3(s * corner_x, 0.03, s * OUTER_Z)
 
 static func contains(p: Vector3, team: int) -> bool:
 	var x := p.x * side(team)

@@ -282,7 +282,9 @@ func _break_session(s, owner_ball: Node, third_ball: Node) -> void:
 func _emit_normal(contact: Vector3, axis: Vector3, count: int, participants: Array = []) -> void:
 	# Deduplica o MESMO evento físico (mesmas bolas), não o frame inteiro.
 	# Duas colisões independentes no mesmo tick continuam emitindo dois efeitos.
-	var now := Time.get_ticks_msec() / 1000.0
+	# Tempo autoritativo: a janela de deduplicacao acompanha a fisica e para
+	# junto com pausa/hitstop, sem relogio de parede.
+	var now := float(Engine.get_physics_frames()) / maxf(1.0, float(Engine.physics_ticks_per_second))
 	for k in _normal_events.keys():
 		if now - float(_normal_events[k]) > NORMAL_EVENT_DEDUPE:
 			_normal_events.erase(k)
@@ -332,8 +334,10 @@ func end_for_ball(ball: Node, reason: String) -> void:
 	for p in provisionals.duplicate():
 		if p["a"] == ball or p["b"] == ball:
 			provisionals.erase(p)
-			p["a"].call("clash_provisional_abort", true)
-			p["b"].call("clash_provisional_abort", true)
+			if is_instance_valid(p["a"]):
+				p["a"].call("clash_provisional_abort", true)
+			if is_instance_valid(p["b"]):
+				p["b"].call("clash_provisional_abort", true)
 			return
 	for s in sessions.duplicate():
 		if is_instance_valid(s) and s.contains(ball):
@@ -341,6 +345,10 @@ func end_for_ball(ball: Node, reason: String) -> void:
 			s.dispose()
 			sessions.erase(s)
 			return
+	# Nenhuma sessao/provisional encontrada para esta bola: limpa o espelho
+	# local para ela nao continuar congelada.
+	if ball.has_method("clash_force_clear"):
+		ball.call("clash_force_clear")
 
 
 func end_all(reason: String) -> void:
@@ -348,8 +356,10 @@ func end_all(reason: String) -> void:
 		print("CLASH_END_ALL reason=%s sessions=%d provisionals=%d normal=%d" % [
 			reason, sessions.size(), provisionals.size(), normal_fx.size()])
 	for p in provisionals.duplicate():
-		p["a"].call("clash_provisional_abort", true)
-		p["b"].call("clash_provisional_abort", true)
+		if is_instance_valid(p["a"]):
+			p["a"].call("clash_provisional_abort", true)
+		if is_instance_valid(p["b"]):
+			p["b"].call("clash_provisional_abort", true)
 	provisionals.clear()
 	for s in sessions.duplicate():
 		s.end(reason, "none")
@@ -461,16 +471,32 @@ func _update_camera() -> void:
 	if game == null or not game.has_method("set_clash_camera_envelope"):
 		return
 	var v := 0.0
+	var contact := Vector3.ZERO
 	for s in sessions:
 		if is_instance_valid(s):
-			v = maxf(v, s.camera_envelope())
-	game.call("set_clash_camera_envelope", v)
+			var e: float = s.camera_envelope()
+			if e > v:
+				v = e
+				contact = s.contact_point
+	game.call("set_clash_camera_envelope", v, contact)
 
 
 func _cleanup_invalid() -> void:
+	for p in provisionals.duplicate():
+		if not is_instance_valid(p.get("a")) or not is_instance_valid(p.get("b")):
+			provisionals.erase(p)
 	for i in range(sessions.size() - 1, -1, -1):
 		var s = sessions[i]
 		if not is_instance_valid(s) or s.is_finished():
+			sessions.remove_at(i)
+			continue
+		var a_ok: bool = s.ball_a != null and is_instance_valid(s.ball_a) and not s.ball_a.is_queued_for_deletion()
+		var b_ok: bool = s.ball_b != null and is_instance_valid(s.ball_b) and not s.ball_b.is_queued_for_deletion()
+		if not a_ok or not b_ok:
+			# Participante removido: encerra a sessao para a outra bola nao
+			# ficar congelada esperando o sustain terminar.
+			s.end("participant_removed", "none")
+			s.dispose()
 			sessions.remove_at(i)
 
 

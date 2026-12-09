@@ -20,6 +20,7 @@ var case_id := "duel"
 var elapsed := 0.0 # seconds after contact
 var camera: Camera3D
 var show_shadows := false
+var arena := false
 
 
 func _ready() -> void:
@@ -43,6 +44,8 @@ func _draw() -> void:
 	var t_html := HIT + elapsed
 	var stop := _stop_at()
 	var stop_third := _third_at()
+	if arena:
+		_draw_arena(data)
 	var n := 2 if case_id == "duel" else 3
 	for i in range(n):
 		_trail3(i, t_html, stop, stop_third, data)
@@ -64,6 +67,34 @@ func _draw() -> void:
 # ---------------------------------------------------------------------------
 # Camera + projection, identical to the HTML action/clash camera
 # ---------------------------------------------------------------------------
+func _draw_arena(data: Dictionary) -> void:
+	var y := 0.0
+	_quad(Vector3(-18, y, -9), Vector3(18, y, -9), Vector3(18, y, 9), Vector3(-18, y, 9), Color("#1d3032"), data)
+	_quad(Vector3(-18, y + 0.002, 0), Vector3(0, y + 0.002, 0), Vector3(0, y + 0.002, 9), Vector3(-18, y + 0.002, 9), Color("#203638"), data)
+	_quad(Vector3(0, y + 0.002, -9), Vector3(18, y + 0.002, -9), Vector3(18, y + 0.002, 0), Vector3(0, y + 0.002, 0), Color("#4a3b34"), data)
+	_quad(Vector3(0, y + 0.002, 0), Vector3(18, y + 0.002, 0), Vector3(18, y + 0.002, 9), Vector3(0, y + 0.002, 9), Color("#4a3b34"), data)
+	for x in range(-18, 19, 3):
+		_line(Vector3(x, y + 0.01, -9), Vector3(x, y + 0.01, 9), Color("#d8d2b566"), 1.0, data)
+	for z in range(-9, 10, 3):
+		_line(Vector3(-18, y + 0.01, z), Vector3(18, y + 0.01, z), Color("#d8d2b566"), 1.0, data)
+	for x in [-18.0, 0.0, 18.0]:
+		_line(Vector3(x, y + 0.02, -9), Vector3(x, y + 0.02, 9), Color("#e9dfb8"), 2.0, data)
+	for z in [-9.0, 0.0, 9.0]:
+		_line(Vector3(-18, y + 0.02, z), Vector3(18, y + 0.02, z), Color("#e9dfb8"), 2.0, data)
+
+
+func _quad(a: Vector3, b: Vector3, c: Vector3, d: Vector3, color: Color, data: Dictionary) -> void:
+	var pts := PackedVector2Array()
+	for v in [a, b, c, d]:
+		if _depth(v, data) <= 0.15:
+			return
+		pts.append(proj(v, data))
+	if pts.size() == 4:
+		RenderingServer.canvas_item_add_triangle_array(
+			get_canvas_item(), PackedInt32Array([0, 1, 2, 0, 2, 3]), pts,
+			PackedColorArray([color, color, color, color]))
+
+
 func _cam_data() -> Dictionary:
 	var basis := camera.global_basis
 	var fov := deg_to_rad(clampf(camera.fov, 1.0, 179.0))

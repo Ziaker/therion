@@ -32,7 +32,7 @@ const RICOCHET_RESTITUTION := 0.45
 const RICOCHET_TANGENT_KEEP := 0.82
 const RICOCHET_MOMENTUM_TRANSFER := 0.18
 const RICOCHET_MIN_SPEED := 6.5
-const SWEEP_STEP := 0.32
+const SWEEP_STEP := 0.25
 const SWEEP_MAX_STEPS := 10
 const STATE_NAMES := ["GROUND", "FLYING", "HELD"]
 
@@ -124,6 +124,7 @@ var _trail_has_last := false
 var _sparks: GPUParticles3D
 var _sparks_mat: ShaderMaterial
 var _shadow_node = null
+var _afterimage_nodes: Array[Node] = []
 
 func _ready() -> void:
 	_idle_seed = randf_range(0.0, TAU)
@@ -533,15 +534,19 @@ func pick_up(player: Node) -> bool:
 	picked_up.emit(player)
 	return true
 
-func capture(player: Node) -> void:
+func capture(player: Node) -> bool:
 	if _clash_active or _clash_pending:
-		return
+		# Uma tentativa de captura durante o clash encerra a sessao: nenhuma
+		# bola pode continuar congelada depois de uma captura recusada.
+		_end_clash_for_operation("capture_rejected")
+		return false
 	var pos := global_position
 	_enter_held_state(player)
 	_ensure_fx()
 	if _fx != null and is_instance_valid(_fx):
 		_fx.capture_pop(pos)
 	captured.emit(pos)
+	return true
 
 func _enter_held_state(player: Node) -> void:
 	_end_clash_for_operation("held")
@@ -799,8 +804,8 @@ func _process(delta: float) -> void:
 	_idle_time += delta
 	if _clash_active or _clash_pending:
 		var pulse := 0.5 + 0.5 * sin(_clash_visual_time * 38.0)
-		_hit_flash = maxf(_hit_flash, 0.30 + 0.40 * pulse)
-		_wobble = maxf(_wobble, 0.08 + 0.10 * pulse)
+		_hit_flash = maxf(_hit_flash, 0.10 + 0.16 * pulse)
+		_wobble = maxf(_wobble, 0.07 + 0.08 * pulse)
 	_trail_time += delta
 	if _ghost_cd > 0.0:
 		_ghost_cd = maxf(0.0, _ghost_cd - delta)
@@ -833,6 +838,8 @@ func _on_body_entered(body: Node) -> void:
 		attack_profile = AttackProfile.NORMAL
 		ricochet_count = 0
 		pickable = true
+		is_pass = false
+		pass_target = null
 
 	if _impact_vfx_cd > 0.0:
 		return
@@ -908,6 +915,7 @@ func clash_provisional_begin(partner: Node) -> bool:
 	_clash_visual_time = 0.0
 	_clash_timer = 0.0
 	_clear_trail()
+	_clear_afterimages()
 	_smear_current = 0.0
 	_ghost_cd = 0.35
 	freeze = true
@@ -941,6 +949,7 @@ func clash_hold_begin(session) -> void:
 		_clash_saved_velocity = linear_velocity
 		_clash_saved_angular = angular_velocity
 		_clear_trail()
+		_clear_afterimages()
 		_smear_current = 0.0
 		_ghost_cd = 0.35
 	_clash_pending = false
@@ -1007,6 +1016,16 @@ func _end_clash_for_operation(reason: String) -> void:
 	_clash_session = null
 	_clash_partner = null
 	freeze = false
+	_clash_cooldown = 0.35
+
+## Limpa um estado de clash orfao (sem sessao no director). Garante que
+## nenhuma bola fique congelada apos captura recusada ou reset parcial.
+func clash_force_clear() -> void:
+	_clash_active = false
+	_clash_pending = false
+	_clash_session = null
+	_clash_partner = null
+	freeze = _clash_prev_freeze
 	_clash_cooldown = 0.35
 
 func _contact_normal() -> Vector3:
@@ -1165,11 +1184,15 @@ func _update_visual(delta: float) -> void:
 
 	if state == BallState.FLYING and not is_pass and speed > 21.5 and _ghost_cd <= 0.0 and _mesh_instance and _camera_distance_sq() > 25.0:
 		_ghost_cd = 0.085
-		SmearFX.spawn_ball_afterimage(
+		var ghost = SmearFX.spawn_ball_afterimage(
 			_mesh_instance, -linear_velocity.normalized(),
 			Color(0.95, 0.95, 0.94), 0.18, 0.85,
 			Color(0.96, 0.97, 0.98), get_parent()
 		)
+		if ghost != null and is_instance_valid(ghost):
+			_afterimage_nodes.append(ghost)
+			if _afterimage_nodes.size() > 12:
+				_afterimage_nodes.pop_front()
 
 	if _ball_mat:
 		_ball_mat.set_shader_parameter("hit_flash", _hit_flash)
@@ -1468,6 +1491,16 @@ func _check_hits() -> void:
 					return
 		_hit_shape_query.transform = Transform3D(Basis.IDENTITY, sample)
 		var overlaps := space.intersect_shape(_hit_shape_query, 4)
+		if overlaps.size() > 1:
+			# Ordem de resultado nao e garantida; o contato mais proximo do
+			# centro da bola decide o primeiro impacto do frame.
+			overlaps.sort_custom(func(a, b):
+				var ca = a.get("collider")
+				var cb = b.get("collider")
+				if not is_instance_valid(ca) or not is_instance_valid(cb):
+					return false
+				return sample.distance_squared_to(ca.global_position) < sample.distance_squared_to(cb.global_position)
+			)
 		for result in overlaps:
 			if _handle_player_hit(result.get("collider"), sample):
 				return
@@ -1493,7 +1526,9 @@ func _handle_player_hit(collider, pos: Vector3) -> bool:
 			if pass_target != null and is_instance_valid(pass_target) and collider != pass_target:
 				return false
 			if game != null and game.has_method("on_pass_received"):
-				game.on_pass_received(collider, self)
+				# Se a recepcao for recusada (ex.: clash), a bola continua
+				# voando: nao confirma posse nem interrompe a varredura.
+				return bool(game.on_pass_received(collider, self))
 			return true
 		return false
 	if is_pass or not collider.is_inner():
@@ -1536,6 +1571,13 @@ func _ensure_fx() -> void:
 		parent.add_child(_fx)
 	else:
 		add_child(_fx)
+
+func _clear_afterimages() -> void:
+	for n in _afterimage_nodes:
+		if is_instance_valid(n):
+			n.queue_free()
+	_afterimage_nodes.clear()
+
 
 func _clear_fx() -> void:
 	_clear_trail()

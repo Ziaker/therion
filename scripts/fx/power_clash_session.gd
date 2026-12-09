@@ -103,9 +103,9 @@ func setup(p_director: Node, p_game: Node, p_id: int, p_match_id: int,
 	ball_b.call("clash_set_basis", 1, basis_up, basis_side, axis)
 	_configure_renderer()
 	if ball_a.has_method("_impact"):
-		ball_a.call("_impact", 0.42, normal)
+		ball_a.call("_impact", 0.18, normal)
 	if ball_b.has_method("_impact"):
-		ball_b.call("_impact", 0.42, normal)
+		ball_b.call("_impact", 0.18, normal)
 	ball_a.set("_bounces", int(ball_a.get("_bounces")) + 1)
 	ball_b.set("_bounces", int(ball_b.get("_bounces")) + 1)
 	ball_a.set("_last_impact_speed", relative_speed)

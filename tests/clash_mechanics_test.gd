@@ -563,6 +563,8 @@ func _scenario_hud_camera() -> void:
 	var ctx_ok: bool = not game.hud_controller.context_override.is_empty() and String(game.hud_controller.context_override.get("kind", "")) == "clash"
 	var env_ok: bool = float(director.get_camera_envelope()) > 0.5
 	var camera_ok: bool = game.camera_engine != null and game.camera_engine.is_enabled() and float(game.camera_engine.get("_composer").get("clash_envelope")) > 0.5
+	var camera_offset = game.camera_engine.get("_composer").get("clash_offset")
+	var eye_ok: bool = camera_offset is Vector3 and (camera_offset as Vector3).length() > 0.01
 	var vfx_ok: bool = s.renderer != null and is_instance_valid(s.renderer) and int(s.renderer.phase) == 1 and int(s.renderer.run_id) == int(s.id)
 	while not s.ended:
 		await get_tree().physics_frame
@@ -575,16 +577,19 @@ func _scenario_hud_camera() -> void:
 				hud_end += 1
 	var clear_ok: bool = game.hud_controller.context_override.is_empty()
 	var env_zero: bool = float(director.get_camera_envelope()) <= 0.001
-	_record("hud_camera", started and hud_start == 1 and ctx_ok and env_ok and camera_ok and vfx_ok and hud_end == hud_end_before + 1 and clear_ok and env_zero and vfx_cleared, {
+	var offset_zero: bool = (game.camera_engine.get("_composer").get("clash_offset") as Vector3).length() <= 0.001
+	_record("hud_camera", started and hud_start == 1 and ctx_ok and env_ok and camera_ok and eye_ok and vfx_ok and hud_end == hud_end_before + 1 and clear_ok and env_zero and offset_zero and vfx_cleared, {
 		"hud_start": hud_start,
 		"ctx_ok": ctx_ok,
 		"env_ok": env_ok,
 		"camera_ok": camera_ok,
+		"eye_ok": eye_ok,
 		"vfx_ok": vfx_ok,
 		"vfx_cleared": vfx_cleared,
 		"hud_end": hud_end,
 		"clear_ok": clear_ok,
 		"env_zero": env_zero,
+		"offset_zero": offset_zero,
 	}, "hud_camera")
 
 

@@ -17,7 +17,7 @@ const MAX_CONTINUOUS_FOV_ADD := 7.0
 const MAX_IMPULSE_PUSH := 0.35
 const MAX_IMPULSE_FOV := 12.0
 const MAX_SHAKE := 0.5
-const IMPULSE_KIND_COUNT := 10
+const IMPULSE_KIND_COUNT := 11
 
 var profile: CameraProfile = null
 
@@ -38,6 +38,8 @@ var drift := 0.0
 var windup := false
 var movement_basis := Basis()
 var clash_envelope := 0.0
+var clash_contact := Vector3.ZERO
+var clash_offset := Vector3.ZERO
 
 var _noise := CameraNoise.new(NOISE_SEED)
 var _time := 0.0
@@ -135,6 +137,7 @@ func set_profile(p_profile: Resource) -> void:
 
 func reset() -> void:
 	_has_focus_history = false
+	clash_offset = Vector3.ZERO
 	_speed_smooth = 0.0
 	_fov_add_smooth = 0.0
 	_pitch_smooth = 0.0
@@ -316,6 +319,17 @@ func evaluate(ctx: CameraContext, delta: float, snap: bool = false, reset_histor
 	)
 
 	_build_pose(ctx, yaw_out, pitch_out, roll_out, distance_out, anticipation_out, dt, snap)
+	# Port of the demo clash eye deltas, scaled by the current camera distance
+	# so it remains a localized framing response instead of replacing the
+	# approved Godot profile. The aim transform is untouched.
+	var env := clampf(clash_envelope, 0.0, 1.0)
+	if env > 0.0:
+		var dist := visible_transform.origin.distance_to(clash_contact)
+		var ratio := clampf(dist / 17.66, 0.12, 1.0)
+		clash_offset = Vector3(-0.65, -0.4, 0.5) * env * ratio
+		visible_transform.origin += clash_offset
+	else:
+		clash_offset = Vector3.ZERO
 
 
 func _build_pose(
@@ -533,6 +547,11 @@ func set_clash_envelope(value: float) -> void:
 	clash_envelope = clampf(value, 0.0, 1.0)
 
 
+func set_clash_context(contact: Vector3, value: float) -> void:
+	clash_contact = contact
+	clash_envelope = clampf(value, 0.0, 1.0)
+
+
 func add_impulse(kind: String, strength: float = 1.0, data: Dictionary = {}) -> void:
 	if profile == null or not is_finite(strength):
 		return
@@ -642,6 +661,15 @@ func add_impulse(kind: String, strength: float = 1.0, data: Dictionary = {}) -> 
 			base_duration = 0.20
 			base_decay = 8.0
 			base_frequency = 26.0
+		10: # dash / dodge
+			base_fov = 1.2
+			base_yaw = 0.12
+			base_roll = 0.12
+			base_push = 0.02
+			base_shake = 0.02
+			base_duration = 0.20
+			base_decay = 9.0
+			base_frequency = 28.0
 
 	var gain := scaled_strength
 	gain *= clampf(profile.intensity, 0.0, 2.0)

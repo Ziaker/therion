@@ -15,6 +15,7 @@ extends Node3D
 
 const RendererScript = preload("res://scripts/fx/power_clash_renderer.gd")
 const StageScript = preload("res://tests/clash_lab/power_clash_lab_stage.gd")
+const HudLabScene: PackedScene = preload("res://hud/lab/hud_lab.tscn")
 
 const SUSTAIN := 1.5
 const INTERRUPT_AT := 0.78
@@ -30,6 +31,9 @@ var dynamic_camera := true
 var capture_mode := false
 var once := false
 var hide_ui := false
+var hud_on := false
+var hud_theme := "panel"
+var arena_on := false
 var capture_times: Array[float] = []
 var capture_dir := ""
 var window_size := Vector2i(1600, 900)
@@ -38,6 +42,8 @@ var camera: Camera3D
 var stage: Control
 var renderer: Control
 var ui: CanvasLayer
+var hud_lab: CanvasLayer
+var arena := false
 var scrub: HSlider
 var time_label: Label
 var state_label: Label
@@ -53,6 +59,13 @@ func _ready() -> void:
 	_build_ui()
 	if hide_ui:
 		ui.visible = false
+	if arena_on:
+		arena = true
+		stage.arena = true
+	if hud_on:
+		hud_lab.visible = true
+		if hud_lab.has_method("_choose_theme"):
+			hud_lab.call("_choose_theme", hud_theme)
 	_apply_case(case_id, 0.0)
 	if capture_mode:
 		ui.visible = false
@@ -90,6 +103,12 @@ func _parse_args() -> void:
 			once = true
 		elif a == "--hide-ui":
 			hide_ui = true
+		elif a == "--hud":
+			hud_on = true
+		elif a == "--arena":
+			arena_on = true
+		elif a.begins_with("--theme="):
+			hud_theme = a.trim_prefix("--theme=")
 	if case_id not in ["duel", "triple", "interrupt"]:
 		case_id = "duel"
 
@@ -124,12 +143,19 @@ func _build_layers() -> void:
 	renderer.configure(1, 1, Vector3(0.0, 1.75, 0.0),
 		Vector3(1.0, 0.0, -0.24).normalized(),
 		Color("#66ecdd"), Color("#ff8551"), comic, camera)
+	# Real production HUD lab preview (synthetic snapshot, exact theme scenes).
+	hud_lab = HudLabScene.instantiate()
+	add_child(hud_lab)
+	hud_lab.layer = 3
+	hud_lab.visible = false
+	hud_lab.panel.visible = false
+	hud_lab.background.visible = false
 
 
 func _build_ui() -> void:
 	var layer := CanvasLayer.new()
 	layer.name = "LabUI"
-	layer.layer = 2
+	layer.layer = 4
 	add_child(layer)
 	ui = layer
 	var panel := PanelContainer.new()
@@ -157,6 +183,21 @@ func _build_ui() -> void:
 	_add_case_button(cases, "POWER CLASH", "duel")
 	_add_case_button(cases, "TRIPLE", "triple")
 	_add_case_button(cases, "BREAK", "interrupt")
+
+	var huds := HBoxContainer.new()
+	huds.add_theme_constant_override("separation", 4)
+	box.add_child(huds)
+	for spec in [["PANEL", "panel"], ["PRINT", "zine"], ["HYPER", "hyper"]]:
+		var hb := Button.new()
+		hb.text = String(spec[0])
+		var theme_id := String(spec[1])
+		hb.pressed.connect(func() -> void: _set_hud_theme(theme_id))
+		huds.add_child(hb)
+	var hud_box := CheckBox.new()
+	hud_box.text = "HUD"
+	hud_box.button_pressed = false
+	hud_box.toggled.connect(func(v: bool) -> void: hud_lab.visible = v)
+	huds.add_child(hud_box)
 
 	var row := HBoxContainer.new()
 	row.add_theme_constant_override("separation", 6)
@@ -206,6 +247,14 @@ func _build_ui() -> void:
 	cam_box.button_pressed = true
 	cam_box.toggled.connect(func(v: bool) -> void: dynamic_camera = v)
 	row2.add_child(cam_box)
+	var arena_box := CheckBox.new()
+	arena_box.text = "ARENA"
+	arena_box.button_pressed = false
+	arena_box.toggled.connect(func(v: bool) -> void:
+		arena = v
+		stage.arena = v
+		stage.queue_redraw())
+	row2.add_child(arena_box)
 
 	time_label = Label.new()
 	box.add_child(time_label)
@@ -225,6 +274,12 @@ func _add_case_button(parent: Control, text: String, id: String) -> void:
 	b.button_pressed = id == case_id
 	b.pressed.connect(func() -> void: _apply_case(id, 0.0))
 	parent.add_child(b)
+
+
+func _set_hud_theme(id: String) -> void:
+	hud_lab.visible = true
+	if hud_lab.has_method("_choose_theme"):
+		hud_lab.call("_choose_theme", id)
 
 
 func _on_scrub(v: float) -> void:

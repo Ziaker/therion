@@ -219,6 +219,12 @@ func set_clash_envelope(value: float) -> void:
 	_composer.set_clash_envelope(value)
 
 
+func set_clash_context(contact: Vector3, value: float) -> void:
+	if not _enabled or not _ready or _composer == null:
+		return
+	_composer.set_clash_context(contact, value)
+
+
 func get_aim_camera() -> Camera3D:
 	if _rig == null:
 		return null
