@@ -41,6 +41,7 @@ const BALL_COLORS := [
 	{"key": "impact_ring", "label": "Anel de impacto", "group": "impact", "uniform": "color", "default": Color(1.0, 0.985, 0.95), "preview": "ring"},
 	{"key": "impact_dust", "label": "Poeira", "group": "impact", "uniform": "color", "default": Color(0.97, 0.97, 0.96), "preview": "dust"},
 	{"key": "impact_grains", "label": "Grãos", "group": "impact", "uniform": "color", "default": Color(0.98, 0.98, 0.97), "preview": "grains"},
+	{"key": "impact_shards", "label": "Estilhaços", "group": "impact", "uniform": "", "default": Color(0.98, 0.98, 0.97), "preview": "shards"},
 	{"key": "impact_smear", "label": "Smear do impacto", "group": "impact", "uniform": "color", "default": Color(1.0, 0.99, 0.96), "preview": "impact_smear"},
 	{"key": "capture_flash", "label": "Flash de captura", "group": "impact", "uniform": "color", "default": Color(1.0, 0.99, 0.95), "preview": "capture_flash"},
 	{"key": "sonic_core", "label": "Núcleo sônico", "group": "impact", "uniform": "core_color", "default": Color(1.0, 0.541, 0.239), "preview": "sonic"},
@@ -1031,6 +1032,8 @@ func _scan_node(node: Node, depth: int) -> void:
 			mat = (gp.draw_pass_1 as QuadMesh).material
 	elif node is MultiMeshInstance3D:
 		mat = (node as MultiMeshInstance3D).material_override
+		if mat is StandardMaterial3D and _near_ball((node as Node3D).global_position):
+			(mat as StandardMaterial3D).albedo_color = _with_alpha(_colors.impact_shards, 0.92)
 	if mat is ShaderMaterial:
 		var sm := mat as ShaderMaterial
 		if sm.shader != null:
@@ -1038,6 +1041,15 @@ func _scan_node(node: Node, depth: int) -> void:
 			_tint_ball_shader(node, sm, shader_path)
 	for child in node.get_children():
 		_scan_node(child, depth + 1)
+
+
+func _near_ball(pos: Vector3) -> bool:
+	if game == null:
+		return false
+	for b in game.get("balls"):
+		if is_instance_valid(b) and (b as Node3D).global_position.distance_squared_to(pos) < 4.0:
+			return true
+	return false
 
 
 func _tint_ball_shader(node: Node, mat: ShaderMaterial, path: String) -> void:
@@ -1315,6 +1327,13 @@ class ColorPreview:
 					var rr := r * (0.4 + 0.9 * fmod(float(i) * 0.37 + phase * 0.4, 1.0))
 					var rad := 2.2 if kind == "sparks" else 1.6
 					draw_circle(c + Vector2(cos(a), sin(a)) * rr, rad, tint)
+			"shards":
+				for i in range(7):
+					var a := phase * 1.2 + float(i) * 0.9
+					var rr := r * (0.5 + 0.8 * fmod(float(i) * 0.31 + phase * 0.35, 1.0))
+					var p := c + Vector2(cos(a), sin(a)) * rr
+					var dir := (p - c).normalized().rotated(0.8)
+					draw_colored_polygon(PackedVector2Array([p, p + dir * 6.0, p + Vector2(-dir.y, dir.x) * 3.0]), tint)
 			"ring":
 				var rr := r * (0.5 + 0.9 * pulse)
 				draw_arc(c, rr, 0, TAU, 40, Color(tint, 0.95 - pulse * 0.5), 2.0, true)

@@ -1954,8 +1954,14 @@ func _handle_cmdline() -> void:
 	if args.has("--camera-test"):
 		_test_camera.call_deferred()
 		return
+	if args.has("--camera-audit"):
+		_camera_audit.call_deferred()
+		return
 	if args.has("--capture-camera"):
 		_capture_camera_ab.call_deferred()
+		return
+	if args.has("--capture-camera-profiles"):
+		_capture_camera_profiles.call_deferred()
 		return
 	if args.has("--capture-options"):
 		_capture_options.call_deferred()
@@ -2232,6 +2238,102 @@ func _capture_options() -> void:
 	await get_tree().create_timer(0.25).timeout
 	get_tree().quit()
 
+func _capture_camera_profiles() -> void:
+	_autoplay = false
+	start_match()
+	for p in players:
+		if is_instance_valid(p) and p != human:
+			p.set_physics_process(false)
+	if human == null or not is_instance_valid(human):
+		get_tree().quit(1)
+		return
+	if camera_engine != null:
+		camera_engine.set_enabled(true)
+	var target = inner_team[1][0] if inner_team[1].size() > 0 else null
+	var profiles := ["ACTION", "TACTICAL", "CINEMATIC", "KINETIC", "TACTICAL+"]
+	for profile_name in profiles:
+		if camera_engine != null:
+			camera_engine.set_profile(profile_name)
+		human.global_position = Vector3(10.0, 0.03, 0.0)
+		human.velocity = Vector3.ZERO
+		if target != null and is_instance_valid(target):
+			target.global_position = Vector3(-4.0, 0.03, 0.0)
+			target.velocity = Vector3.ZERO
+			target.catch_cd = 999.0
+			target.catch_timer = 0.0
+		if camera_engine != null:
+			camera_engine.snap()
+		await get_tree().create_timer(0.3).timeout
+		await _camera_profile_moves()
+		await get_tree().create_timer(0.4).timeout
+	if camera_engine != null:
+		camera_engine.set_enabled(false)
+	_cam_shake = 0.0
+	_snap_camera_baseline()
+	_send_key(KEY_W, true)
+	await get_tree().create_timer(1.0).timeout
+	_send_key(KEY_W, false)
+	await get_tree().create_timer(0.5).timeout
+	get_tree().quit()
+
+
+func _camera_profile_moves() -> void:
+	# Corrida frontal + sprint.
+	_send_key(KEY_W, true)
+	await get_tree().create_timer(0.7).timeout
+	human.debug_sprint = true
+	await get_tree().create_timer(0.5).timeout
+	human.debug_sprint = false
+	_send_key(KEY_W, false)
+	await get_tree().create_timer(0.15).timeout
+	# Corrida lateral.
+	_send_key(KEY_D, true)
+	await get_tree().create_timer(0.7).timeout
+	_send_key(KEY_D, false)
+	await get_tree().create_timer(0.15).timeout
+	# Recuo.
+	_send_key(KEY_S, true)
+	await get_tree().create_timer(0.6).timeout
+	_send_key(KEY_S, false)
+	await get_tree().create_timer(0.2).timeout
+	# Mudan├ºas consecutivas de dire├º├úo.
+	_send_key(KEY_W, true)
+	await get_tree().create_timer(0.4).timeout
+	_send_key(KEY_A, true)
+	await get_tree().create_timer(0.32).timeout
+	_send_key(KEY_A, false)
+	_send_key(KEY_D, true)
+	await get_tree().create_timer(0.32).timeout
+	_send_key(KEY_D, false)
+	await get_tree().create_timer(0.3).timeout
+	_send_key(KEY_W, false)
+	# Salto.
+	_send_key(KEY_SPACE, true)
+	await get_tree().create_timer(0.08).timeout
+	_send_key(KEY_SPACE, false)
+	await get_tree().create_timer(0.55).timeout
+	# Ataque (arremesso) para leitura do enquadramento.
+	var b = balls[0] if balls.size() > 0 else null
+	if b != null and is_instance_valid(b) and human != null:
+		b.reset_to_spawn()
+		b.capture(human)
+		human.has_ball = true
+		human.held_ball = b
+		if human._held_mesh:
+			human._held_mesh.visible = true
+		_lock_aim = true
+		aim_point = Vector3(-4.0, 0.0, 0.0)
+		human.aim_target = Vector3(-4.0, 1.0, 0.0)
+		human.request_throw()
+		await get_tree().create_timer(0.3).timeout
+		_lock_aim = false
+		human.has_ball = false
+		human.held_ball = null
+		if human._held_mesh:
+			human._held_mesh.visible = false
+	await get_tree().create_timer(0.5).timeout
+
+
 func _capture_camera_ab() -> void:
 	_autoplay = false
 	start_match()
@@ -2405,6 +2507,248 @@ func _camera_aim_probe(target_court: Vector3) -> Dictionary:
 	result["pixel_err"] = pixel_err
 	result["reticle_screen"] = reticle_screen
 	return result
+
+
+func _camera_audit() -> void:
+	_autoplay = false
+	start_match()
+	var requested_fps := _audit_requested_fps()
+	if requested_fps > 0:
+		DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED)
+		Engine.max_fps = requested_fps
+	for p in players:
+		if is_instance_valid(p) and p != human:
+			p.set_physics_process(false)
+			p.collision_layer = 0
+			p.collision_mask = 0
+	if human == null or not is_instance_valid(human):
+		get_tree().quit(1)
+		return
+	var target = inner_team[1][0] if inner_team[1].size() > 0 else null
+	if target == null:
+		get_tree().quit(1)
+		return
+	var profiles := ["ACTION", "TACTICAL", "CINEMATIC", "KINETIC", "TACTICAL+"]
+	for profile_name in profiles:
+		if camera_engine != null:
+			camera_engine.set_enabled(true)
+			camera_engine.set_profile(profile_name)
+		await _audit_camera_profile(profile_name, target)
+	if camera_engine != null:
+		camera_engine.set_enabled(false)
+	_cam_shake = 0.0
+	_baseline_noise_time = 0.0
+	_snap_camera_baseline()
+	await _audit_camera_profile("BASELINE", target)
+	get_tree().quit()
+
+
+func _audit_camera_profile(profile_name: String, target: Node) -> void:
+	_lock_aim = true
+	_capture_focus = null
+	_last_aim = Vector3.ZERO
+	_camera_event_last.clear()
+	human.global_position = Vector3(4.0, 0.03, 0.0)
+	human.velocity = Vector3.ZERO
+	if target is Node3D and is_instance_valid(target):
+		target.global_position = Vector3(-6.0, 0.03, 0.0)
+		target.velocity = Vector3.ZERO
+		target.catch_cd = 999.0
+		target.catch_timer = 0.0
+		target.set_physics_process(false)
+	var target_court := Vector3(-6.0, 0.0, 0.0)
+	aim_point = target_court
+	human.aim_target = target_court + Vector3(0.0, 1.0, 0.0)
+	if reticle:
+		reticle.visible = true
+		reticle.global_position = Vector3(target_court.x, 0.045, target_court.z)
+	if camera_engine != null and camera_engine.is_enabled():
+		camera_engine.snap()
+	else:
+		_snap_camera_baseline()
+	await get_tree().create_timer(0.3).timeout
+	var neutral := _camera_aim_probe(target_court)
+
+	# Impulso de shake medido a partir do estado neutro.
+	if camera_engine != null and camera_engine.is_enabled():
+		camera_engine.add_impulse("shake", 1.0)
+	else:
+		add_camera_shake(0.35)
+	var peak_visual := 0.0
+	var peak_pixel := 0.0
+	for _i in range(8):
+		await get_tree().create_timer(0.02).timeout
+		var sample := _camera_aim_probe(target_court)
+		peak_visual = maxf(peak_visual, float(sample.get("visual_err_m", 0.0)))
+		peak_pixel = maxf(peak_pixel, float(sample.get("pixel_err", 0.0)))
+	await get_tree().create_timer(0.15).timeout
+
+	_send_key(KEY_W, true)
+	for _i in range(36):
+		await get_tree().physics_frame
+	var run := _camera_aim_probe(target_court)
+	var run_m: Dictionary = {}
+	if camera_engine != null:
+		run_m = camera_engine.get_metrics()
+	_send_key(KEY_W, false)
+	await get_tree().create_timer(0.15).timeout
+
+	# Sprint limpo em linha lateral (n├úo cruza a linha central).
+	human.global_position = Vector3(4.0, 0.03, 0.0)
+	human.velocity = Vector3.ZERO
+	await get_tree().create_timer(0.1).timeout
+	human.debug_sprint = true
+	_send_key(KEY_D, true)
+	for _i in range(48):
+		await get_tree().physics_frame
+	var sprint_m: Dictionary = {}
+	if camera_engine != null:
+		sprint_m = camera_engine.get_metrics()
+	_send_key(KEY_D, false)
+	human.debug_sprint = false
+	await get_tree().create_timer(0.2).timeout
+	if target is Node3D and is_instance_valid(target):
+		target.global_position = Vector3(-6.0, 0.03, 0.0)
+	human.global_position = Vector3(4.0, 0.03, 0.0)
+	human.velocity = Vector3.ZERO
+	await get_tree().create_timer(0.15).timeout
+
+	# Deslocamento f├¡sico produzido pelo MESMO input (temporizado por rel├│gio).
+	human.global_position = Vector3(4.0, 0.03, 0.0)
+	human.velocity = Vector3.ZERO
+	await get_tree().create_timer(0.1).timeout
+	var start_pos: Vector3 = human.global_position
+	_send_key(KEY_W, true)
+	for _i in range(30):
+		await get_tree().physics_frame
+	_send_key(KEY_W, false)
+	await get_tree().physics_frame
+	var displacement := Vector2(
+		human.global_position.x - start_pos.x,
+		human.global_position.z - start_pos.z
+	).length()
+	_send_key(KEY_W, false)
+	await get_tree().create_timer(0.1).timeout
+
+	# Seguran├ºa: canto com parede atr├ís da c├ómera (volume do near plane).
+	human.set_physics_process(false)
+	var audit_wall := _audit_spawn_wall(Vector3(20.5, 3.0, 9.2), Vector3(2.0, 6.0, 2.0))
+	human.global_position = Vector3(17.8, 0.03, 8.7)
+	human.velocity = Vector3.ZERO
+	await get_tree().create_timer(0.15).timeout
+	if camera_engine != null and camera_engine.is_enabled():
+		camera_engine.snap()
+	else:
+		_snap_camera_baseline()
+	await get_tree().create_timer(0.25).timeout
+	var wall_m: Dictionary = {}
+	if camera_engine != null:
+		wall_m = camera_engine.get_metrics()
+	var wall_cam: Vector3 = camera.global_position if camera != null else Vector3.ZERO
+	var wall_human: Vector3 = human.global_position
+	if audit_wall != null and is_instance_valid(audit_wall):
+		audit_wall.queue_free()
+	human.set_physics_process(true)
+	human.global_position = Vector3(4.0, 0.03, 0.0)
+	human.velocity = Vector3.ZERO
+	await get_tree().create_timer(0.1).timeout
+
+	# Dire├º├úo resultante do lan├ºamento em rela├º├úo ├á mira mec├ónica.
+	var throw_deg := -1.0
+	var b = balls[0] if balls.size() > 0 else null
+	if b != null and is_instance_valid(b):
+		b.reset_to_spawn()
+		b.capture(human)
+		human.has_ball = true
+		human.held_ball = b
+		if human._held_mesh:
+			human._held_mesh.visible = true
+		human.request_throw()
+		await get_tree().create_timer(0.25).timeout
+		if is_instance_valid(b) and b.linear_velocity.length() > 1.0:
+			var v := Vector3(b.linear_velocity.x, 0.0, b.linear_velocity.z)
+			var want := Vector3(aim_point.x - b.global_position.x, 0.0, aim_point.z - b.global_position.z)
+			if v.length() > 0.1 and want.length() > 0.1:
+				throw_deg = rad_to_deg(acos(clampf(v.normalized().dot(want.normalized()), -1.0, 1.0)))
+		human.has_ball = false
+		human.held_ball = null
+		if human._held_mesh:
+			human._held_mesh.visible = false
+
+	# Amea├ºa real: bola inimiga voando na dire├º├úo do foco.
+	var threat_m: Dictionary = {}
+	var tb = balls[0] if balls.size() > 0 else null
+	if tb != null and is_instance_valid(tb) and target is Node3D and is_instance_valid(target):
+		tb.reset_to_spawn()
+		tb.launch(Vector3(4.0, 1.0, -8.0), Vector3(0.0, 0.0, 9.0), target, 1, 20.0)
+		await get_tree().create_timer(0.1).timeout
+		if camera_engine != null:
+			threat_m = camera_engine.get_metrics()
+		tb.consume()
+		await get_tree().create_timer(0.05).timeout
+
+	var m: Dictionary = {}
+	if camera_engine != null:
+		m = camera_engine.get_metrics()
+	var vp := get_viewport().get_visible_rect().size
+	var row := {
+		"profile": profile_name,
+		"fps": Engine.get_frames_per_second(),
+		"requested_fps": _audit_requested_fps(),
+		"physics_tps": Engine.physics_ticks_per_second,
+		"viewport": [vp.x, vp.y],
+		"aspect": snappedf(vp.x / maxf(vp.y, 1.0), 0.001),
+		"mechanical_err_m": snappedf(float(neutral.get("mechanical_err_m", -1.0)), 0.001),
+		"visual_err_m": snappedf(float(neutral.get("visual_err_m", -1.0)), 0.001),
+		"pixel_err": snappedf(float(neutral.get("pixel_err", -1.0)), 0.1),
+		"run_visual_err_m": snappedf(float(run.get("visual_err_m", -1.0)), 0.001),
+		"run_pixel_err": snappedf(float(run.get("pixel_err", -1.0)), 0.1),
+		"run_speed": snappedf(float(run_m.get("speed", 0.0)), 0.01),
+		"sprint_fov": snappedf(float(sprint_m.get("fov", 0.0)), 0.01),
+		"sprint_speed": snappedf(float(sprint_m.get("speed", 0.0)), 0.01),
+		"peak_visual_m": snappedf(peak_visual, 0.001),
+		"peak_pixel": snappedf(peak_pixel, 0.1),
+		"displacement_m": snappedf(displacement, 0.001),
+		"throw_deg": snappedf(throw_deg, 0.01),
+		"speed": snappedf(float(m.get("speed", 0.0)), 0.01),
+		"fov": snappedf(float(m.get("fov", 0.0)), 0.01),
+		"collision": bool(m.get("collision", false)),
+		"final_correction": snappedf(float(m.get("final_correction", 0.0)), 0.001),
+		"threats": int(m.get("threat_count", 0)),
+		"threat_count": int(threat_m.get("threat_count", 0)),
+		"threat_kind": str(threat_m.get("threat_kind", "")),
+		"threat_risk": snappedf(float(threat_m.get("threat_risk", 0.0)), 0.001),
+		"threat_ttc": snappedf(float(threat_m.get("threat_ttc", 999.0)), 0.01),
+		"wall_collision": bool(wall_m.get("collision", false)),
+		"wall_final_blocked": bool(wall_m.get("final_blocked", false)),
+		"wall_final_correction": snappedf(float(wall_m.get("final_correction", 0.0)), 0.001),
+		"wall_cam": [snappedf(wall_cam.x, 0.01), snappedf(wall_cam.y, 0.01), snappedf(wall_cam.z, 0.01)],
+		"wall_human": [snappedf(wall_human.x, 0.01), snappedf(wall_human.y, 0.01), snappedf(wall_human.z, 0.01)],
+	}
+	print("CAMERA_AUDIT " + JSON.stringify(row))
+	_lock_aim = false
+
+
+func _audit_spawn_wall(pos: Vector3, size: Vector3) -> StaticBody3D:
+	var body := StaticBody3D.new()
+	body.name = "CameraAuditWall"
+	body.collision_layer = 1
+	body.collision_mask = 0
+	var cs := CollisionShape3D.new()
+	var box := BoxShape3D.new()
+	box.size = size
+	cs.shape = box
+	body.add_child(cs)
+	add_child(body)
+	body.global_position = pos
+	return body
+
+
+func _audit_requested_fps() -> int:
+	for arg in OS.get_cmdline_user_args():
+		if arg.begins_with("--audit-fps="):
+			return int(arg.trim_prefix("--audit-fps="))
+	return Engine.physics_ticks_per_second
 
 
 func _test_camera() -> void:
