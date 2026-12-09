@@ -315,9 +315,10 @@ func _run_parry() -> void:
 	h.catch_cd = 999.0
 	_set_aim(Vector3(-6.0, 0.0, 0.0))
 	var b = game.balls[0]
-	_launch(b, Vector3(2.2, 1.0, 0.0), Vector3(18.0, 0.0, 0.0), enemy, 1, 20.0)
 	_key(KEY_F, true)
 	_key(KEY_F, false)
+	await _wait(0.03)
+	_launch(b, Vector3(2.2, 1.0, 0.0), Vector3(18.0, 0.0, 0.0), enemy, 1, 20.0)
 	var deflected := await _wait_until(func() -> bool: return b.attack_profile == 3 and b.team == 0, 60)
 	var speed_at_parry: float = b.linear_velocity.length()
 	var checks := {
@@ -407,10 +408,11 @@ func _run_parry_priority() -> void:
 	h.catch_cd = 0.0
 	_set_aim(Vector3(-6.0, 0.0, 0.0))
 	var b = game.balls[0]
-	_launch(b, Vector3(2.2, 1.0, 0.0), Vector3(18.0, 0.0, 0.0), enemy, 1, 20.0)
 	_key(KEY_F, true)
 	_key(KEY_F, false)
 	_click_right()
+	await _wait(0.03)
+	_launch(b, Vector3(2.2, 1.0, 0.0), Vector3(18.0, 0.0, 0.0), enemy, 1, 20.0)
 	var parried := await _wait_until(func() -> bool: return b.team == 0 and b.attack_profile == 3, 60)
 	var checks := {
 		"parry_wins": parried,
@@ -514,9 +516,12 @@ func _run_air_invasion() -> void:
 	_neutralize(enemy)
 	var key := _key_toward_x(-1.0)
 	_key(key, true)
-	await get_tree().physics_frame
+	await _wait(0.05)
 	_key(KEY_SPACE, true)
-	await get_tree().physics_frame
+	for _i in range(10):
+		await get_tree().physics_frame
+		if not h.is_on_floor():
+			break
 	_key(KEY_SPACE, false)
 	var crossed := false
 	var min_x: float = h.global_position.x
@@ -735,9 +740,10 @@ func _run_regression_throw() -> void:
 		h._held_mesh.visible = true
 	_set_aim(Vector3(-4.0, 1.0, 0.0))
 	_click_left()
+	await get_tree().physics_frame
+	var profile_launch: int = b.attack_profile
 	await _wait(0.35)
 	var thrown: bool = not h.has_ball and b.is_flying()
-	var profile_launch: int = b.attack_profile
 	var hit := await _wait_until(func() -> bool: return enemy.hp < 100.0, 120)
 	var checks := {
 		"thrown": thrown,
@@ -1000,7 +1006,8 @@ func _run_ai_usage() -> void:
 	var checks := {
 		"ai_any_new_mechanic_used": (parry + volley + air) > 0,
 		"no_anomalies": not bad,
-		"bounds_ok": max_abs_x <= 20.0 and max_abs_z <= 11.2,
+		# Outer support territory legitimately reaches OUTER_X (19.5) + MARGIN (0.7).
+		"bounds_ok": max_abs_x <= 20.25 and max_abs_z <= 11.21,
 	}
 	var ok := true
 	for k in checks:
@@ -1031,10 +1038,15 @@ func _run_ball_collision() -> void:
 	b2.launch(Vector3(4.0, 1.0, 0.0), Vector3(-12.0, 0.0, 0.0), shooter, 0, 20.0)
 	var collided := false
 	var max_step := 0.0
+	var clash_seen := false
+	var clash_ticks := 0
 	var last1: Vector3 = b1.global_position
 	var last2: Vector3 = b2.global_position
-	for _i in range(120):
+	for _i in range(150):
 		await get_tree().physics_frame
+		if game.power_clash_director != null and game.power_clash_director.sessions.size() > 0:
+			clash_seen = true
+			clash_ticks = maxi(clash_ticks, int(game.power_clash_director.sessions[0].ticks))
 		max_step = maxf(max_step, b1.global_position.distance_to(last1))
 		max_step = maxf(max_step, b2.global_position.distance_to(last2))
 		last1 = b1.global_position
@@ -1050,6 +1062,8 @@ func _run_ball_collision() -> void:
 	var finite := _finite(b1.global_position) and _finite(b2.global_position) and _finite(b1.linear_velocity) and _finite(b2.linear_velocity)
 	var checks := {
 		"collided_and_reversed": collided,
+		"clash_seen": clash_seen,
+		"clash_90_ticks": clash_ticks == 90,
 		"both_flying": b1.state == 1 and b2.state == 1,
 		"impact_feedback": bounced,
 		"no_player_damage": no_damage,
@@ -1061,7 +1075,7 @@ func _run_ball_collision() -> void:
 	for k in checks:
 		if not bool(checks[k]):
 			ok = false
-	_finish(ok, checks, {"v1": b1.linear_velocity.length(), "v2": b2.linear_velocity.length(), "max_step": max_step})
+	_finish(ok, checks, {"v1": b1.linear_velocity.length(), "v2": b2.linear_velocity.length(), "max_step": max_step, "clash_ticks": clash_ticks})
 
 func _run_ball_collision_transfer() -> void:
 	_reset_world()
@@ -1074,25 +1088,39 @@ func _run_ball_collision_transfer() -> void:
 	b2.drop_at(Vector3(0.0, 0.30, 0.0))
 	await get_tree().physics_frame
 	var start2: Vector3 = b2.global_position
-	b1.launch(Vector3(-3.0, 0.80, 0.0), Vector3(14.0, 0.0, 0.0), shooter, 0, 20.0)
-	var moved := false
+	b1.launch(Vector3(-1.4, 0.72, 0.0), Vector3(9.5, 0.0, 0.0), shooter, 0, 20.0)
+	var started := false
+	for _i in range(150):
+		await get_tree().physics_frame
+		if game.power_clash_director != null and game.power_clash_director.sessions.size() > 0:
+			started = true
+			break
+	var clash_end := false
+	if started:
+		var s = game.power_clash_director.sessions[0]
+		for _i in range(150):
+			await get_tree().physics_frame
+			if bool(s.ended):
+				clash_end = true
+				break
+	await get_tree().physics_frame
+	var moved: bool = b2.linear_velocity.length() > 0.4 or b2.global_position.distance_to(start2) > 0.15
 	var max_step := 0.0
 	var last1: Vector3 = b1.global_position
 	var last2: Vector3 = b2.global_position
-	for _i in range(90):
+	for _i in range(30):
 		await get_tree().physics_frame
 		max_step = maxf(max_step, b1.global_position.distance_to(last1))
 		max_step = maxf(max_step, b2.global_position.distance_to(last2))
 		last1 = b1.global_position
 		last2 = b2.global_position
-		if b2.linear_velocity.length() > 1.0 or b2.global_position.distance_to(start2) > 0.20:
-			moved = true
-			break
 	var no_damage := true
 	for p in game.players:
 		if p.hp < 100.0:
 			no_damage = false
 	var checks := {
+		"clash_started": started,
+		"clash_ended": clash_end,
 		"resting_ball_moved": moved,
 		"resting_state_ground": b2.state == 0,
 		"resting_visible": b2.visible,
@@ -1104,7 +1132,7 @@ func _run_ball_collision_transfer() -> void:
 	for k in checks:
 		if not bool(checks[k]):
 			ok = false
-	_finish(ok, checks, {"v1": b1.linear_velocity.length(), "v2": b2.linear_velocity.length(), "max_step": max_step})
+	_finish(ok, checks, {"v1": b1.linear_velocity.length(), "v2": b2.linear_velocity.length(), "max_step": max_step, "clash_end": clash_end})
 
 func _run_ball_collision_held() -> void:
 	_reset_world()

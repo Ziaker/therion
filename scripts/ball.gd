@@ -754,6 +754,8 @@ func consume() -> void:
 func can_pickup() -> bool:
 	if _clash_active or _clash_pending:
 		return false
+	if not is_inside_tree():
+		return false
 	return state == BallState.GROUND and pickable and visible and global_position.y < 1.4
 
 func can_volley_by(player: Node) -> bool:
@@ -1532,7 +1534,12 @@ func _clear_fx() -> void:
 		_fx.clear_all()
 
 func _exit_tree() -> void:
-	_end_clash_for_operation("removed")
+	if _clash_active or _clash_pending:
+		var d = _clash_director()
+		if d != null and game != null and is_instance_valid(game) and game.is_inside_tree() and not game.is_queued_for_deletion():
+			d.call("end_for_ball", self, "removed")
+		else:
+			clash_hold_end(Vector3.ZERO, Vector3.ZERO, false)
 	for n in _transient_rings:
 		if is_instance_valid(n):
 			n.queue_free()

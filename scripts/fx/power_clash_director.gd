@@ -23,6 +23,7 @@ const COOLDOWN := 0.35
 const NORMAL_LIFE := 0.22
 
 var game: Node = null
+var verbose := false
 var sessions: Array = []
 var provisionals: Array = []
 var normal_fx: Array = []
@@ -74,12 +75,30 @@ func _physics_process(delta: float) -> void:
 
 func _process(_delta: float) -> void:
 	# Presentation can refresh at render rate; authority stays in physics.
+	# Interpolation only smooths the same mechanical time between ticks.
+	var dt := 1.0 / float(maxi(Engine.physics_ticks_per_second, 1))
+	var frac := clampf(Engine.get_physics_interpolation_fraction(), 0.0, 1.0)
 	for s in sessions:
 		if not is_instance_valid(s):
 			continue
 		var r = s.renderer
 		if r != null and is_instance_valid(r):
-			r.call("set_phase", int(s.phase), float(s.phase_time), String(s.end_reason))
+			var vt: float
+			if int(s.phase) == 1:
+				vt = minf(float(s.time) + frac * dt, 1.5)
+			elif int(s.phase) == 2:
+				vt = minf(float(s.phase_time) + frac * dt, 0.36)
+			elif int(s.phase) == 3:
+				vt = minf(float(s.phase_time) + frac * dt, 0.22)
+			else:
+				vt = float(s.phase_time)
+			r.call("set_phase", int(s.phase), vt, String(s.end_reason))
+	for e in normal_fx:
+		var r2 = e["renderer"]
+		if r2 == null or not is_instance_valid(r2):
+			continue
+		var t: float = minf(float(e["time"]) + frac * dt, NORMAL_LIFE)
+		r2.call("set_phase", 3, t, "triple_impact" if int(e["count"]) == 3 else "normal")
 
 
 # ---------------------------------------------------------------------------
@@ -206,6 +225,10 @@ func _create_session(p: Dictionary) -> void:
 	last_clash_started = Engine.get_physics_frames()
 	a.call("clash_promote", s)
 	b.call("clash_promote", s)
+	if verbose:
+		print("CLASH_START id=%d frame=%d a=%s b=%s contact=%s rel=%.2f" % [
+			s.id, Engine.get_physics_frames(), String(a.name), String(b.name),
+			str(p["contact"]), float(p["relative"])])
 	if game != null and game.get("hud_events") != null:
 		var bus = game.get("hud_events")
 		if bus != null and bus.has_method("clash_started"):
@@ -237,6 +260,10 @@ func _release_provisional_normal(p: Dictionary, count: int) -> void:
 func _break_session(s, owner_ball: Node, third_ball: Node) -> void:
 	if s == null or s.ended:
 		return
+	if verbose:
+		print("CLASH_BREAK id=%d frame=%d owner=%s third=%s time=%.3f" % [
+			s.id, Engine.get_physics_frames(), String(owner_ball.name),
+			String(third_ball.name), float(s.time)])
 	s.end("clash_break", "normal")
 	if third_ball != null and is_instance_valid(third_ball):
 		third_ball.set("_clash_cooldown", COOLDOWN)
@@ -293,16 +320,21 @@ func end_for_ball(ball: Node, reason: String) -> void:
 	var s = _session_for(ball)
 	if s != null:
 		s.end(reason, "none")
+		s.dispose()
 		sessions.erase(s)
 
 
 func end_all(reason: String) -> void:
+	if verbose:
+		print("CLASH_END_ALL reason=%s sessions=%d provisionals=%d normal=%d" % [
+			reason, sessions.size(), provisionals.size(), normal_fx.size()])
 	for p in provisionals.duplicate():
 		p["a"].call("clash_provisional_abort", true)
 		p["b"].call("clash_provisional_abort", true)
 	provisionals.clear()
 	for s in sessions.duplicate():
 		s.end(reason, "none")
+		s.dispose()
 	sessions.clear()
 	for e in normal_fx.duplicate():
 		var r = e["renderer"]

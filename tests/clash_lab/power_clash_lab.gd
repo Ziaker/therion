@@ -28,6 +28,8 @@ var speed := 1.0
 var comic := true
 var dynamic_camera := true
 var capture_mode := false
+var once := false
+var hide_ui := false
 var capture_times: Array[float] = []
 var capture_dir := ""
 var window_size := Vector2i(1600, 900)
@@ -49,6 +51,8 @@ func _ready() -> void:
 	_build_camera()
 	_build_layers()
 	_build_ui()
+	if hide_ui:
+		ui.visible = false
 	_apply_case(case_id, 0.0)
 	if capture_mode:
 		ui.visible = false
@@ -82,6 +86,10 @@ func _parse_args() -> void:
 			comic = false
 		elif a == "--fixed-camera":
 			dynamic_camera = false
+		elif a == "--once":
+			once = true
+		elif a == "--hide-ui":
+			hide_ui = true
 	if case_id not in ["duel", "triple", "interrupt"]:
 		case_id = "duel"
 
@@ -250,12 +258,15 @@ func _process(delta: float) -> void:
 	elapsed += delta * speed
 	var limit := _duration()
 	if elapsed >= limit:
-		if looping:
+		if looping and not once:
 			elapsed = fposmod(elapsed, limit)
 		else:
 			elapsed = limit
 			playing = false
 			pause_button.text = "PLAY"
+			if once:
+				get_tree().quit()
+				return
 	_update_visual()
 
 

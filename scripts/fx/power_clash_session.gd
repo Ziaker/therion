@@ -31,6 +31,7 @@ var comic := true
 var camera: Camera3D = null
 
 var time := 0.0
+var ticks := 0
 var phase := 0 # 0 none, 1 sustain, 2 release, 3 normal
 var phase_time := 0.0
 var end_reason := ""
@@ -115,6 +116,7 @@ func tick(delta: float) -> void:
 		return
 	if not ended:
 		time += delta
+		ticks += 1
 		if ball_a != null and is_instance_valid(ball_a):
 			ball_a.set("_clash_visual_time", time)
 			ball_a.set("_clash_timer", maxf(0.0, SUSTAIN - time))
@@ -191,6 +193,9 @@ func _finish_visual() -> void:
 	phase = 0
 	if renderer != null and is_instance_valid(renderer):
 		renderer.call("clear_visual")
+		var parent := renderer.get_parent()
+		if parent != null:
+			parent.remove_child(renderer)
 		renderer.queue_free()
 	renderer = null
 
@@ -225,11 +230,16 @@ func is_finished() -> bool:
 	return visual_done
 
 
+func dispose() -> void:
+	_finish_visual()
+
+
 func debug_state() -> Dictionary:
 	return {
 		"id": id,
 		"match_id": match_id,
 		"time": time,
+		"ticks": ticks,
 		"phase": phase,
 		"ended": ended,
 		"visual_done": visual_done,
