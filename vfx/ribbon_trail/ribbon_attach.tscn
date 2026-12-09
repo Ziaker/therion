@@ -1,0 +1,58 @@
+[gd_scene load_steps=4 format=3]
+
+[ext_resource type="Script" path="res://vfx/ribbon_trail/ribbon_attach.gd" id="1_attach"]
+[ext_resource type="Script" path="res://vfx/ribbon_trail/ribbon_trail.gd" id="2_trail"]
+[ext_resource type="Script" path="res://vfx/ribbon_trail/ribbon_smoke.gd" id="3_smoke"]
+
+[node name="RibbonTrail" type="Node3D"]
+script = ExtResource("1_attach")
+
+[node name="Trail" type="MeshInstance3D" parent="."]
+script = ExtResource("2_trail")
+lifetime = 0.48
+sample_distance = 0.05
+base_width = 0.84
+spike_height = 0.68
+max_points = 140
+camera_facing = false
+card_width = 0.30
+ground_y = 0.04
+head_offset = 0.26
+wing_lean = 0.45
+center_fin = true
+
+[node name="RunDust" type="GPUParticles3D" parent="."]
+script = ExtResource("3_smoke")
+mode = 0
+is_trail = true
+start_emitting = false
+puff_amount = 44
+puff_lifetime = 0.52
+puff_scale_min = 0.28
+puff_scale_max = 0.56
+puff_alpha = 0.44
+puff_spread = 36.0
+
+[node name="DustGrains" type="GPUParticles3D" parent="."]
+script = ExtResource("3_smoke")
+mode = 2
+is_trail = true
+start_emitting = false
+puff_amount = 28
+puff_lifetime = 0.36
+puff_scale_min = 0.04
+puff_scale_max = 0.08
+puff_alpha = 0.65
+puff_spread = 38.0
+
+[node name="BurstDust" type="GPUParticles3D" parent="."]
+script = ExtResource("3_smoke")
+mode = 1
+is_trail = true
+start_emitting = false
+puff_amount = 18
+puff_lifetime = 0.48
+puff_scale_min = 0.36
+puff_scale_max = 0.68
+puff_alpha = 0.52
+puff_spread = 68.0

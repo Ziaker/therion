@@ -1,0 +1,108 @@
+[gd_scene load_steps=12 format=3]
+
+[ext_resource type="Script" path="res://vfx/ribbon_trail/path_mover.gd" id="1_path"]
+[ext_resource type="Script" path="res://vfx/ribbon_trail/ribbon_trail.gd" id="2_trail"]
+[ext_resource type="Script" path="res://vfx/ribbon_trail/ribbon_smoke.gd" id="3_smoke"]
+[ext_resource type="Shader" path="res://vfx/ribbon_trail/floor_sheen.gdshader" id="4_floor"]
+[ext_resource type="Shader" path="res://vfx/shaders/backdrop.gdshader" id="5_back"]
+[ext_resource type="Script" path="res://vfx/ribbon_trail/ribbon_camera.gd" id="6_cam"]
+
+[sub_resource type="Environment" id="Environment_ribbon"]
+background_mode = 1
+background_color = Color(0.008, 0.009, 0.011, 1)
+ambient_light_source = 2
+ambient_light_color = Color(0.50, 0.50, 0.50, 1)
+ambient_light_energy = 0.6
+tonemap_mode = 2
+tonemap_exposure = 1.05
+glow_enabled = true
+glow_intensity = 0.45
+glow_strength = 1.0
+glow_bloom = 0.04
+glow_hdr_threshold = 0.87
+fog_enabled = true
+fog_light_color = Color(0.040, 0.042, 0.046, 1)
+fog_density = 0.006
+
+[sub_resource type="ShaderMaterial" id="ShaderMaterial_floor"]
+shader = ExtResource("4_floor")
+shader_parameter/base_color = Color(0.012, 0.013, 0.015, 1)
+shader_parameter/sheen_color = Color(0.035, 0.037, 0.040, 1)
+
+[sub_resource type="PlaneMesh" id="PlaneMesh_floor"]
+material = SubResource("ShaderMaterial_floor")
+size = Vector2(70, 55)
+
+[sub_resource type="ShaderMaterial" id="ShaderMaterial_back"]
+shader = ExtResource("5_back")
+shader_parameter/top_color = Color(0.008, 0.009, 0.011, 1)
+shader_parameter/bottom_color = Color(0.028, 0.030, 0.034, 1)
+
+[sub_resource type="QuadMesh" id="QuadMesh_back"]
+material = SubResource("ShaderMaterial_back")
+size = Vector2(150, 70)
+
+[node name="RibbonDemo" type="Node3D"]
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="."]
+environment = SubResource("Environment_ribbon")
+
+[node name="Camera3D" type="Camera3D" parent="."]
+position = Vector3(6.5, 2.2, 10.5)
+rotation_degrees = Vector3(-6.0, 31.8, 0)
+fov = 54.0
+near = 0.05
+far = 200.0
+current = true
+script = ExtResource("6_cam")
+
+[node name="Floor" type="MeshInstance3D" parent="."]
+mesh = SubResource("PlaneMesh_floor")
+
+[node name="Backdrop" type="MeshInstance3D" parent="."]
+position = Vector3(0, 16, -28)
+mesh = SubResource("QuadMesh_back")
+
+[node name="Emitter" type="Node3D" parent="."]
+position = Vector3(-10, 0, 4)
+script = ExtResource("1_path")
+
+[node name="Trail" type="MeshInstance3D" parent="Emitter"]
+script = ExtResource("2_trail")
+lifetime = 1.4
+base_width = 0.72
+spike_height = 1.35
+wing_lean = 0.45
+center_fin = true
+
+[node name="Smoke" type="GPUParticles3D" parent="Emitter"]
+position = Vector3(-0.35, 0.14, 0)
+rotation_degrees = Vector3(0, -90, 0)
+script = ExtResource("3_smoke")
+mode = 0
+is_trail = true
+start_emitting = true
+puff_amount = 40
+puff_lifetime = 0.55
+puff_scale_min = 0.65
+puff_scale_max = 1.35
+puff_alpha = 0.42
+puff_spread = 42.0
+light_tint = Color(0.95, 0.95, 0.96, 1)
+shadow_tint = Color(0.68, 0.70, 0.74, 1)
+
+[node name="SmokeBig" type="GPUParticles3D" parent="Emitter"]
+position = Vector3(-0.55, 0.12, 0.12)
+rotation_degrees = Vector3(0, -90, 0)
+script = ExtResource("3_smoke")
+mode = 0
+is_trail = true
+start_emitting = true
+puff_amount = 18
+puff_lifetime = 0.75
+puff_scale_min = 1.15
+puff_scale_max = 2.05
+puff_alpha = 0.22
+puff_spread = 32.0
+light_tint = Color(0.92, 0.92, 0.94, 1)
+shadow_tint = Color(0.62, 0.64, 0.68, 1)

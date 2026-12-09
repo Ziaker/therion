@@ -1,0 +1,83 @@
+[gd_resource type="Resource" script_class="HudThemeProfile" load_steps=3 format=3]
+
+[ext_resource type="Script" path="res://hud/core/hud_theme_profile.gd" id="1_script"]
+[ext_resource type="PackedScene" path="res://hud/themes/panel_break/panel_break.tscn" id="2_scene"]
+
+[resource]
+script = ExtResource("1_script")
+id = &"panel"
+display_name = "Panel Break"
+view_scene = ExtResource("2_scene")
+palette = {
+"ink": Color(0.070588, 0.090196, 0.098039, 1),
+"paper": Color(0.972549, 0.937255, 0.854902, 1),
+"ally": Color(0.384314, 0.768627, 0.709804, 1),
+"enemy": Color(0.937255, 0.603922, 0.470588, 1),
+"accent": Color(1, 0.878431, 0.4, 1),
+"unit_bg": Color(0.886275, 0.862745, 0.788235, 1),
+"hp_bg": Color(0.207843, 0.235294, 0.223529, 1),
+"low": Color(0.980392, 0.360784, 0.32549, 1),
+"shadow": Color(0.070588, 0.090196, 0.098039, 1),
+"dot": Color(0.090196, 0.129412, 0.12549, 0.094118),
+"pip_off": Color(0.27451, 0.286275, 0.278431, 1),
+"urgent": Color(1, 0.419608, 0.329412, 1),
+"keys_bg": Color(0.078431, 0.109804, 0.121569, 0.901961),
+"keys_border": Color(0.831373, 0.847059, 0.796078, 0.333333),
+"keys_text": Color(1, 0.972549, 0.913725, 1),
+"key_cap": Color(0.909804, 0.901961, 0.85098, 1),
+"key_text": Color(0.062745, 0.090196, 0.086275, 1),
+"balloon": Color(0.972549, 0.929412, 0.858824, 1),
+"balloon_shadow": Color(0.964706, 0.701961, 0.301961, 1),
+"event_small": Color(0.098039, 0.105882, 0.094118, 1)
+}
+fonts = {
+"display": PackedStringArray("Arial Black", "Arial", "Noto Sans Display", "DejaVu Sans"),
+"display_weight": 900,
+"mono": PackedStringArray("Consolas", "Courier New", "DejaVu Sans Mono", "Liberation Mono"),
+"mono_weight": 400,
+"mono_bold_weight": 700
+}
+layout = {
+"team_width": 570.0,
+"team_height": 135.47,
+"team_top": 25.0,
+"team_side": 27.0,
+"team_border": 4.0,
+"team_skew_deg": 4.0,
+"teamhead_height": 34.63,
+"unit_width": 173.33,
+"unit_height": 65.6,
+"unit_gap": 6.0,
+"avatar_size": Vector2(49, 52),
+"clock_size": Vector2(184.02, 108.82),
+"clock_top": 17.0,
+"clock_rotation_deg": -3.0,
+"status_left": 28.0,
+"status_bottom": 25.0,
+"status_height": 119.29,
+"portrait_size": Vector2(98, 105),
+"status_main_size": Vector2(290, 119.29),
+"action_right": 28.0,
+"action_bottom": 27.0,
+"action_height": 100.13,
+"notice_bottom": 58.0,
+"keys_bottom": 14.0
+}
+animation = {
+"hp_duration": 0.3,
+"hp_ease": [0.25, 0.1, 0.25, 1.0],
+"announce_duration": 1.3,
+"announce_fade": 0.12,
+"pulse_period": 1.0,
+"pulse_low": 0.75
+}
+portraits = {
+"source": "html-face-icon",
+"reference": "Dodgeball_HUD_Atelier.html",
+"raster_size": 320,
+"count": 6
+}
+resources = {
+"portrait_dir": "res://hud/assets/portraits",
+"contract": "HUD V2"
+}

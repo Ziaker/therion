@@ -1,0 +1,49 @@
+# Godot 4 import/cache
+.godot/
+
+# Documentation and reports
+*.md
+*.html
+*.txt
+*.log
+*.diff
+*.err
+
+# Archives
+*.zip
+
+# Video and animated media
+*.mp4
+*.webm
+*.avi
+*.mov
+*.mkv
+*.gif
+
+# Screenshots and capture evidence
+captures/
+prototypes/dodge_v1_qa/
+prototypes/dodge_v2_qa/
+prototypes/dodge_v3_qa/
+*.png
+*.png.import
+*.jpg
+*.jpeg
+*.webp
+!hud/assets/portraits/*.png
+!hud/assets/portraits/*.png.import
+
+# Character / unit 3D models
+assets/monsters/
+assets/monsters_dq/
+assets/dqxi_units/
+assets/tact_units/
+*.blend
+*.blend1
+*.fbx
+*.dae
+*.obj
+*.mtl
+
+# Local packaging folder
+ZIpes/

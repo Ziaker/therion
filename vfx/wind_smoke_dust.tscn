@@ -1,0 +1,395 @@
+[gd_scene load_steps=47 format=3]
+
+[ext_resource type="Script" path="res://vfx/scripts/vfx_stage.gd" id="1_stage"]
+[ext_resource type="Shader" path="res://vfx/shaders/backdrop.gdshader" id="2_backdrop"]
+[ext_resource type="Shader" path="res://vfx/shaders/stage_floor.gdshader" id="3_floor"]
+[ext_resource type="Shader" path="res://vfx/shaders/wind_arcs.gdshader" id="4_wind_arcs"]
+[ext_resource type="Shader" path="res://vfx/shaders/wind_cloth.gdshader" id="6_cloth"]
+[ext_resource type="Shader" path="res://vfx/shaders/dust_puff.gdshader" id="8_dust"]
+[ext_resource type="Shader" path="res://vfx/shaders/soft_disc.gdshader" id="9_disc"]
+[ext_resource type="Shader" path="res://vfx/shaders/dust_ring.gdshader" id="10_ring"]
+
+[sub_resource type="Environment" id="Environment_stage"]
+background_mode = 1
+background_color = Color(0.012, 0.02, 0.03, 1)
+ambient_light_source = 2
+ambient_light_color = Color(0.45, 0.55, 0.7, 1)
+ambient_light_energy = 0.6
+tonemap_mode = 2
+tonemap_exposure = 1.05
+glow_enabled = true
+glow_intensity = 0.4
+glow_strength = 1.0
+glow_bloom = 0.02
+glow_hdr_threshold = 0.92
+fog_enabled = true
+fog_light_color = Color(0.045, 0.065, 0.095, 1)
+fog_density = 0.012
+
+[sub_resource type="ShaderMaterial" id="ShaderMaterial_backdrop"]
+shader = ExtResource("2_backdrop")
+shader_parameter/top_color = Color(0.012, 0.02, 0.03, 1)
+shader_parameter/bottom_color = Color(0.05, 0.075, 0.1, 1)
+
+[sub_resource type="QuadMesh" id="QuadMesh_backdrop"]
+material = SubResource("ShaderMaterial_backdrop")
+size = Vector2(90, 40)
+
+[sub_resource type="ShaderMaterial" id="ShaderMaterial_floor"]
+shader = ExtResource("3_floor")
+shader_parameter/base_color = Color(0.028, 0.045, 0.062, 1)
+shader_parameter/line_color = Color(0.085, 0.12, 0.15, 1)
+shader_parameter/grid_scale = 22.0
+shader_parameter/line_width = 0.012
+
+[sub_resource type="PlaneMesh" id="PlaneMesh_floor"]
+material = SubResource("ShaderMaterial_floor")
+size = Vector2(50, 44)
+
+[sub_resource type="ShaderMaterial" id="ShaderMaterial_wind_a"]
+shader = ExtResource("4_wind_arcs")
+shader_parameter/arc_color = Color(0.94, 0.97, 1, 0.5)
+shader_parameter/flow_speed = 0.18
+shader_parameter/phase = 0.0
+shader_parameter/density = 1.0
+
+[sub_resource type="ShaderMaterial" id="ShaderMaterial_wind_b"]
+shader = ExtResource("4_wind_arcs")
+shader_parameter/arc_color = Color(0.9, 0.95, 1, 0.38)
+shader_parameter/flow_speed = 0.14
+shader_parameter/phase = 0.37
+shader_parameter/density = 0.85
+
+[sub_resource type="ShaderMaterial" id="ShaderMaterial_wind_c"]
+shader = ExtResource("4_wind_arcs")
+shader_parameter/arc_color = Color(0.88, 0.93, 1, 0.3)
+shader_parameter/flow_speed = 0.11
+shader_parameter/phase = 0.71
+shader_parameter/density = 0.75
+
+[sub_resource type="QuadMesh" id="PlaneMesh_wind_a"]
+material = SubResource("ShaderMaterial_wind_a")
+size = Vector2(16, 9)
+
+[sub_resource type="QuadMesh" id="PlaneMesh_wind_b"]
+material = SubResource("ShaderMaterial_wind_b")
+size = Vector2(13, 8.4)
+
+[sub_resource type="QuadMesh" id="PlaneMesh_wind_c"]
+material = SubResource("ShaderMaterial_wind_c")
+size = Vector2(11, 7.6)
+
+[sub_resource type="ShaderMaterial" id="ShaderMaterial_cloth"]
+shader = ExtResource("6_cloth")
+shader_parameter/cloth_color = Color(0.97, 0.98, 0.95, 1)
+shader_parameter/wind_strength = 1.0
+shader_parameter/wind_speed = 2.4
+
+[sub_resource type="PlaneMesh" id="PlaneMesh_flag"]
+material = SubResource("ShaderMaterial_cloth")
+size = Vector2(2.2, 1.1)
+subdivide_width = 36
+subdivide_depth = 12
+
+[sub_resource type="StandardMaterial3D" id="StandardMaterial3D_pole"]
+albedo_color = Color(0.32, 0.36, 0.4, 1)
+metallic = 0.2
+roughness = 0.5
+
+[sub_resource type="CylinderMesh" id="CylinderMesh_pole"]
+material = SubResource("StandardMaterial3D_pole")
+top_radius = 0.045
+bottom_radius = 0.05
+height = 3.6
+radial_segments = 12
+
+[sub_resource type="CylinderMesh" id="CylinderMesh_base"]
+material = SubResource("StandardMaterial3D_pole")
+top_radius = 0.22
+bottom_radius = 0.24
+height = 0.08
+radial_segments = 24
+
+[sub_resource type="FastNoiseLite" id="FastNoiseLite_smoke"]
+frequency = 0.012
+fractal_octaves = 5
+
+[sub_resource type="NoiseTexture2D" id="NoiseTexture2D_smoke"]
+width = 256
+height = 256
+seamless = true
+generate_mipmaps = true
+noise = SubResource("FastNoiseLite_smoke")
+
+[sub_resource type="ShaderMaterial" id="ShaderMaterial_smoke"]
+shader = ExtResource("8_dust")
+shader_parameter/noise_tex = SubResource("NoiseTexture2D_smoke")
+shader_parameter/tint = Color(0.88, 0.92, 0.97, 1)
+shader_parameter/noise_scale = 1.0
+
+[sub_resource type="QuadMesh" id="QuadMesh_smoke"]
+material = SubResource("ShaderMaterial_smoke")
+size = Vector2(1, 1)
+
+[sub_resource type="Gradient" id="Gradient_smoke"]
+offsets = PackedFloat32Array(0, 0.18, 0.6, 0.85)
+colors = PackedColorArray(0, 0, 0, 0, 0.35, 0.35, 0.35, 0.22, 0.8, 0.8, 0.8, 0.1, 1, 1, 1, 0)
+
+[sub_resource type="GradientTexture1D" id="GradientTexture1D_smoke"]
+gradient = SubResource("Gradient_smoke")
+
+[sub_resource type="ParticleProcessMaterial" id="ParticleProcessMaterial_smoke"]
+emission_shape = 1
+emission_sphere_radius = 0.4
+direction = Vector3(0, 1, 0)
+spread = 10.0
+initial_velocity_min = 0.8
+initial_velocity_max = 1.15
+gravity = Vector3(0.3, 0.18, 0)
+damping_min = 0.15
+damping_max = 0.4
+scale_min = 0.8
+scale_max = 1.3
+angle_min = -180.0
+angle_max = 180.0
+angular_velocity_min = -15.0
+angular_velocity_max = 15.0
+color_ramp = SubResource("GradientTexture1D_smoke")
+
+[sub_resource type="Gradient" id="Gradient_wisp"]
+offsets = PackedFloat32Array(0, 0.3, 0.75, 1)
+colors = PackedColorArray(0, 0, 0, 0, 0.3, 0.3, 0.3, 0.3, 0.75, 0.75, 0.75, 0.18, 1, 1, 1, 0)
+
+[sub_resource type="GradientTexture1D" id="GradientTexture1D_wisp"]
+gradient = SubResource("Gradient_wisp")
+
+[sub_resource type="ParticleProcessMaterial" id="ParticleProcessMaterial_wisp"]
+direction = Vector3(1, 0.18, 0)
+spread = 12.0
+initial_velocity_min = 0.5
+initial_velocity_max = 0.95
+gravity = Vector3(0.06, 0.05, 0)
+damping_min = 0.1
+damping_max = 0.3
+scale_min = 1.0
+scale_max = 1.5
+angle_min = -180.0
+angle_max = 180.0
+angular_velocity_min = -20.0
+angular_velocity_max = 20.0
+color_ramp = SubResource("GradientTexture1D_wisp")
+
+[sub_resource type="ShaderMaterial" id="ShaderMaterial_dust"]
+shader = ExtResource("8_dust")
+shader_parameter/noise_tex = SubResource("NoiseTexture2D_smoke")
+shader_parameter/tint = Color(0.96, 0.93, 0.87, 1)
+shader_parameter/noise_scale = 1.6
+
+[sub_resource type="QuadMesh" id="QuadMesh_dust"]
+material = SubResource("ShaderMaterial_dust")
+size = Vector2(1, 1)
+
+[sub_resource type="Gradient" id="Gradient_dust"]
+offsets = PackedFloat32Array(0, 0.12, 0.55, 0.85)
+colors = PackedColorArray(1, 1, 1, 0, 1, 1, 1, 0.25, 1, 1, 1, 0.15, 1, 1, 1, 0)
+
+[sub_resource type="GradientTexture1D" id="GradientTexture1D_dust"]
+gradient = SubResource("Gradient_dust")
+
+[sub_resource type="ParticleProcessMaterial" id="ParticleProcessMaterial_dust"]
+emission_shape = 1
+emission_sphere_radius = 0.35
+direction = Vector3(0, 1, 0)
+spread = 88.0
+flatness = 0.95
+initial_velocity_min = 1.4
+initial_velocity_max = 2.6
+gravity = Vector3(0.3, -0.05, 0)
+damping_min = 2.2
+damping_max = 3.0
+scale_min = 1.0
+scale_max = 1.8
+angle_min = -180.0
+angle_max = 180.0
+angular_velocity_min = -80.0
+angular_velocity_max = 80.0
+color_ramp = SubResource("GradientTexture1D_dust")
+
+[sub_resource type="ShaderMaterial" id="ShaderMaterial_mote"]
+shader = ExtResource("9_disc")
+shader_parameter/tint = Color(0.97, 0.98, 1, 0.65)
+
+[sub_resource type="QuadMesh" id="QuadMesh_mote"]
+material = SubResource("ShaderMaterial_mote")
+size = Vector2(1, 1)
+
+[sub_resource type="Gradient" id="Gradient_mote"]
+offsets = PackedFloat32Array(0, 0.2, 0.8, 1)
+colors = PackedColorArray(1, 1, 1, 0, 1, 1, 1, 0.5, 1, 1, 1, 0.35, 1, 1, 1, 0)
+
+[sub_resource type="GradientTexture1D" id="GradientTexture1D_mote"]
+gradient = SubResource("Gradient_mote")
+
+[sub_resource type="ParticleProcessMaterial" id="ParticleProcessMaterial_mote"]
+emission_shape = 3
+emission_box_extents = Vector3(11, 1.7, 7)
+direction = Vector3(1, 0.1, 0)
+spread = 35.0
+initial_velocity_min = 0.1
+initial_velocity_max = 0.35
+gravity = Vector3(0.02, 0, 0)
+scale_min = 0.03
+scale_max = 0.07
+angle_min = -180.0
+angle_max = 180.0
+color_ramp = SubResource("GradientTexture1D_mote")
+
+[sub_resource type="ShaderMaterial" id="ShaderMaterial_ring"]
+shader = ExtResource("10_ring")
+shader_parameter/ring_color = Color(0.92, 0.9, 0.85, 0.3)
+shader_parameter/speed = 0.5
+
+[sub_resource type="PlaneMesh" id="PlaneMesh_ring"]
+material = SubResource("ShaderMaterial_ring")
+size = Vector2(7, 7)
+
+[node name="VFXStage" type="Node3D"]
+script = ExtResource("1_stage")
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="."]
+environment = SubResource("Environment_stage")
+
+[node name="Sun" type="DirectionalLight3D" parent="."]
+position = Vector3(0, 12, 8)
+rotation_degrees = Vector3(-40, 28, 0)
+light_color = Color(0.9, 0.95, 1, 1)
+light_energy = 1.2
+
+[node name="Camera3D" type="Camera3D" parent="."]
+position = Vector3(7.8, 4.6, 12.4)
+rotation_degrees = Vector3(-2.8, 31.5, 0)
+fov = 58.0
+near = 0.05
+far = 120.0
+current = true
+
+[node name="Backdrop" type="MeshInstance3D" parent="."]
+position = Vector3(0, 12, -18)
+rotation_degrees = Vector3(0, 31.5, 0)
+mesh = SubResource("QuadMesh_backdrop")
+
+[node name="Floor" type="MeshInstance3D" parent="."]
+position = Vector3(0, 0, 0)
+mesh = SubResource("PlaneMesh_floor")
+
+[node name="WindArcs" type="Node3D" parent="."]
+
+[node name="WindArcA" type="MeshInstance3D" parent="WindArcs"]
+position = Vector3(0, 4.7, -2.4)
+rotation_degrees = Vector3(0, 27, 0)
+mesh = SubResource("PlaneMesh_wind_a")
+
+[node name="WindArcB" type="MeshInstance3D" parent="WindArcs"]
+position = Vector3(-0.4, 4.6, -3.8)
+rotation_degrees = Vector3(0, 24, 0)
+mesh = SubResource("PlaneMesh_wind_b")
+
+[node name="WindArcC" type="MeshInstance3D" parent="WindArcs"]
+position = Vector3(0.5, 4.5, -5.2)
+rotation_degrees = Vector3(0, 21, 0)
+mesh = SubResource("PlaneMesh_wind_c")
+
+[node name="FlagPole" type="MeshInstance3D" parent="."]
+position = Vector3(-2.3, 1.8, -2.9)
+mesh = SubResource("CylinderMesh_pole")
+
+[node name="FlagPoleBase" type="MeshInstance3D" parent="."]
+position = Vector3(-2.3, 0.04, -2.9)
+mesh = SubResource("CylinderMesh_base")
+
+[node name="Flag" type="MeshInstance3D" parent="."]
+position = Vector3(-1.2, 2.85, -2.9)
+rotation_degrees = Vector3(90, 0, 0)
+mesh = SubResource("PlaneMesh_flag")
+
+[node name="DustRing" type="MeshInstance3D" parent="."]
+position = Vector3(-4.4, 0.03, 4.2)
+mesh = SubResource("PlaneMesh_ring")
+
+[node name="Smoke" type="GPUParticles3D" parent="."]
+position = Vector3(4.6, 0.15, 0.2)
+amount = 320
+lifetime = 5.5
+preprocess = 4.0
+randomness = 0.4
+visibility_aabb = AABB(-6, -2, -6, 12, 14, 12)
+draw_order = 3
+process_material = SubResource("ParticleProcessMaterial_smoke")
+draw_pass_1 = SubResource("QuadMesh_smoke")
+
+[node name="SmokeWisp" type="GPUParticles3D" parent="."]
+position = Vector3(3.4, 1.5, -0.8)
+amount = 20
+lifetime = 5.0
+preprocess = 3.6
+randomness = 0.4
+visibility_aabb = AABB(-4, -4, -5, 14, 12, 12)
+draw_order = 3
+process_material = SubResource("ParticleProcessMaterial_wisp")
+draw_pass_1 = SubResource("QuadMesh_smoke")
+
+[node name="DustBurst" type="GPUParticles3D" parent="."]
+position = Vector3(-4.4, 0.12, 4.2)
+amount = 160
+lifetime = 1.6
+preprocess = 0.8
+randomness = 0.35
+explosiveness = 0.0
+visibility_aabb = AABB(-6, -1, -6, 12, 6, 12)
+draw_order = 3
+process_material = SubResource("ParticleProcessMaterial_dust")
+draw_pass_1 = SubResource("QuadMesh_dust")
+
+[node name="DustMotes" type="GPUParticles3D" parent="."]
+position = Vector3(0, 2, 0.6)
+amount = 120
+lifetime = 7.0
+preprocess = 4.0
+randomness = 0.5
+visibility_aabb = AABB(-14, -4, -10, 28, 10, 20)
+draw_order = 3
+process_material = SubResource("ParticleProcessMaterial_mote")
+draw_pass_1 = SubResource("QuadMesh_mote")
+
+[node name="LabelWind" type="Label3D" parent="."]
+position = Vector3(-0.2, 9.8, -3.3)
+billboard = 1
+no_depth_test = true
+pixel_size = 0.0095
+font_size = 60
+outline_size = 16
+text = "WIND"
+modulate = Color(0.88, 0.94, 1, 0.95)
+outline_modulate = Color(0.01, 0.02, 0.03, 0.9)
+
+[node name="LabelSmoke" type="Label3D" parent="."]
+position = Vector3(5.2, 6.8, 0.6)
+billboard = 1
+no_depth_test = true
+pixel_size = 0.0095
+font_size = 60
+outline_size = 16
+text = "SMOKE"
+modulate = Color(0.88, 0.94, 1, 0.95)
+outline_modulate = Color(0.01, 0.02, 0.03, 0.9)
+
+[node name="LabelDust" type="Label3D" parent="."]
+position = Vector3(-6.2, 3.1, 4.0)
+billboard = 1
+no_depth_test = true
+pixel_size = 0.0095
+font_size = 60
+outline_size = 16
+text = "DUST"
+modulate = Color(0.88, 0.94, 1, 0.95)
+outline_modulate = Color(0.01, 0.02, 0.03, 0.9)

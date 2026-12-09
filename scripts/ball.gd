@@ -1,0 +1,1533 @@
+extends RigidBody3D
+
+signal bounced(pos: Vector3, speed: float, is_floor: bool)
+signal hit_player(pos: Vector3, speed: float)
+signal captured(pos: Vector3)
+signal picked_up(player: Node)
+
+enum BallState { GROUND, FLYING, HELD }
+enum AttackProfile { NORMAL, PASS, POWER, PARRY, VOLLEY, RICOCHET }
+
+const BALL_SCENE: PackedScene = preload("res://assets/models/ball.glb")
+const TRAIL_SHADER: Shader = preload("res://shaders/ball_trail_ribbon.gdshader")
+const SONIC_RING_SHADER: Shader = preload("res://shaders/ball_sonic_ring.gdshader")
+const CLASH_RING_SHADER: Shader = preload("res://shaders/ball_shock_ring.gdshader")
+const SPARK_DISC_SHADER: Shader = preload("res://vfx/shaders/soft_disc.gdshader")
+const BALL_CONTACT_SHADOW_SCRIPT = preload("res://scripts/ball_contact_shadow.gd")
+const BALL_IMPACT_FX_SCRIPT = preload("res://scripts/ball_impact_fx.gd")
+
+const RADIUS := 0.28
+const HIT_LAYER := 2
+const BALL_LAYER := 4
+const ACTIVE_MASK := 1 | BALL_LAYER
+const OUTER_LAYER := 8
+const DEAD_BALL_RECOVERY_TIME := 1.5
+
+const TRAIL_LIFETIME := 0.28
+const TRAIL_SAMPLE_DIST := 0.14
+const TRAIL_MAX_POINTS := 48
+const MAX_RICOCHETS := 2
+const VICTIM_IMMUNITY_TIME := 0.26
+const RICOCHET_RESTITUTION := 0.45
+const RICOCHET_TANGENT_KEEP := 0.82
+const RICOCHET_MOMENTUM_TRANSFER := 0.18
+const RICOCHET_MIN_SPEED := 6.5
+const SWEEP_STEP := 0.32
+const SWEEP_MAX_STEPS := 10
+const STATE_NAMES := ["GROUND", "FLYING", "HELD"]
+const CLASH_DURATION := 1.5
+const CLASH_RELEASE_COOLDOWN := 0.35
+
+## Paleta do smear/trail da bola: preto + o laranja da bola (substitui o branco/cinza).
+const SMEAR_ORANGE := Color(1.0, 0.541, 0.239)
+const SMEAR_BLACK := Color(0.02, 0.018, 0.016)
+
+var game: Node = null
+var state: int = BallState.GROUND
+var attack_profile: int = AttackProfile.NORMAL
+var team := -1
+var thrown_by: Node = null
+var damage := 20.0
+var is_pass := false
+var pass_target: Node = null
+var spawn_point := Vector3.ZERO
+var pickable := true
+var ricochet_count := 0
+
+var _pickup_delay := 0.0
+var _life := 0.0
+var _last_pos := Vector3.ZERO
+var _impact_vfx_cd := 0.0
+var _hit_history: Dictionary = {} # instance_id -> remaining_immunity_sec
+
+# consultas de física pré-alocadas (sem create() no caminho por frame)
+var _hit_sphere: SphereShape3D
+var _hit_shape_query: PhysicsShapeQueryParameters3D
+var _ray_query: PhysicsRayQueryParameters3D
+
+# Hierarquia visual separada:
+# - visual (Node3D): orientação do eixo de voo + escala de squash & stretch / wobble
+# - _mesh_instance (filho): rotação pura da superfície (rolamento no chão / giro aéreo)
+var visual: Node3D
+var _mesh_instance: MeshInstance3D
+var _ball_mat: ShaderMaterial
+var _squash := 0.0
+var _squash_vel := 0.0
+var _wobble := 0.0
+var _wobble_vel := 0.0
+var _twist := 0.0
+var _pitch_spin := 0.0
+var _roll_quat := Quaternion.IDENTITY
+var _hit_flash := 0.0
+var _impact_frame_timer := 0.0
+var _smear_current := 0.0
+var _ghost_cd := 0.0
+var _idle_seed := 0.0
+
+# feedback e robustez
+var _fx = null
+var _transient_rings: Array[Node] = []
+var _squash_axis := Vector3.UP
+var _frame_velocity := Vector3.ZERO
+var _visual_pos := Vector3.ZERO
+var _visual_snap := true
+var _interp_enabled := false
+var _bounces := 0
+var _last_impact_speed := 0.0
+var _idle_time := 0.0
+var _unreachable_timer := 0.0
+var _clash_active := false
+var _clash_timer := 0.0
+var _clash_partner: Node = null
+var _clash_velocity := Vector3.ZERO
+var _clash_angular := Vector3.ZERO
+var _clash_ring: Node = null
+var _clash_cooldown := 0.0
+
+# Rastro 3D reutilizável com ImmediateMesh (sem alocar SurfaceTool a cada frame)
+var _trail_node: MeshInstance3D
+var _trail_mesh := ImmediateMesh.new()
+var _trail_mat: ShaderMaterial
+var _trail_points: Array[Dictionary] = []
+var _trail_time := 0.0
+var _trail_cum_dist := 0.0
+var _trail_last_pos := Vector3.ZERO
+var _trail_has_last := false
+
+var _sparks: GPUParticles3D
+var _sparks_mat: ShaderMaterial
+var _shadow_node = null
+
+func _ready() -> void:
+	_idle_seed = randf_range(0.0, TAU)
+	process_mode = Node.PROCESS_MODE_PAUSABLE
+	_interp_enabled = bool(ProjectSettings.get_setting("physics/common/physics_interpolation", false))
+	collision_layer = BALL_LAYER
+	collision_mask = ACTIVE_MASK
+	gravity_scale = 0.5
+	linear_damp = 0.25
+	angular_damp = 0.6
+	continuous_cd = true
+	contact_monitor = true
+	max_contacts_reported = 4
+	can_sleep = true
+	body_entered.connect(_on_body_entered)
+
+	_hit_sphere = SphereShape3D.new()
+	_hit_sphere.radius = 0.22
+	_hit_shape_query = PhysicsShapeQueryParameters3D.new()
+	_hit_shape_query.shape = _hit_sphere
+	_hit_shape_query.collision_mask = HIT_LAYER
+
+	_ray_query = PhysicsRayQueryParameters3D.new()
+	_ray_query.collision_mask = HIT_LAYER
+	_ray_query.collide_with_bodies = true
+	_ray_query.collide_with_areas = false
+	_ray_query.hit_from_inside = false
+
+	visual = Node3D.new()
+	visual.top_level = true
+	add_child(visual)
+
+	_mesh_instance = MeshInstance3D.new()
+	_mesh_instance.mesh = MeshUtils.first_mesh(BALL_SCENE)
+	_ball_mat = MeshUtils.ball_mat()
+	_mesh_instance.material_override = _ball_mat
+	_mesh_instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	visual.add_child(_mesh_instance)
+
+	var shape := SphereShape3D.new()
+	shape.radius = RADIUS
+	var col := CollisionShape3D.new()
+	col.shape = shape
+	add_child(col)
+
+	var phys := PhysicsMaterial.new()
+	phys.bounce = 0.32
+	phys.friction = 0.75
+	physics_material_override = phys
+
+	_build_trail()
+	_build_sparks()
+	_build_shadow()
+	_visual_pos = global_position
+
+func _build_trail() -> void:
+	_trail_mat = ShaderMaterial.new()
+	_trail_mat.shader = TRAIL_SHADER
+	_trail_mat.set_shader_parameter("core_color", Color(SMEAR_ORANGE.r, SMEAR_ORANGE.g, SMEAR_ORANGE.b, 0.72))
+	_trail_mat.set_shader_parameter("edge_color", Color(SMEAR_BLACK.r, SMEAR_BLACK.g, SMEAR_BLACK.b, 0.20))
+	_trail_node = MeshInstance3D.new()
+	_trail_node.name = "BallTrail3D"
+	_trail_node.top_level = true
+	_trail_node.mesh = _trail_mesh
+	_trail_node.material_override = _trail_mat
+	_trail_node.extra_cull_margin = 64.0
+	_trail_node.custom_aabb = AABB(Vector3(-30.0, -4.0, -20.0), Vector3(60.0, 20.0, 40.0))
+	_trail_node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	add_child(_trail_node)
+	_trail_node.global_transform = Transform3D.IDENTITY
+
+func _build_sparks() -> void:
+	_sparks = GPUParticles3D.new()
+	_sparks.name = "BallFlightSparks"
+	_sparks.top_level = true
+	_sparks.amount = 22
+	_sparks.lifetime = 0.28
+	_sparks.emitting = false
+	_sparks.local_coords = false
+	_sparks.visibility_aabb = AABB(Vector3(-24.0, -4.0, -14.0), Vector3(48.0, 12.0, 28.0))
+	_sparks.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+
+	_sparks_mat = ShaderMaterial.new()
+	_sparks_mat.shader = SPARK_DISC_SHADER
+	_sparks_mat.set_shader_parameter("tint", Color(SMEAR_ORANGE.r, SMEAR_ORANGE.g, SMEAR_ORANGE.b, 0.85))
+	var quad := QuadMesh.new()
+	quad.size = Vector2(0.11, 0.11)
+	quad.material = _sparks_mat
+	_sparks.draw_pass_1 = quad
+
+	var ppm := ParticleProcessMaterial.new()
+	ppm.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_SPHERE
+	ppm.emission_sphere_radius = RADIUS * 0.75
+	ppm.direction = Vector3(0.0, 0.2, 0.0)
+	ppm.spread = 45.0
+	ppm.initial_velocity_min = 0.8
+	ppm.initial_velocity_max = 2.4
+	ppm.gravity = Vector3(0.0, -1.5, 0.0)
+	ppm.damping_min = 2.0
+	ppm.damping_max = 3.5
+	ppm.scale_min = 0.45
+	ppm.scale_max = 1.15
+	var grad := Gradient.new()
+	grad.colors = PackedColorArray([Color(1, 1, 1, 0.0), Color(1, 1, 1, 0.9), Color(1, 1, 1, 0.0)])
+	grad.offsets = PackedFloat32Array([0.0, 0.18, 1.0])
+	var gtex := GradientTexture1D.new()
+	gtex.gradient = grad
+	ppm.color_ramp = gtex
+	_sparks.process_material = ppm
+	add_child(_sparks)
+	_sparks.global_transform = Transform3D.IDENTITY
+
+func _build_shadow() -> void:
+	_shadow_node = BALL_CONTACT_SHADOW_SCRIPT.new()
+	_shadow_node.name = "BallContactShadow"
+	add_child(_shadow_node)
+
+func _clear_trail() -> void:
+	_trail_points.clear()
+	_trail_has_last = false
+	_trail_mesh.clear_surfaces()
+	if _sparks:
+		_sparks.emitting = false
+
+func setup(p_game: Node, p_spawn: Vector3) -> void:
+	game = p_game
+	spawn_point = p_spawn
+	reset_to_spawn()
+
+func reset_to_spawn() -> void:
+	_clear_fx()
+	if _clash_active:
+		_release_clash(true)
+	_clash_cooldown = 0.0
+	state = BallState.GROUND
+	attack_profile = AttackProfile.NORMAL
+	team = -1
+	thrown_by = null
+	damage = 20.0
+	is_pass = false
+	pass_target = null
+	pickable = true
+	ricochet_count = 0
+	_hit_history.clear()
+	_pickup_delay = 0.0
+	_life = 0.0
+	_impact_vfx_cd = 0.0
+	_hit_flash = 0.0
+	_impact_frame_timer = 0.0
+	_smear_current = 0.0
+	_ghost_cd = 0.0
+	freeze = false
+	visible = true
+	collision_layer = BALL_LAYER
+	collision_mask = ACTIVE_MASK
+	global_position = spawn_point + Vector3(0, RADIUS + 0.02, 0)
+	global_rotation = Vector3.ZERO
+	linear_velocity = Vector3.ZERO
+	angular_velocity = Vector3.ZERO
+	sleeping = false
+	can_sleep = true
+	_last_pos = global_position
+	_frame_velocity = Vector3.ZERO
+	_squash = 0.0
+	_squash_vel = 0.0
+	_wobble = 0.0
+	_wobble_vel = 0.0
+	_twist = 0.0
+	_pitch_spin = 0.0
+	_roll_quat = Quaternion.IDENTITY
+	_squash_axis = Vector3.UP
+	_bounces = 0
+	_last_impact_speed = 0.0
+	_unreachable_timer = 0.0
+	_clear_trail()
+	if visual:
+		visual.visible = true
+	if _mesh_instance:
+		_mesh_instance.basis = Basis.IDENTITY
+	_sync_visual()
+
+func launch(
+	origin: Vector3,
+	launch_vel: Vector3,
+	thrower: Node,
+	owner_team: int,
+	dmg: float,
+	as_pass: bool = false,
+	target: Node = null,
+	profile_override: int = -1
+) -> void:
+	_clear_fx()
+	state = BallState.FLYING
+	team = owner_team
+	thrown_by = thrower
+	damage = dmg
+	is_pass = as_pass
+	pass_target = target
+	pickable = false
+	ricochet_count = 0
+	_hit_history.clear()
+	_pickup_delay = 0.0
+	_life = 0.0
+	_unreachable_timer = 0.0
+	_impact_vfx_cd = 0.0
+	_hit_flash = 0.45 if not as_pass else 0.15
+	_impact_frame_timer = 0.0
+	_ghost_cd = 0.08
+	freeze = false
+	visible = true
+	collision_layer = BALL_LAYER
+	collision_mask = ACTIVE_MASK
+	global_position = origin
+	linear_velocity = launch_vel
+	angular_velocity = Vector3(randf_range(-9, 9), randf_range(-9, 9), randf_range(-9, 9))
+	sleeping = false
+	can_sleep = false
+	_last_pos = origin
+	_frame_velocity = launch_vel
+	_bounces = 0
+	_last_impact_speed = 0.0
+	_roll_quat = Quaternion.IDENTITY
+
+	var sp := launch_vel.length()
+	if profile_override >= 0:
+		attack_profile = profile_override
+	elif as_pass:
+		attack_profile = AttackProfile.PASS
+	elif dmg >= 24.0 or sp >= 23.5:
+		attack_profile = AttackProfile.POWER
+	else:
+		attack_profile = AttackProfile.NORMAL
+
+	_squash = -0.22 if not as_pass else -0.10
+	_squash_vel = -1.6 if not as_pass else -0.5
+	_wobble = 0.14 if not as_pass else 0.05
+	_wobble_vel = 0.0
+	_twist = randf_range(0.0, TAU)
+	_pitch_spin = 0.0
+	_squash_axis = launch_vel.normalized() if launch_vel.length_squared() > 0.0001 else Vector3.UP
+	_configure_trail_theme()
+	if visual:
+		visual.visible = true
+	_sync_visual()
+
+	if not as_pass and sp > 14.0:
+		var dir := launch_vel / sp
+		var ring_edge := _profile_accent_color()
+		var scale_m := 1.2 if attack_profile in [AttackProfile.POWER, AttackProfile.VOLLEY, AttackProfile.PARRY] else 0.85
+		_spawn_sonic_ring(origin, dir, scale_m, ring_edge)
+		if _mesh_instance and _camera_distance_sq() > 25.0:
+			SmearFX.apply_ball_burst_fx(
+				_mesh_instance, dir, sp,
+				Color(0.95, 0.95, 0.94), ring_edge, get_parent()
+			)
+
+## Tapa / Parry: inverte dono, direção e amplifica velocidade mantendo a bola letal.
+func deflect_parry(parrier: Node, new_vel: Vector3, bonus_damage: float = 8.0) -> void:
+	_clear_fx()
+	state = BallState.FLYING
+	attack_profile = AttackProfile.PARRY
+	team = parrier.team
+	thrown_by = parrier
+	is_pass = false
+	pass_target = null
+	pickable = false
+	ricochet_count = 0
+	_hit_history.clear()
+	_hit_history[parrier.get_instance_id()] = VICTIM_IMMUNITY_TIME
+	damage = clampf(damage + bonus_damage, 24.0, 42.0)
+	_life = 0.0
+	_pickup_delay = 0.0
+	_impact_vfx_cd = 0.0
+	freeze = false
+	visible = true
+	collision_layer = BALL_LAYER
+	collision_mask = ACTIVE_MASK
+	linear_velocity = new_vel
+	sleeping = false
+	can_sleep = false
+	_last_pos = global_position
+	_frame_velocity = new_vel
+	_bounces = 0
+	_last_impact_speed = 0.0
+	_squash_axis = new_vel.normalized() if new_vel.length_squared() > 0.0001 else Vector3.UP
+	_impact(0.42, _squash_axis)
+	_wobble = 0.24
+	_impact_frame_timer = 0.055
+	_configure_trail_theme()
+	if visual:
+		visual.visible = true
+	_sync_visual()
+	if new_vel.length() > 1.0:
+		var d := new_vel.normalized()
+		_spawn_sonic_ring(global_position, d, 1.35, Color(0.98, 0.98, 0.97, 0.85))
+		if _mesh_instance and _camera_distance_sq() > 25.0:
+			SmearFX.apply_ball_burst_fx(
+				_mesh_instance, d, new_vel.length(),
+				Color(0.95, 0.95, 0.94), Color(0.98, 0.98, 0.97), get_parent()
+			)
+
+## Voleio rápido: intercepta bola no ar sem windup e redireciona com aceleração explosiva.
+func launch_volley(origin: Vector3, new_vel: Vector3, striker: Node, dmg: float = 26.0) -> void:
+	launch(origin, new_vel, striker, striker.team, dmg, false, null, AttackProfile.VOLLEY)
+	_impact_frame_timer = 0.04
+	_hit_history[striker.get_instance_id()] = VICTIM_IMMUNITY_TIME
+
+func _profile_accent_color() -> Color:
+	# paleta preto + laranja da bola (substitui o branco/cinza anterior)
+	match attack_profile:
+		AttackProfile.PASS:
+			return Color(SMEAR_ORANGE.r, SMEAR_ORANGE.g, SMEAR_ORANGE.b, 0.70)
+		AttackProfile.POWER:
+			return Color(SMEAR_ORANGE.r, SMEAR_ORANGE.g, SMEAR_ORANGE.b, 0.92)
+		AttackProfile.PARRY:
+			return Color(SMEAR_ORANGE.r, SMEAR_ORANGE.g, SMEAR_ORANGE.b, 0.86)
+		AttackProfile.VOLLEY:
+			return Color(SMEAR_ORANGE.r, SMEAR_ORANGE.g, SMEAR_ORANGE.b, 0.86)
+		AttackProfile.RICOCHET:
+			return Color(SMEAR_ORANGE.r, SMEAR_ORANGE.g, SMEAR_ORANGE.b, 0.82)
+		_:
+			return Color(SMEAR_ORANGE.r, SMEAR_ORANGE.g, SMEAR_ORANGE.b, 0.72)
+
+func _configure_trail_theme() -> void:
+	if _trail_mat == null:
+		return
+	var accent := _profile_accent_color()
+	match attack_profile:
+		AttackProfile.PASS:
+			_trail_mat.set_shader_parameter("core_color", Color(SMEAR_ORANGE.r, SMEAR_ORANGE.g, SMEAR_ORANGE.b, 0.34))
+			_trail_mat.set_shader_parameter("edge_color", Color(SMEAR_BLACK.r, SMEAR_BLACK.g, SMEAR_BLACK.b, 0.10))
+		AttackProfile.POWER:
+			_trail_mat.set_shader_parameter("core_color", Color(SMEAR_ORANGE.r, SMEAR_ORANGE.g, SMEAR_ORANGE.b, 0.88))
+			_trail_mat.set_shader_parameter("edge_color", Color(SMEAR_BLACK.r, SMEAR_BLACK.g, SMEAR_BLACK.b, 0.32))
+		AttackProfile.PARRY:
+			_trail_mat.set_shader_parameter("core_color", Color(SMEAR_ORANGE.r, SMEAR_ORANGE.g, SMEAR_ORANGE.b, 0.84))
+			_trail_mat.set_shader_parameter("edge_color", Color(SMEAR_BLACK.r, SMEAR_BLACK.g, SMEAR_BLACK.b, 0.26))
+		AttackProfile.VOLLEY:
+			_trail_mat.set_shader_parameter("core_color", Color(SMEAR_ORANGE.r, SMEAR_ORANGE.g, SMEAR_ORANGE.b, 0.82))
+			_trail_mat.set_shader_parameter("edge_color", Color(SMEAR_BLACK.r, SMEAR_BLACK.g, SMEAR_BLACK.b, 0.24))
+		AttackProfile.RICOCHET:
+			_trail_mat.set_shader_parameter("core_color", Color(SMEAR_ORANGE.r, SMEAR_ORANGE.g, SMEAR_ORANGE.b, 0.80))
+			_trail_mat.set_shader_parameter("edge_color", Color(SMEAR_BLACK.r, SMEAR_BLACK.g, SMEAR_BLACK.b, 0.22))
+		_:
+			_trail_mat.set_shader_parameter("core_color", Color(SMEAR_ORANGE.r, SMEAR_ORANGE.g, SMEAR_ORANGE.b, 0.78))
+			_trail_mat.set_shader_parameter("edge_color", Color(SMEAR_BLACK.r, SMEAR_BLACK.g, SMEAR_BLACK.b, 0.20))
+
+	if _ball_mat:
+		_ball_mat.set_shader_parameter("smear_accent_color", SMEAR_ORANGE)
+		_ball_mat.set_shader_parameter("charge_color", Color(1.0, 0.98, 0.92))
+		_ball_mat.set_shader_parameter("charge_core_color", Color(1.0, 1.0, 0.98))
+	# accent mantém perfis legíveis sem matiz (apenas intensidade)
+	if _sparks_mat:
+		_sparks_mat.set_shader_parameter("tint", Color(accent.r, accent.g, accent.b, 0.88))
+
+func _spawn_sonic_ring(pos: Vector3, dir: Vector3, scale_mult: float, edge_col: Color) -> void:
+	var host := get_parent()
+	if host == null:
+		return
+	if _camera_distance_sq() < 25.0:
+		return
+	var ring := MeshInstance3D.new()
+	var q := QuadMesh.new()
+	q.size = Vector2(1.15 * scale_mult, 1.15 * scale_mult)
+	ring.mesh = q
+	ring.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	var mat := ShaderMaterial.new()
+	mat.shader = SONIC_RING_SHADER
+	mat.set_shader_parameter("core_color", Color(SMEAR_ORANGE.r, SMEAR_ORANGE.g, SMEAR_ORANGE.b, 0.90))
+	mat.set_shader_parameter("edge_color", edge_col)
+	mat.set_shader_parameter("progress", 0.0)
+	ring.material_override = mat
+	host.add_child(ring)
+	_transient_rings.append(ring)
+
+	var d := dir.normalized() if dir.length_squared() > 0.0001 else Vector3.FORWARD
+	var up := Vector3.UP if absf(d.dot(Vector3.UP)) < 0.95 else Vector3.RIGHT
+	ring.global_transform = Transform3D(Basis.looking_at(d, up), pos)
+
+	var start_pos := pos
+	var tw := ring.create_tween()
+	tw.bind_node(ring)
+	var anim := func(t: float) -> void:
+		if not is_instance_valid(ring):
+			return
+		var e := ease(t, 0.35)
+		mat.set_shader_parameter("progress", e)
+		var sc := lerpf(0.45, 1.65, e)
+		ring.scale = Vector3(sc, sc, sc)
+		ring.global_position = start_pos + d * (e * 0.45)
+	tw.tween_method(anim, 0.0, 1.0, 0.22)
+	tw.tween_callback(func() -> void:
+		_transient_rings.erase(ring)
+		if is_instance_valid(ring):
+			ring.queue_free()
+	)
+
+func _spawn_clash_ring(pos: Vector3, dir: Vector3) -> MeshInstance3D:
+	var host := get_parent()
+	if host == null:
+		return null
+	var ring := MeshInstance3D.new()
+	var q := QuadMesh.new()
+	q.size = Vector2(3.0, 3.0)
+	ring.mesh = q
+	ring.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	var mat := ShaderMaterial.new()
+	mat.shader = CLASH_RING_SHADER
+	mat.set_shader_parameter("color", Color(1.0, 0.91, 0.55, 0.95))
+	mat.set_shader_parameter("progress", 0.0)
+	mat.set_shader_parameter("seed", randf())
+	ring.material_override = mat
+	host.add_child(ring)
+	_transient_rings.append(ring)
+
+	var d := dir.normalized() if dir.length_squared() > 0.0001 else Vector3.FORWARD
+	var up := Vector3.UP if absf(d.dot(Vector3.UP)) < 0.95 else Vector3.RIGHT
+	ring.global_transform = Transform3D(Basis.looking_at(d, up), pos)
+
+	var tw := ring.create_tween()
+	tw.bind_node(ring)
+	var anim := func(t: float) -> void:
+		if not is_instance_valid(ring):
+			return
+		mat.set_shader_parameter("progress", t)
+		var sc := lerpf(0.85, 1.25, ease(t, 0.4))
+		ring.scale = Vector3(sc, sc, sc)
+	tw.tween_method(anim, 0.0, 1.0, CLASH_DURATION)
+	tw.tween_callback(func() -> void:
+		_transient_rings.erase(ring)
+		if is_instance_valid(ring):
+			ring.queue_free()
+	)
+	return ring
+
+func pick_up(player: Node) -> bool:
+	if not can_pickup():
+		return false
+	_enter_held_state(player)
+	picked_up.emit(player)
+	return true
+
+func capture(player: Node) -> void:
+	var pos := global_position
+	_enter_held_state(player)
+	_ensure_fx()
+	if _fx != null and is_instance_valid(_fx):
+		_fx.capture_pop(pos)
+	captured.emit(pos)
+
+func _enter_held_state(player: Node) -> void:
+	if _clash_active:
+		_release_clash(true)
+	state = BallState.HELD
+	attack_profile = AttackProfile.NORMAL
+	team = player.team
+	thrown_by = player
+	is_pass = false
+	pass_target = null
+	pickable = false
+	ricochet_count = 0
+	_hit_history.clear()
+	freeze = true
+	visible = false
+	linear_velocity = Vector3.ZERO
+	angular_velocity = Vector3.ZERO
+	sleeping = false
+	can_sleep = false
+	_smear_current = 0.0
+	_clear_fx()
+	if visual:
+		visual.visible = false
+	if _shadow_node != null and is_instance_valid(_shadow_node):
+		_shadow_node.visible = false
+	collision_layer = 0
+	collision_mask = 0
+
+func drop_from_player(player: Node) -> void:
+	_clear_fx()
+	state = BallState.GROUND
+	attack_profile = AttackProfile.NORMAL
+	team = player.team
+	thrown_by = null
+	is_pass = false
+	pass_target = null
+	pickable = false
+	ricochet_count = 0
+	_hit_history.clear()
+	freeze = false
+	visible = true
+	collision_layer = BALL_LAYER
+	collision_mask = ACTIVE_MASK
+	var yaw: float = player.visual.rotation.y if player.visual else 0.0
+	var forward := Vector3(sin(yaw), 0, cos(yaw))
+	global_position = player.global_position + forward * 0.5 + Vector3(0, 1.2, 0)
+	linear_velocity = Vector3.ZERO
+	angular_velocity = Vector3.ZERO
+	_pickup_delay = 0.5
+	_life = 0.0
+	_unreachable_timer = 0.0
+	_last_pos = global_position
+	_frame_velocity = Vector3.ZERO
+	_squash_axis = Vector3.UP
+	sleeping = false
+	can_sleep = false
+	if visual:
+		visual.visible = true
+	_sync_visual()
+	_ensure_fx()
+	if _fx != null and is_instance_valid(_fx):
+		_fx.drop(global_position)
+
+## Ricochete ofensivo físico (P0):
+## Reflete a velocidade pela normal real do corpo atingido, com restituição e
+## atrito tangencial, transferência do momentum da vítima e perda de energia.
+## Mantém BallState.FLYING (ativo para acertar outro rival ou ser rebatido em
+## voleio) até MAX_RICOCHETS, até a velocidade cair abaixo do limiar ou até
+## tocar o chão. Não usa direção aleatória nem "homing" na resolução do rebote.
+func bounce_off_hit(pos: Vector3, incoming_vel: Vector3, victim: Node = null) -> void:
+	_clear_fx()
+	if victim != null and is_instance_valid(victim):
+		_hit_history[victim.get_instance_id()] = VICTIM_IMMUNITY_TIME
+
+	var in_speed := incoming_vel.length()
+
+	# Normal de contato: do centro do corpo da vítima para a bola.
+	var n := Vector3.ZERO
+	if victim != null and is_instance_valid(victim):
+		n = global_position - (victim.global_position + Vector3(0.0, 0.9, 0.0))
+		n.y = 0.0
+	if n.length_squared() < 0.0001:
+		n = -incoming_vel
+		n.y = 0.0
+	if n.length_squared() < 0.0001:
+		n = Vector3.RIGHT
+	n = n.normalized()
+
+	# Reflexão: componente normal invertida com restituição, tangencial com atrito.
+	var vn := incoming_vel.dot(n)
+	var tangent := incoming_vel - n * vn
+	var reflected := tangent * RICOCHET_TANGENT_KEEP + n * (absf(vn) * RICOCHET_RESTITUTION)
+	# Momentum horizontal do corpo atingido (a gravidade continua por conta do RigidBody).
+	if victim is CharacterBody3D:
+		var victim_vel: Vector3 = (victim as CharacterBody3D).velocity
+		reflected += Vector3(victim_vel.x, 0.0, victim_vel.z) * RICOCHET_MOMENTUM_TRANSFER
+
+	var out_speed := reflected.length()
+	var keep_offensive := ricochet_count < MAX_RICOCHETS and in_speed > 7.5 and out_speed >= RICOCHET_MIN_SPEED
+
+	is_pass = false
+	pass_target = null
+	freeze = false
+	visible = true
+	collision_layer = BALL_LAYER
+	collision_mask = ACTIVE_MASK
+	# Correção de contato mínima ao longo da normal (sem teleporte espacial).
+	global_position = Vector3(pos.x, pos.y, pos.z) + n * 0.02
+	global_position.y = maxf(global_position.y, RADIUS + 0.02)
+	_life = 0.0
+	_last_pos = global_position
+	_squash_axis = incoming_vel.normalized() if incoming_vel.length_squared() > 0.0001 else Vector3.UP
+	_bounces += 1
+	_last_impact_speed = in_speed
+	sleeping = false
+	can_sleep = false
+	_impact(0.38, _squash_axis)
+	_wobble = 0.22
+	_impact_frame_timer = 0.045
+
+	if keep_offensive:
+		state = BallState.FLYING
+		attack_profile = AttackProfile.RICOCHET
+		ricochet_count += 1
+		pickable = false
+		damage = maxf(10.0, damage * 0.72)
+		linear_velocity = reflected
+		angular_velocity = Vector3(randf_range(-12.0, 12.0), randf_range(-12.0, 12.0), randf_range(-12.0, 12.0))
+		_frame_velocity = reflected
+		_configure_trail_theme()
+	else:
+		state = BallState.GROUND
+		attack_profile = AttackProfile.NORMAL
+		thrown_by = null
+		ricochet_count = 0
+		pickable = false
+		_pickup_delay = 0.25
+		linear_velocity = reflected * 0.45
+		angular_velocity = Vector3(randf_range(-10.0, 10.0), randf_range(-10.0, 10.0), randf_range(-10.0, 10.0))
+		_frame_velocity = linear_velocity
+
+	if visual:
+		visual.visible = true
+	_sync_visual()
+
+	_ensure_fx()
+	if _fx != null and is_instance_valid(_fx) and _camera_distance_sq() > 25.0:
+		_fx.ricochet(global_position, incoming_vel, in_speed)
+	if in_speed > 8.0 and _mesh_instance and _camera_distance_sq() > 25.0:
+		SmearFX.apply_ball_burst_fx(
+			_mesh_instance, incoming_vel.normalized(), in_speed,
+			Color(0.95, 0.95, 0.94), Color(0.96, 0.97, 0.98), get_parent()
+		)
+	bounced.emit(global_position, in_speed, false)
+
+func drop_at(pos: Vector3) -> void:
+	_clear_fx()
+	state = BallState.GROUND
+	attack_profile = AttackProfile.NORMAL
+	thrown_by = null
+	is_pass = false
+	pass_target = null
+	pickable = false
+	ricochet_count = 0
+	_hit_history.clear()
+	freeze = false
+	visible = true
+	collision_layer = BALL_LAYER
+	collision_mask = ACTIVE_MASK
+	global_position = Vector3(pos.x, maxf(pos.y, RADIUS + 0.02), pos.z)
+	linear_velocity = Vector3.ZERO
+	angular_velocity = Vector3.ZERO
+	_pickup_delay = 0.45
+	_life = 0.0
+	_unreachable_timer = 0.0
+	_last_pos = global_position
+	_frame_velocity = Vector3.ZERO
+	_squash_axis = Vector3.UP
+	sleeping = false
+	can_sleep = false
+	if visual:
+		visual.visible = true
+	_sync_visual()
+	_ensure_fx()
+	if _fx != null and is_instance_valid(_fx):
+		_fx.drop(global_position)
+
+func consume() -> void:
+	_clear_fx()
+	if _clash_active:
+		_release_clash(true)
+	state = BallState.HELD
+	attack_profile = AttackProfile.NORMAL
+	thrown_by = null
+	is_pass = false
+	pass_target = null
+	ricochet_count = 0
+	_hit_history.clear()
+	visible = false
+	if visual:
+		visual.visible = false
+	if _shadow_node != null and is_instance_valid(_shadow_node):
+		_shadow_node.visible = false
+	freeze = true
+	linear_velocity = Vector3.ZERO
+	angular_velocity = Vector3.ZERO
+	sleeping = false
+	can_sleep = false
+	collision_layer = 0
+	collision_mask = 0
+	pickable = false
+	_unreachable_timer = 0.0
+
+func can_pickup() -> bool:
+	return state == BallState.GROUND and pickable and visible and global_position.y < 1.4
+
+func can_volley_by(player: Node) -> bool:
+	if state != BallState.FLYING or not visible or global_position.y < 0.30:
+		return false
+	if player == null or not is_instance_valid(player):
+		return false
+	# Permite voleio em passes aliados OU bolas ricocheteadas do próprio time
+	if is_pass and team == player.team and player != thrown_by:
+		return true
+	if ricochet_count > 0 and team == player.team:
+		return true
+	return false
+
+func is_flying() -> bool:
+	return state == BallState.FLYING
+
+## Estado resumido para depuração/telemetria (não altera gameplay).
+func get_debug_state() -> Dictionary:
+	return {
+		"state": state,
+		"state_name": STATE_NAMES[clampi(state, 0, STATE_NAMES.size() - 1)],
+		"speed": linear_velocity.length(),
+		"bounces": _bounces,
+		"last_impact_speed": _last_impact_speed,
+		"trail_active": _trail_points.size() >= 2 and _trail_mesh.get_surface_count() > 0,
+		"sleeping": sleeping,
+		"position": global_position,
+	}
+
+func _process(delta: float) -> void:
+	if state == BallState.HELD or visual == null or not visual.visible:
+		return
+	_idle_time += delta
+	if _clash_active:
+		var pulse := 0.5 + 0.5 * sin(Time.get_ticks_msec() * 0.02)
+		_hit_flash = maxf(_hit_flash, 0.30 + 0.40 * pulse)
+		_wobble = maxf(_wobble, 0.08 + 0.10 * pulse)
+	_trail_time += delta
+	if _ghost_cd > 0.0:
+		_ghost_cd = maxf(0.0, _ghost_cd - delta)
+	_update_visual(delta)
+	_update_trail()
+	_update_shadow(delta)
+
+func _on_body_entered(body: Node) -> void:
+	if body == null or not is_instance_valid(body):
+		return
+	if state == BallState.HELD:
+		return
+	# jogadores são tratados em _check_hits (varredura + sinal hit_player)
+	if body.has_method("is_inner"):
+		return
+	# Colisão física bola × bola: o RigidBody já resolve o momentum; aqui só
+	# geramos o feedback de impacto, sem alterar dono, dano, estado ou posse.
+	if body.has_method("is_flying"):
+		_handle_ball_clash(body)
+		return
+	var speed := maxf(linear_velocity.length(), _frame_velocity.length())
+	if speed < 1.8:
+		return
+	var normal := _contact_normal()
+	var is_floor := normal.y > 0.55
+
+	# Se uma bola em voo (incluindo ricochete) tocar o piso, perde estado ofensivo
+	if state == BallState.FLYING and _life > 0.12 and is_floor:
+		state = BallState.GROUND
+		attack_profile = AttackProfile.NORMAL
+		ricochet_count = 0
+		pickable = true
+
+	if _impact_vfx_cd > 0.0:
+		return
+	_impact_vfx_cd = 0.12
+	var pwr := clampf(0.08 + speed / 48.0, 0.08, 0.34)
+	_impact(pwr, normal)
+	_wobble = maxf(_wobble, pwr * 0.45)
+	_bounces += 1
+	_last_impact_speed = speed
+	var contact_pos := _contact_position(is_floor)
+	_ensure_fx()
+	if _fx != null and is_instance_valid(_fx) and _camera_distance_sq() > 25.0:
+		if is_floor:
+			# poeira/anel brancos próprios substituem o puff genérico no chão
+			_fx.bounce_floor(contact_pos, normal, speed)
+		else:
+			_fx.bounce_wall(contact_pos, normal, speed)
+	bounced.emit(contact_pos, speed, is_floor)
+	if not is_floor and game != null and game.has_method("spawn_impact_vfx") and _camera_distance_sq() > 25.0:
+		game.spawn_impact_vfx(contact_pos, speed)
+
+func _handle_ball_clash(other: Node) -> void:
+	if other == null or not is_instance_valid(other) or not (other is RigidBody3D):
+		return
+	# Se o outro jÃ¡ estÃ¡ em um choque, esta Ã© a terceira bola: cancela o lock
+	# e deixa a colisÃ£o fÃ­sica imediata acontecer como antes.
+	if bool(other.get("_clash_active")):
+		if other.get("_clash_partner") == self:
+			return
+		other.call("_cancel_ball_clash")
+		_clash_cooldown = CLASH_RELEASE_COOLDOWN
+		return
+	if _clash_active:
+		if other == _clash_partner:
+			return
+		_cancel_ball_clash()
+		return
+	if _clash_cooldown > 0.0 or float(other.get("_clash_cooldown")) > 0.0:
+		return
+	var other_body := other as RigidBody3D
+	var other_pre = other_body.get("_frame_velocity")
+	var other_v: Vector3 = other_pre if other_pre is Vector3 else other_body.linear_velocity
+	var relative_speed: float = (_frame_velocity - other_v).length()
+	if relative_speed < 1.8:
+		return
+	var normal := _contact_normal()
+	if normal.length_squared() < 0.001:
+		normal = (other_body.global_position - global_position).normalized()
+	_start_ball_clash(other, normal, relative_speed)
+
+func _start_ball_clash(other: Node, normal: Vector3, relative_speed: float) -> void:
+	if _clash_active or bool(other.get("_clash_active")):
+		return
+	var other_body := other as RigidBody3D
+	var n := other_body.global_position - global_position
+	if n.length_squared() < 0.0001:
+		n = normal
+	if n.length_squared() < 0.0001:
+		return
+	n = n.normalized()
+	var other_pre = other_body.get("_frame_velocity")
+	var vB_pre: Vector3 = other_pre if other_pre is Vector3 else other_body.linear_velocity
+	var vA_pre: Vector3 = _frame_velocity
+	var vn := (vA_pre - vB_pre).dot(n)
+	if vn <= 0.01:
+		vn = (linear_velocity - other_body.linear_velocity).dot(n)
+	if vn <= 0.01:
+		return
+	var restitution := 0.36
+	var impulse := (1.0 + restitution) * vn * 0.5
+	_clash_active = true
+	_clash_timer = CLASH_DURATION
+	_clash_partner = other
+	_clash_velocity = vA_pre - n * impulse
+	_clash_angular = angular_velocity
+	freeze = true
+	linear_velocity = Vector3.ZERO
+	angular_velocity = Vector3.ZERO
+
+	other.set("_clash_active", true)
+	other.set("_clash_timer", CLASH_DURATION)
+	other.set("_clash_partner", self)
+	other.set("_clash_velocity", vB_pre + n * impulse)
+	other.set("_clash_angular", other_body.angular_velocity)
+	other_body.freeze = true
+	other_body.linear_velocity = Vector3.ZERO
+	other_body.angular_velocity = Vector3.ZERO
+
+	_impact(0.42, n)
+	other.call("_impact", 0.42, n)
+	_bounces += 1
+	other.set("_bounces", int(other.get("_bounces")) + 1)
+	_last_impact_speed = relative_speed
+	other.set("_last_impact_speed", relative_speed)
+
+	var mid := (global_position + other_body.global_position) * 0.5
+	_clash_ring = _spawn_clash_ring(mid, n)
+	bounced.emit(mid, relative_speed, false)
+	if game != null and game.has_method("add_camera_shake"):
+		game.add_camera_shake(0.18)
+
+func _release_clash(canceled: bool) -> void:
+	if not _clash_active:
+		return
+	_clash_active = false
+	_clash_timer = 0.0
+	_clash_cooldown = CLASH_RELEASE_COOLDOWN
+	freeze = false
+	collision_layer = BALL_LAYER
+	collision_mask = ACTIVE_MASK
+	linear_velocity = _clash_velocity
+	angular_velocity = _clash_angular
+	_last_pos = global_position
+	sleeping = false
+	can_sleep = false
+	if is_instance_valid(_clash_ring):
+		_clash_ring.queue_free()
+	_clash_ring = null
+	_clash_partner = null
+	if not canceled:
+		_impact(0.22, _clash_velocity.normalized() if _clash_velocity.length_squared() > 0.0001 else Vector3.UP)
+
+func _cancel_ball_clash() -> void:
+	if not _clash_active:
+		return
+	var partner = _clash_partner
+	_release_clash(true)
+	if partner != null and is_instance_valid(partner) and bool(partner.get("_clash_active")):
+		partner.call("_release_clash", true)
+	_clash_cooldown = CLASH_RELEASE_COOLDOWN
+
+func _contact_normal() -> Vector3:
+	var st := PhysicsServer3D.body_get_direct_state(get_rid())
+	var count := st.get_contact_count() if st != null else 0
+	if count <= 0:
+		if global_position.y <= RADIUS + 0.12:
+			return Vector3.UP
+		var flat := Vector3(_frame_velocity.x, 0.0, _frame_velocity.z)
+		if flat.length_squared() > 0.001:
+			return -flat.normalized()
+		return Vector3.UP
+	var best := -INF
+	var normal := Vector3.UP
+	var body_basis := global_transform.basis.orthonormalized()
+	var incoming := -_frame_velocity.normalized() if _frame_velocity.length_squared() > 0.01 else Vector3.ZERO
+	for i in range(count):
+		var n: Vector3 = (body_basis * st.get_contact_local_normal(i)).normalized()
+		if n.length_squared() < 0.5:
+			continue
+		var score := n.dot(incoming) if incoming != Vector3.ZERO else absf(n.y)
+		if score > best:
+			best = score
+			normal = n
+	if absf(normal.y) > 0.55 and global_position.y <= RADIUS + 0.25:
+		normal = Vector3.UP
+	return normal
+
+func _contact_position(is_floor: bool) -> Vector3:
+	var pos := global_position
+	var st := PhysicsServer3D.body_get_direct_state(get_rid())
+	if st != null and st.get_contact_count() > 0:
+		pos = global_transform * st.get_contact_local_position(0)
+	if is_floor:
+		pos.y = maxf(pos.y, RADIUS * 0.2)
+	return pos
+
+func _impact(power: float, axis: Vector3 = Vector3.UP) -> void:
+	_squash = maxf(_squash, power)
+	_squash_vel = 0.0
+	_hit_flash = maxf(_hit_flash, clampf(power * 2.1, 0.25, 0.85))
+	if axis.length_squared() > 0.0001:
+		_squash_axis = axis.normalized()
+
+func _sync_visual() -> void:
+	_visual_snap = true
+	if visual:
+		_update_visual(0.0)
+	_update_shadow(0.0)
+
+func _update_visual(delta: float) -> void:
+	if visual == null:
+		return
+	# 1) Molas de squash & stretch + wobble
+	_squash_vel += (-210.0 * _squash - 13.5 * _squash_vel) * delta
+	_squash = clampf(_squash + _squash_vel * delta, -0.34, 0.46)
+
+	_wobble_vel += (-145.0 * _wobble - 9.0 * _wobble_vel) * delta
+	_wobble = clampf(_wobble + _wobble_vel * delta, -0.25, 0.25)
+
+	_hit_flash = maxf(0.0, _hit_flash - delta * 6.5)
+	_impact_frame_timer = maxf(0.0, _impact_frame_timer - delta)
+
+	# 1b) posição visual interpolada/suavizada (remove jitter de física em alta velocidade)
+	var body_gt := get_global_transform_interpolated() if is_inside_tree() else global_transform
+	if _visual_snap:
+		_visual_pos = body_gt.origin
+		_visual_snap = false
+	elif _interp_enabled:
+		_visual_pos = body_gt.origin
+	else:
+		var smooth := 1.0 - exp(-delta * 55.0)
+		_visual_pos = _visual_pos.lerp(body_gt.origin, smooth)
+
+	var speed := linear_velocity.length()
+	var flight := smoothstep(2.4, 14.5, speed) if state == BallState.FLYING else smoothstep(4.5, 16.0, speed) * 0.55
+	var squash_pos := maxf(_squash, 0.0)
+	var stretch := flight * (1.0 - clampf(squash_pos * 2.1, 0.0, 0.9))
+
+	var is_idle_pickable := can_pickup() and speed < 0.35
+	var t_idle := Time.get_ticks_msec() * 0.0042 + _idle_seed
+	var idle_bob := 0.0
+	var idle_sc := 0.0
+	if is_idle_pickable:
+		idle_bob = absf(sin(t_idle)) * 0.025
+		idle_sc = sin(t_idle * 2.0) * 0.03
+
+	var sy := clampf((1.0 + 0.38 * stretch + idle_sc) * (1.0 - _squash), 0.52, 1.65)
+	var sxz := (1.0 - 0.16 * stretch - idle_sc * 0.5) * (1.0 + _squash * 0.58)
+	var sx := clampf(sxz * (1.0 + _wobble * 0.55), 0.58, 1.24)
+	var sz := clampf(sxz * (1.0 - _wobble * 0.55), 0.58, 1.24)
+
+	# 2) orientação do eixo de deformação no nó pai 'visual'
+	var deform_basis := Basis.IDENTITY
+	if speed > 0.25 and flight > 0.01:
+		var dir := linear_velocity / speed
+		var ref := Vector3.FORWARD if absf(dir.dot(Vector3.FORWARD)) < 0.95 else Vector3.RIGHT
+		var bx := ref.cross(dir).normalized()
+		var bz := bx.cross(dir).normalized()
+		var flight_align := Basis(bx, dir, bz)
+		var q_align := Quaternion.IDENTITY.slerp(flight_align.get_rotation_quaternion(), flight)
+		deform_basis = Basis(q_align)
+	var basis := deform_basis * Basis.from_scale(Vector3(sx, sy, sz))
+
+	# 2b) squash direcional no eixo do impacto (chão/objeto/jogador), com clamps duros
+	var axis := Vector3.UP
+	if _squash_axis.length_squared() > 0.0001:
+		axis = _squash_axis.normalized()
+	var sd := clampf(_squash, -0.30, 0.42)
+	var along := clampf(1.0 - sd * 0.45, 0.74, 1.18)
+	var across := clampf(1.0 + sd * 0.24, 0.88, 1.14)
+	if absf(along - across) > 0.0001:
+		var w := along - across
+		var outer := Basis(axis * axis.x, axis * axis.y, axis * axis.z)
+		var tensor := Basis(
+			Vector3(across, 0.0, 0.0) + outer.x * w,
+			Vector3(0.0, across, 0.0) + outer.y * w,
+			Vector3(0.0, 0.0, across) + outer.z * w
+		)
+		basis = tensor * basis
+	basis = Basis(basis.x.limit_length(1.65), basis.y.limit_length(1.65), basis.z.limit_length(1.65))
+	visual.global_transform = Transform3D(basis, _visual_pos + Vector3(0.0, idle_bob, 0.0))
+
+	# 3) rotação PURA da superfície no filho '_mesh_instance' (rolamento/giro)
+	var flat_vel := Vector3(linear_velocity.x, 0.0, linear_velocity.z)
+	var flat_speed := flat_vel.length()
+	if flat_speed > 0.05 and delta > 0.0:
+		var roll_axis := Vector3.UP.cross(flat_vel / flat_speed)
+		if roll_axis.length_squared() > 0.0001:
+			var roll_angle := (flat_speed * delta) / RADIUS
+			_roll_quat = (Quaternion(roll_axis.normalized(), roll_angle) * _roll_quat).normalized()
+
+	if speed > 0.25 and delta > 0.0:
+		_twist += delta * (4.5 + speed * 0.85)
+		_pitch_spin += delta * (3.0 + speed * 0.45)
+
+	if _mesh_instance:
+		var air_spin_q := (Basis(Vector3.UP, _twist) * Basis(Vector3.RIGHT, _pitch_spin * 0.45)).get_rotation_quaternion()
+		_mesh_instance.basis = Basis(_roll_quat.slerp(air_spin_q, flight))
+
+	# 4) smear nativo no shader + afterimage periódico em super arremessos
+	var target_smear := 0.0
+	if state == BallState.FLYING and speed > 11.5:
+		target_smear = clampf((speed - 11.5) * 0.085, 0.0, 1.35)
+		if is_pass:
+			target_smear *= 0.40
+		elif attack_profile in [AttackProfile.POWER, AttackProfile.PARRY, AttackProfile.VOLLEY]:
+			target_smear = minf(target_smear * 1.25, 1.65)
+	_smear_current = lerpf(_smear_current, target_smear, clampf(delta * 20.0, 0.0, 1.0))
+
+	if state == BallState.FLYING and not is_pass and speed > 21.5 and _ghost_cd <= 0.0 and _mesh_instance and _camera_distance_sq() > 25.0:
+		_ghost_cd = 0.085
+		SmearFX.spawn_ball_afterimage(
+			_mesh_instance, -linear_velocity.normalized(),
+			Color(0.95, 0.95, 0.94), 0.18, 0.85,
+			Color(0.96, 0.97, 0.98), get_parent()
+		)
+
+	if _ball_mat:
+		_ball_mat.set_shader_parameter("hit_flash", _hit_flash)
+		_ball_mat.set_shader_parameter("impact_frame", 1.0 if _impact_frame_timer > 0.0 else 0.0)
+		_ball_mat.set_shader_parameter("pickable_pulse", 1.0 if is_idle_pickable else 0.0)
+		_ball_mat.set_shader_parameter("spin_twist", clampf(speed * 0.06, 0.0, 1.35) if state == BallState.FLYING else 0.0)
+		_ball_mat.set_shader_parameter("smear_strength", _smear_current)
+		_ball_mat.set_shader_parameter("velocity_world", linear_velocity)
+		if speed > 0.1:
+			_ball_mat.set_shader_parameter("smear_dir_world", linear_velocity / speed)
+		var pickup_glow := 0.0
+		if is_idle_pickable:
+			pickup_glow = 0.16 + 0.10 * (0.5 + 0.5 * sin(t_idle * 3.2))
+		_ball_mat.set_shader_parameter("pickup_glow", pickup_glow)
+		var charge := clampf((speed - 13.0) / 11.0, 0.0, 0.85) if state == BallState.FLYING and not is_pass else 0.0
+		if attack_profile in [AttackProfile.PARRY, AttackProfile.VOLLEY]:
+			charge = maxf(charge, 0.85)
+		_ball_mat.set_shader_parameter("charge_level", charge)
+
+func _camera_distance_sq() -> float:
+	if not is_inside_tree():
+		return 1e12
+	var vp := get_viewport()
+	if vp == null:
+		return 1e12
+	var cam := vp.get_camera_3d()
+	if cam == null:
+		return 1e12
+	return cam.global_position.distance_squared_to(_visual_pos)
+
+func _update_trail() -> void:
+	if _trail_node == null:
+		return
+	var speed := linear_velocity.length()
+	var active_flight := state == BallState.FLYING and speed > 5.0
+
+	# Perto da câmera a fita vira uma parede branca; esconde em vez de cobrir a tela.
+	if _camera_distance_sq() < 5.06:
+		_trail_points.clear()
+		_trail_has_last = false
+		_trail_mesh.clear_surfaces()
+		_trail_node.visible = false
+		if _sparks:
+			_sparks.emitting = false
+		return
+	if not _trail_node.visible:
+		_trail_node.visible = true
+
+	if _sparks:
+		_sparks.global_position = _visual_pos
+		var spark_ratio := clampf(remap(speed, 10.0, 26.0, 0.0, 1.0), 0.0, 1.0) if active_flight else 0.0
+		_sparks.amount_ratio = spark_ratio * (0.40 if is_pass else 1.0)
+		_sparks.emitting = spark_ratio > 0.08
+
+	if active_flight:
+		var cur := _visual_pos
+		if _trail_has_last and cur.distance_squared_to(_trail_last_pos) > 4.0:
+			_trail_points.clear()
+			_trail_has_last = false
+		if not _trail_has_last:
+			_trail_last_pos = cur
+			_trail_has_last = true
+			_trail_points.append({"pos": cur, "time": _trail_time, "dist": _trail_cum_dist})
+		else:
+			var d := cur.distance_to(_trail_last_pos)
+			if d >= TRAIL_SAMPLE_DIST:
+				_trail_cum_dist += d
+				_trail_points.append({"pos": cur, "time": _trail_time, "dist": _trail_cum_dist})
+				_trail_last_pos = cur
+				while _trail_points.size() > TRAIL_MAX_POINTS:
+					_trail_points.pop_front()
+
+	var had_points := not _trail_points.is_empty()
+	while not _trail_points.is_empty():
+		if _trail_time - float(_trail_points[0]["time"]) > TRAIL_LIFETIME:
+			_trail_points.pop_front()
+		else:
+			break
+
+	if _trail_points.size() < 2:
+		if had_points:
+			_trail_mesh.clear_surfaces()
+		return
+
+	_rebuild_trail_mesh(speed)
+
+func _rebuild_trail_mesh(speed: float) -> void:
+	_trail_mesh.clear_surfaces()
+	var n := _trail_points.size()
+	if n < 2:
+		return
+
+	var damage_f := clampf(damage / 25.0, 0.8, 1.25)
+	var speed_factor := clampf(remap(speed, 5.0, 24.0, 0.55, 1.35), 0.55, 1.35)
+	var base_half_w := RADIUS * (0.45 if is_pass else (1.42 if attack_profile in [AttackProfile.POWER, AttackProfile.PARRY, AttackProfile.VOLLEY] else 1.20))
+	base_half_w *= speed_factor * (0.90 + 0.10 * damage_f)
+	if _trail_mat:
+		_trail_mat.set_shader_parameter("intensity", clampf(remap(speed, 6.0, 24.0, 0.45, 1.25), 0.45, 1.25) * (0.80 if is_pass else 1.0))
+
+	var cam: Camera3D = get_viewport().get_camera_3d() if is_inside_tree() else null
+	var cam_pos := cam.global_position if cam != null else Vector3(0.0, 8.0, 20.0)
+
+	_trail_mesh.surface_begin(Mesh.PRIMITIVE_TRIANGLES)
+	for i in range(n - 1):
+		var p0: Vector3 = _trail_points[i]["pos"]
+		var p1: Vector3 = _trail_points[i + 1]["pos"]
+		var seg := p1 - p0
+		if seg.length_squared() < 0.00001:
+			continue
+		var fwd := seg.normalized()
+		var mid := (p0 + p1) * 0.5
+		var to_cam := cam_pos - mid
+		var side := fwd.cross(to_cam)
+		if side.length_squared() < 0.0001:
+			var ref := Vector3.UP if absf(fwd.dot(Vector3.UP)) < 0.92 else Vector3.RIGHT
+			side = fwd.cross(ref)
+		side = side.normalized()
+		var norm := side.cross(fwd).normalized()
+		if norm.dot(to_cam) < 0.0:
+			norm = -norm
+
+		var u0 := float(i) / float(n - 1)
+		var u1 := float(i + 1) / float(n - 1)
+		var age0 := 1.0 - clampf((_trail_time - float(_trail_points[i]["time"])) / TRAIL_LIFETIME, 0.0, 1.0)
+		var age1 := 1.0 - clampf((_trail_time - float(_trail_points[i + 1]["time"])) / TRAIL_LIFETIME, 0.0, 1.0)
+		var w0 := base_half_w * (0.15 + 0.85 * u0) * age0
+		var w1 := base_half_w * (0.15 + 0.85 * u1) * age1
+		var d0 := float(_trail_points[i]["dist"])
+		var d1 := float(_trail_points[i + 1]["dist"])
+
+		var alpha_mul := 0.55 if is_pass else 1.0
+		var c0 := Color(1.0, 1.0, 1.0, age0 * alpha_mul)
+		var c1 := Color(1.0, 1.0, 1.0, age1 * alpha_mul)
+
+		var a0 := p0 - side * w0
+		var b0 := p0 + side * w0
+		var a1 := p1 - side * w1
+		var b1 := p1 + side * w1
+
+		_trail_mesh.surface_set_normal(norm)
+		_trail_mesh.surface_set_color(c0)
+		_trail_mesh.surface_set_uv(Vector2(u0, 0.0))
+		_trail_mesh.surface_set_uv2(Vector2(d0, 0.0))
+		_trail_mesh.surface_add_vertex(a0)
+		_trail_mesh.surface_set_normal(norm)
+		_trail_mesh.surface_set_color(c0)
+		_trail_mesh.surface_set_uv(Vector2(u0, 1.0))
+		_trail_mesh.surface_set_uv2(Vector2(d0, 1.0))
+		_trail_mesh.surface_add_vertex(b0)
+		_trail_mesh.surface_set_normal(norm)
+		_trail_mesh.surface_set_color(c1)
+		_trail_mesh.surface_set_uv(Vector2(u1, 1.0))
+		_trail_mesh.surface_set_uv2(Vector2(d1, 1.0))
+		_trail_mesh.surface_add_vertex(b1)
+
+		_trail_mesh.surface_set_normal(norm)
+		_trail_mesh.surface_set_color(c0)
+		_trail_mesh.surface_set_uv(Vector2(u0, 0.0))
+		_trail_mesh.surface_set_uv2(Vector2(d0, 0.0))
+		_trail_mesh.surface_add_vertex(a0)
+		_trail_mesh.surface_set_normal(norm)
+		_trail_mesh.surface_set_color(c1)
+		_trail_mesh.surface_set_uv(Vector2(u1, 1.0))
+		_trail_mesh.surface_set_uv2(Vector2(d1, 1.0))
+		_trail_mesh.surface_add_vertex(b1)
+		_trail_mesh.surface_set_normal(norm)
+		_trail_mesh.surface_set_color(c1)
+		_trail_mesh.surface_set_uv(Vector2(u1, 0.0))
+		_trail_mesh.surface_set_uv2(Vector2(d1, 0.0))
+		_trail_mesh.surface_add_vertex(a1)
+	_trail_mesh.surface_end()
+
+func _update_shadow(delta: float = 0.0) -> void:
+	if _shadow_node == null or not is_instance_valid(_shadow_node):
+		return
+	var enabled := state != BallState.HELD and visible
+	if _shadow_node.has_method("update_shadow"):
+		_shadow_node.update_shadow(_visual_pos, enabled, delta)
+
+func _physics_process(delta: float) -> void:
+	if state == BallState.HELD:
+		return
+	if _clash_active:
+		_clash_timer -= delta
+		if _clash_timer <= 0.0:
+			_release_clash(false)
+		return
+	if _clash_cooldown > 0.0:
+		_clash_cooldown = maxf(0.0, _clash_cooldown - delta)
+	_frame_velocity = linear_velocity
+	_life += delta
+	if _impact_vfx_cd > 0.0:
+		_impact_vfx_cd = maxf(0.0, _impact_vfx_cd - delta)
+	if _pickup_delay > 0.0:
+		_pickup_delay -= delta
+		if _pickup_delay <= 0.0:
+			pickable = true
+
+	if not _hit_history.is_empty():
+		var expired: Array = []
+		for k in _hit_history:
+			var rem: float = float(_hit_history[k]) - delta
+			if rem <= 0.0:
+				expired.append(k)
+			else:
+				_hit_history[k] = rem
+		for k in expired:
+			_hit_history.erase(k)
+
+	var p := global_position
+	if absf(p.x) > 24.0 or absf(p.z) > 14.5 or p.y < -2.0:
+		reset_to_spawn()
+		return
+
+	if state == BallState.GROUND and linear_velocity.length_squared() < 1.0:
+		if _is_in_dead_zone(p):
+			_unreachable_timer += delta
+			if _unreachable_timer >= DEAD_BALL_RECOVERY_TIME:
+				reset_to_spawn()
+				return
+		else:
+			_unreachable_timer = 0.0
+	else:
+		_unreachable_timer = 0.0
+
+	if state == BallState.FLYING and game and game.is_playing():
+		_check_hits()
+		if state != BallState.FLYING:
+			return
+		if _life > 0.85 and linear_velocity.length() < 1.2:
+			state = BallState.GROUND
+			attack_profile = AttackProfile.NORMAL
+			is_pass = false
+			pass_target = null
+			ricochet_count = 0
+			pickable = true
+	_update_ground_motion(delta)
+	can_sleep = state == BallState.GROUND and _is_settled()
+	_last_pos = global_position
+
+func _update_ground_motion(delta: float) -> void:
+	if state != BallState.GROUND:
+		can_sleep = false
+		return
+	var grounded := global_position.y <= RADIUS + 0.10 and absf(linear_velocity.y) < 1.8
+	if not grounded:
+		return
+	var hv := Vector3(linear_velocity.x, 0.0, linear_velocity.z)
+	var hs := hv.length()
+	if hs > 0.45:
+		# rolagem sem escorregamento: omega = (up x v) / raio
+		var target_spin := Vector3.UP.cross(hv / hs) * (hs / RADIUS)
+		angular_velocity = angular_velocity.lerp(target_spin, clampf(delta * 9.0, 0.0, 1.0))
+
+func _is_in_dead_zone(p: Vector3) -> bool:
+	# Presa acima da altura alcançável (ex.: topo de mureta)
+	if p.y >= 1.35:
+		return true
+	var hx: float = float(game.COURT_HX) if game != null and "COURT_HX" in game else 18.0
+	var hz: float = float(game.COURT_HZ) if game != null and "COURT_HZ" in game else 9.0
+	var outer_z: float = float(game.OUTER_Z) if game != null and "OUTER_Z" in game else 10.5
+	# Dentro da quadra interna (alcançável por internos até ±17.3 em X e ±8.3 em Z + raio 1.35)
+	var in_inner_reach := absf(p.x) <= (hx - 0.1) and absf(p.z) <= (hz + 0.5)
+	# Dentro da faixa lateral dos externos (X até ±17.8, Z próximo de ±outer_z)
+	var in_outer_reach := absf(p.x) <= (hx - 0.1) and absf(absf(p.z) - outer_z) <= 1.05
+	return not (in_inner_reach or in_outer_reach)
+
+func _is_settled() -> bool:
+	if state != BallState.GROUND:
+		return false
+	if global_position.y > RADIUS + 0.10:
+		return false
+	return linear_velocity.length() < 0.18 and angular_velocity.length() < 1.0
+
+func _check_hits() -> void:
+	if not is_inside_tree():
+		return
+	var world := get_world_3d()
+	if world == null:
+		return
+	var space := world.direct_space_state
+	if space == null:
+		return
+	var hit_mask := (HIT_LAYER | OUTER_LAYER) if is_pass else HIT_LAYER
+	_ray_query.collision_mask = hit_mask
+	_hit_shape_query.collision_mask = hit_mask
+	var start := _last_pos
+	var end := global_position
+	var dist := start.distance_to(end)
+	# subdivide a varredura para bolas muito rápidas não atravessarem jogadores
+	var steps := clampi(int(ceil(dist / SWEEP_STEP)), 1, SWEEP_MAX_STEPS)
+	var prev := start
+	for i in range(1, steps + 1):
+		var t := float(i) / float(steps)
+		var sample := start.lerp(end, t)
+		if prev.distance_squared_to(sample) > 0.000001:
+			_ray_query.from = prev
+			_ray_query.to = sample
+			var hit: Dictionary = space.intersect_ray(_ray_query)
+			if not hit.is_empty():
+				if _handle_player_hit(hit.get("collider"), hit.get("position", sample)):
+					return
+		_hit_shape_query.transform = Transform3D(Basis.IDENTITY, sample)
+		var overlaps := space.intersect_shape(_hit_shape_query, 4)
+		for result in overlaps:
+			if _handle_player_hit(result.get("collider"), sample):
+				return
+		prev = sample
+
+func _handle_player_hit(collider, pos: Vector3) -> bool:
+	if collider == null or not is_instance_valid(collider):
+		return false
+	if not collider.has_method("is_inner"):
+		return false
+	if not collider.alive:
+		return false
+	if collider == thrown_by and ricochet_count == 0:
+		return false
+	if _hit_history.has(collider.get_instance_id()):
+		return false
+	if collider.team == team:
+		if is_pass and state == BallState.FLYING:
+			# O passe só pode ser recebido pelo alvo declarado. Um aliado
+			# fora do alvo não intercepta a bola no meio do trajeto.
+			if pass_target != null and is_instance_valid(pass_target) and collider != pass_target:
+				return false
+			if game != null and game.has_method("on_pass_received"):
+				game.on_pass_received(collider, self)
+			return true
+		return false
+	if is_pass or not collider.is_inner():
+		return false
+	if game == null or not game.is_playing():
+		return false
+
+	var speed := linear_velocity.length()
+	var dir := linear_velocity.normalized() if speed > 0.01 else Vector3.UP
+	_impact(0.36, dir)
+	_last_impact_speed = speed
+
+	var catch_timer := 0.0
+	var already_holding := false
+	if "catch_timer" in collider:
+		catch_timer = float(collider.catch_timer)
+	if "has_ball" in collider:
+		already_holding = bool(collider.has_ball)
+	if catch_timer <= 0.0 or already_holding:
+		hit_player.emit(pos, speed)
+
+	var push := Vector3.ZERO
+	if linear_velocity.length_squared() > 0.01:
+		push = linear_velocity.normalized() * (RADIUS * 1.1)
+	if game.has_method("spawn_impact_vfx"):
+		game.spawn_impact_vfx(pos, speed)
+	if game.has_method("on_ball_hit"):
+		game.on_ball_hit(collider, self, pos - push)
+	return true
+
+func _ensure_fx() -> void:
+	if _fx != null and is_instance_valid(_fx):
+		return
+	if not is_inside_tree():
+		return
+	_fx = BALL_IMPACT_FX_SCRIPT.new()
+	_fx.name = (name + "FX") if name != "" else "BallFX"
+	var parent := get_parent()
+	if parent != null and parent.is_inside_tree() and not parent.is_queued_for_deletion():
+		parent.add_child(_fx)
+	else:
+		add_child(_fx)
+
+func _clear_fx() -> void:
+	_clear_trail()
+	for n in _transient_rings:
+		if is_instance_valid(n):
+			n.queue_free()
+	_transient_rings.clear()
+	if _shadow_node != null and is_instance_valid(_shadow_node):
+		if _shadow_node.has_method("hide_shadow"):
+			_shadow_node.hide_shadow()
+		else:
+			_shadow_node.visible = false
+	if _fx != null and is_instance_valid(_fx):
+		_fx.clear_all()
+
+func _exit_tree() -> void:
+	for n in _transient_rings:
+		if is_instance_valid(n):
+			n.queue_free()
+	_transient_rings.clear()
+	if _fx != null and is_instance_valid(_fx):
+		_fx.queue_free()
+		_fx = null
+
+
