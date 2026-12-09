@@ -21,6 +21,7 @@ const MIN_RELATIVE_SPEED := 1.8
 const RESTITUTION := 0.36
 const COOLDOWN := 0.35
 const NORMAL_LIFE := 0.22
+const NORMAL_EVENT_DEDUPE := 0.12
 
 var game: Node = null
 var verbose := false
@@ -36,11 +37,15 @@ var _layer: CanvasLayer = null
 var _next_id := 1
 var _last_normal_frame := -10
 var _last_triple_frame := -10
+var _pre_velocities: Dictionary = {}
+var _pre_prev_velocities: Dictionary = {}
+var _normal_events: Dictionary = {}
 
 
 func setup(p_game: Node) -> void:
 	game = p_game
 	process_mode = Node.PROCESS_MODE_PAUSABLE
+	process_priority = -1000
 	_layer = CanvasLayer.new()
 	_layer.name = "PowerClashCanvas"
 	_layer.layer = 4
@@ -56,6 +61,7 @@ func setup(p_game: Node) -> void:
 func _physics_process(delta: float) -> void:
 	if game == null or not is_instance_valid(game):
 		return
+	_snapshot_pre_velocities()
 	if game.has_method("is_clash_clock_running") and not bool(game.call("is_clash_clock_running")):
 		if sessions.size() > 0 and game.match_state in [0, 3]: # MENU, RESULT
 			end_all("match_end")
@@ -83,15 +89,7 @@ func _process(_delta: float) -> void:
 			continue
 		var r = s.renderer
 		if r != null and is_instance_valid(r):
-			var vt: float
-			if int(s.phase) == 1:
-				vt = minf(float(s.time) + frac * dt, 1.5)
-			elif int(s.phase) == 2:
-				vt = minf(float(s.phase_time) + frac * dt, 0.36)
-			elif int(s.phase) == 3:
-				vt = minf(float(s.phase_time) + frac * dt, 0.22)
-			else:
-				vt = float(s.phase_time)
+			var vt: float = s.visual_reference_time(frac, dt)
 			r.call("set_phase", int(s.phase), vt, String(s.end_reason))
 	for e in normal_fx:
 		var r2 = e["renderer"]
@@ -138,7 +136,7 @@ func report_contact(a: Node, b: Node) -> void:
 		# Triple Impact: never instantiate the sustained crown.
 		var c: Vector3 = (a.global_position + b.global_position) * 0.5
 		var ax: Vector3 = a.global_position - b.global_position
-		_emit_normal(c, ax, comp.size())
+		_emit_normal(c, ax, comp.size(), comp)
 		return
 
 	var pre_a := _pre_velocity(a)
@@ -251,7 +249,7 @@ func _release_provisional_normal(p: Dictionary, count: int) -> void:
 	a.set("_clash_cooldown", COOLDOWN)
 	b.set("_clash_cooldown", COOLDOWN)
 	var axis: Vector3 = a.global_position - b.global_position
-	_emit_normal(p["contact"], axis, count)
+	_emit_normal(p["contact"], axis, count, [a, b])
 	if count >= 4:
 		pending_4plus += 1
 		print("POWER_CLASH_PENDING_4PLUS count=%d contact=%s" % [count, str(p["contact"])])
@@ -273,14 +271,26 @@ func _break_session(s, owner_ball: Node, third_ball: Node) -> void:
 # ---------------------------------------------------------------------------
 # Normal impact (triple / 4+ only)
 # ---------------------------------------------------------------------------
-func _emit_normal(contact: Vector3, axis: Vector3, count: int) -> void:
-	var frame := Engine.get_physics_frames()
-	if frame == _last_normal_frame:
+func _emit_normal(contact: Vector3, axis: Vector3, count: int, participants: Array = []) -> void:
+	# Deduplica o MESMO evento físico (mesmas bolas), não o frame inteiro.
+	# Duas colisões independentes no mesmo tick continuam emitindo dois efeitos.
+	var now := Time.get_ticks_msec() / 1000.0
+	for k in _normal_events.keys():
+		if now - float(_normal_events[k]) > NORMAL_EVENT_DEDUPE:
+			_normal_events.erase(k)
+	var ids := []
+	for b in participants:
+		if b != null and is_instance_valid(b):
+			ids.append(b.get_instance_id())
+	ids.sort()
+	var event_key := "%s|%d" % [str(ids), count]
+	if _normal_events.has(event_key):
 		return
-	_last_normal_frame = frame
-	_last_triple_frame = frame
+	_normal_events[event_key] = now
+	_last_normal_frame = Engine.get_physics_frames()
+	_last_triple_frame = _last_normal_frame
 	var renderer := RendererScript.new()
-	renderer.name = "PowerClashNormal_%d" % frame
+	renderer.name = "PowerClashNormal_%d" % _last_normal_frame
 	_root.add_child(renderer)
 	renderer.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	var ax: Vector3 = axis.normalized() if axis.length_squared() > 0.0001 else Vector3.RIGHT
@@ -317,11 +327,12 @@ func end_for_ball(ball: Node, reason: String) -> void:
 			p["a"].call("clash_provisional_abort", true)
 			p["b"].call("clash_provisional_abort", true)
 			return
-	var s = _session_for(ball)
-	if s != null:
-		s.end(reason, "none")
-		s.dispose()
-		sessions.erase(s)
+	for s in sessions.duplicate():
+		if is_instance_valid(s) and s.contains(ball):
+			s.end(reason, "none")
+			s.dispose()
+			sessions.erase(s)
+			return
 
 
 func end_all(reason: String) -> void:
@@ -367,10 +378,31 @@ func _is_active_ball(ball: Node) -> bool:
 
 
 func _pre_velocity(ball: Node) -> Vector3:
-	var v = ball.get("_frame_velocity")
-	if v is Vector3 and (v as Vector3).is_finite():
-		return v
-	return ball.linear_velocity
+	var cur = _pre_velocities.get(ball.get_instance_id(), null)
+	var prev = _pre_prev_velocities.get(ball.get_instance_id(), null)
+	var best: Vector3
+	if cur is Vector3 and (cur as Vector3).is_finite():
+		best = cur
+	elif prev is Vector3 and (prev as Vector3).is_finite():
+		best = prev
+	else:
+		var v = ball.get("_frame_velocity")
+		if v is Vector3 and (v as Vector3).is_finite():
+			return v
+		return ball.linear_velocity
+	if prev is Vector3 and (prev as Vector3).is_finite() and (prev as Vector3).length_squared() > best.length_squared():
+		best = prev
+	return best
+
+
+func _snapshot_pre_velocities() -> void:
+	_pre_prev_velocities = _pre_velocities
+	_pre_velocities = {}
+	if game == null or not "balls" in game:
+		return
+	for b in game.balls:
+		if b != null and is_instance_valid(b):
+			_pre_velocities[b.get_instance_id()] = b.linear_velocity
 
 
 func _cooldown(ball: Node) -> float:
@@ -380,7 +412,7 @@ func _cooldown(ball: Node) -> float:
 
 func _session_for(ball: Node):
 	for s in sessions:
-		if is_instance_valid(s) and s.contains(ball):
+		if is_instance_valid(s) and not s.ended and s.contains(ball):
 			return s
 	return null
 

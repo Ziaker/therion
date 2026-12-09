@@ -33,7 +33,7 @@ foreach ($scenario in $scenarios) {
     }
     $elapsed = [math]::Round(((Get-Date) - $started).TotalSeconds, 1)
     $out | Set-Content $log -Encoding utf8
-    if (-not $result) { $result = "TEST_RESULT {`"scenario`":`"$scenario`",`"ok`":false,`"error`":`"sem saída após 2 tentativas`"}" }
+    if (-not $result) { $failed++; $result = "TEST_RESULT {`"scenario`":`"$scenario`",`"ok`":false,`"error`":`"sem saída após 2 tentativas`"}" }
     $rows += [pscustomobject]@{ Scenario = $scenario; Exit = $code; Seconds = $elapsed; Result = $result }
     if ($code -ne 0) { $failed++ }
 }

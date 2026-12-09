@@ -36,6 +36,7 @@ var _hp_active: Array = [[false, false, false], [false, false, false]]
 
 var context: Dictionary = {}
 var context_override: Dictionary = {}
+var _clash_session = null
 var announce: Dictionary = {"text": "", "sub": "", "remaining": 0.0, "alpha": 0.0, "duration": 1.3}
 var pulse_t := 0.0
 
@@ -375,15 +376,21 @@ func _advance(delta: float) -> bool:
 
 	if not context_override.is_empty():
 		var rem := float(context_override.get("remaining", 0.0))
-		if rem > 0.0:
+		var is_clash := str(context_override.get("kind", "")) == "clash"
+		if is_clash and _clash_session != null and is_instance_valid(_clash_session) and not _clash_session.ended:
+			# Relógio autoritativo do clash: para durante o hitstop.
+			rem = maxf(0.0, float(_clash_session.time_left()))
+			context_override["remaining"] = rem
+		elif rem > 0.0:
 			rem = maxf(0.0, rem - delta)
 			context_override["remaining"] = rem
-			if str(context_override.get("kind", "")) == "clash":
+		if rem > 0.0 or is_clash:
+			if is_clash:
 				context_override["sub"] = "PRESSÃO EM EQUILÍBRIO · %.2f s" % rem
 			changed = true
-			if rem <= 0.0:
-				context_override = {}
-				context = _context_for(snapshot)
+		if rem <= 0.0:
+			context_override = {}
+			context = _context_for(snapshot)
 
 	var ready := bool(context.get("ready", false))
 	if ready:
@@ -567,12 +574,14 @@ func _on_event(event: HudEvent) -> void:
 			if event.value == 1 and event.reason == "manual":
 				_show_announce("TROCA!", "CONTROLE · %s" % _display_name(event.team, event.index))
 		HudEvent.Kind.CLASH_STARTED:
+			_clash_session = _find_clash_session(int(event.value))
 			_show_announce("CLASH!", "PRESSÃO EM EQUILÍBRIO")
 			announce["remaining"] = 0.44
 			announce["duration"] = 0.44
-			_set_context_override("BOLAS EM CHOQUE", "CLASH!", "PRESSÃO EM EQUILÍBRIO · 1.50 s",
-				"CHOQUE EM CURSO", 1.5, "clash")
+			_set_context_override("BOLAS EM CHOQUE", "CLASH!", "PRESSÃO EM EQUILÍBRIO · 1.00 s",
+				"CHOQUE EM CURSO", 1.0, "clash")
 		HudEvent.Kind.CLASH_ENDED:
+			_clash_session = null
 			if not context_override.is_empty() and str(context_override.get("kind", "")) == "clash":
 				context_override = {}
 	context = _context_for(snapshot)
@@ -624,6 +633,18 @@ func _set_context_override(label: String, big: String, sub: String, notice: Stri
 		"remaining": remaining,
 	}
 	_needs_draw = true
+
+
+func _find_clash_session(id: int):
+	if game == null or id <= 0:
+		return null
+	var director = game.get("power_clash_director")
+	if director == null or not is_instance_valid(director):
+		return null
+	for s in director.get("sessions"):
+		if is_instance_valid(s) and int(s.id) == id:
+			return s
+	return null
 
 
 func _is_relevant(event: HudEvent) -> bool:

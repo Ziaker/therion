@@ -1055,9 +1055,11 @@ func _end_match(winner_team: int, reason: String) -> void:
 	if match_state == MatchState.RESULT:
 		return
 	match_state = MatchState.RESULT
+	# Primeiro devolve o estado congelado do hitstop; depois libera o clash.
+	# A ordem inversa re-freezava bolas que o clash acabou de soltar.
+	_end_hitstop()
 	if power_clash_director != null and power_clash_director.has_method("end_all"):
 		power_clash_director.end_all("match_end")
-	_end_hitstop()
 	get_tree().paused = false
 	for _t in [0, 1]:
 		for _p in inner_team[_t]:
@@ -1839,6 +1841,51 @@ func _handle_cmdline() -> void:
 		_capture_focus = inner_team[1][0]
 		_snap_camera()
 		await get_tree().create_timer(7.0).timeout
+		get_tree().quit()
+		return
+	if args.has("--showcase-dodge"):
+		_autoplay = true
+		start_match()
+		await get_tree().create_timer(1.0).timeout
+		var md = inner_team[1][0]
+		_capture_focus = md
+		_snap_camera()
+		var t := 0.0
+		var next_dash := 2.0
+		while t < 60.0:
+			await get_tree().create_timer(0.5).timeout
+			t += 0.5
+			if t >= next_dash:
+				if is_instance_valid(md) and md.has_method("force_mummy_dash"):
+					md.force_mummy_dash()
+				next_dash += 9.0
+		get_tree().quit()
+		return
+	if args.has("--showcase-dodge-slow"):
+		_autoplay = true
+		start_match()
+		await get_tree().create_timer(1.0).timeout
+		var md = inner_team[1][0]
+		if camera_engine and camera_engine.has_method("set_enabled"):
+			camera_engine.set_enabled(false)
+		var start := Vector3(-8.0, 0.03, 0.0)
+		md.global_position = start
+		md.velocity = Vector3.ZERO
+		_capture_focus = md
+		camera.global_position = start + Vector3(0, 2.6, 6.5)
+		camera.look_at(start + Vector3(0, 1.0, 0), Vector3.UP)
+		camera.current = true
+		var dashes := 10
+		for i in range(dashes):
+			md.global_position = start
+			md.velocity = Vector3.ZERO
+			await get_tree().create_timer(1.2).timeout
+			Engine.time_scale = 0.18
+			md.force_mummy_dash()
+			await get_tree().create_timer(2.6).timeout
+			Engine.time_scale = 1.0
+			await get_tree().create_timer(1.8).timeout
+		await get_tree().create_timer(1.0).timeout
 		get_tree().quit()
 		return
 	if args.has("--audit-mummy"):
