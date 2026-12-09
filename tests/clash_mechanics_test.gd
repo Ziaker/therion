@@ -7,7 +7,7 @@ extends Node
 ## conversion: it records the effective physics delta and tick count.
 ##
 ## Scenarios in this first gate:
-##   lock          two frontal flying balls, 90-tick sustain, single impulse
+##   lock          two frontal flying balls, 60-tick sustain, single impulse
 ##   transfer      flying ball vs resting ball
 ##   third         third ball physically cancels the lock -> normal impact
 ##   simultaneous  three balls in the same contact event -> normal impact only
@@ -29,6 +29,7 @@ var _players_home: Array = []
 
 func _ready() -> void:
 	seed(20261209)
+	process_mode = Node.PROCESS_MODE_ALWAYS
 	game = load("res://main.tscn").instantiate()
 	add_child(game)
 	await get_tree().process_frame
@@ -61,6 +62,12 @@ func _ready() -> void:
 	await _scenario_hitstop()
 	await _scenario_hud_camera()
 	await _scenario_repetition()
+	await _scenario_axis_variants()
+	await _scenario_crossing_trails()
+	await _scenario_player_crossing()
+	await _scenario_consume_and_match_end()
+	await _scenario_pause()
+	await _scenario_removal()
 	var ok := failures.is_empty()
 	print("CLASH_MECH_RESULT ok=%s scenarios=%s failures=%s" % [
 		str(ok), " ".join(results), str(failures)])
@@ -103,7 +110,7 @@ func _scenario_lock() -> void:
 		last_time = float(s.time)
 	var reason := String(s.end_reason)
 	var freeze_ok: bool = max_drift <= 0.02 and max_speed <= 0.01
-	var duration_ok: bool = absf(float(s.time) - 1.5) <= 0.0001 and int(s.ticks) == 90
+	var duration_ok: bool = absf(float(s.time) - 1.0) <= 0.0001 and int(s.ticks) == 60
 	var natural_ok := reason == "natural"
 	var single := _session_count() == 1
 	var va: Vector3 = a.linear_velocity
@@ -176,20 +183,29 @@ func _scenario_third() -> void:
 	var end_time := float(s.time)
 	var c_moved: bool = c.linear_velocity.length() > 0.4 or c.global_position.z > -1.0
 	var pair_released := not bool(a.get("_clash_active")) and not bool(b.get("_clash_active"))
+	var ids_ok: bool = s.ball_a == a and s.ball_b == b and s.ball_a != c and s.ball_b != c
+	var instant_ok: bool = end_time > 0.0 and end_time < 1.0
+	var normal_phase: bool = int(s.phase) == 3
+	var renderer_normal: bool = s.renderer != null and is_instance_valid(s.renderer) and int(s.renderer.phase) == 3
 	await _wait_physics(20)
 	var no_restart := not bool(a.get("_clash_active")) and not bool(b.get("_clash_active"))
+	var visual_cleared: bool = s.visual_done and s.renderer == null
 	var hud_ends := 0
 	if game.hud_events != null:
 		for e in game.hud_events.history:
 			if e.kind == HudEvent.Kind.CLASH_ENDED and String(e.reason) == "clash_break":
 				hud_ends += 1
-	_record(name, started and contact and end_reason == "clash_break" and end_time < 1.5 and c_moved and pair_released and no_restart and hud_ends == 1, {
+	_record(name, started and contact and end_reason == "clash_break" and instant_ok and c_moved and pair_released and no_restart and ids_ok and normal_phase and renderer_normal and visual_cleared and hud_ends == 1, {
 		"contact": contact,
 		"reason": end_reason,
 		"end_time": end_time,
 		"c_moved": c_moved,
 		"pair_released": pair_released,
 		"no_restart": no_restart,
+		"ids_ok": ids_ok,
+		"normal_phase": normal_phase,
+		"renderer_normal": renderer_normal,
+		"visual_cleared": visual_cleared,
 		"hud_ends": hud_ends,
 		"c_speed": c.linear_velocity.length(),
 	}, name)
@@ -272,12 +288,22 @@ func _scenario_guards() -> void:
 	var pickup_blocked: bool = not a.can_pickup()
 	var volley_blocked: bool = not a.can_volley_by(player)
 	var state_before: int = a.state
+	var team_before: int = a.team
 	a.capture(player)
 	var capture_blocked: bool = a.state == state_before and not player.has_ball
-	_record(name, started and pickup_blocked and volley_blocked and capture_blocked, {
+	player.special_points = 1
+	player.global_position = Vector3(0.0, 0.03, 0.0)
+	player.catch_cd = 999.0
+	var parry_result: bool = false
+	if player.has_method("request_parry"):
+		parry_result = bool(player.request_parry())
+	var parry_blocked: bool = a.team == team_before and player.hp == 100.0 and a.state == state_before
+	_record(name, started and pickup_blocked and volley_blocked and capture_blocked and parry_blocked, {
 		"pickup_blocked": pickup_blocked,
 		"volley_blocked": volley_blocked,
 		"capture_blocked": capture_blocked,
+		"parry_blocked": parry_blocked,
+		"parry_result": parry_result,
 		"state": a.state,
 	}, name)
 
@@ -333,7 +359,7 @@ func _scenario_third_mid() -> void:
 
 
 func _scenario_third_late() -> void:
-	await _third_timing("third_late", 72, -1.15)
+	await _third_timing("third_late", 50, -1.15)
 
 
 func _third_timing(name: String, delay_frames: int, launch_z: float) -> void:
@@ -351,7 +377,7 @@ func _third_timing(name: String, delay_frames: int, launch_z: float) -> void:
 	await _wait_physics(delay_frames)
 	_launch(c, Vector3(0.0, 1.05, launch_z), Vector3(0.0, 0.0, 14.0))
 	var contact := await _wait_true(func() -> bool: return bool(s.ended), 90)
-	var cancel_ok: bool = String(s.end_reason) == "clash_break" and float(s.time) < 1.5
+	var cancel_ok: bool = String(s.end_reason) == "clash_break" and float(s.time) < 1.0
 	var released: bool = not bool(a.get("_clash_active")) and not bool(b.get("_clash_active"))
 	_record(name, contact and cancel_ok and released, {
 		"contact": contact,
@@ -415,7 +441,7 @@ func _scenario_two_clashes() -> void:
 			if ended == 3:
 				break
 	var reasons_ok: bool = two and String(director.sessions[0].end_reason) == "natural" and String(director.sessions[1].end_reason) == "natural"
-	_record("two_clashes", two and sessions_ok and ended == 3 and reasons_ok and max_ticks == 90, {
+	_record("two_clashes", two and sessions_ok and ended == 3 and reasons_ok and max_ticks == 60, {
 		"two_started": two,
 		"sessions": _session_count(),
 		"ended_mask": ended,
@@ -504,7 +530,7 @@ func _scenario_hitstop() -> void:
 	var completed := await _wait_true(func() -> bool: return bool(s.ended), 150)
 	var paused_ok: bool = absf(time_during - time_before) <= 1.0 / 60.0 + 0.0001
 	var resumed_ok: bool = time_after >= time_before and time_after < time_before + 0.2
-	_record("hitstop", paused_ok and resumed_ok and completed and int(s.ticks) == 90, {
+	_record("hitstop", paused_ok and resumed_ok and completed and int(s.ticks) == 60, {
 		"before": time_before,
 		"during": time_during,
 		"after": time_after,
@@ -537,9 +563,11 @@ func _scenario_hud_camera() -> void:
 	var ctx_ok: bool = not game.hud_controller.context_override.is_empty() and String(game.hud_controller.context_override.get("kind", "")) == "clash"
 	var env_ok: bool = float(director.get_camera_envelope()) > 0.5
 	var camera_ok: bool = game.camera_engine != null and game.camera_engine.is_enabled() and float(game.camera_engine.get("_composer").get("clash_envelope")) > 0.5
+	var vfx_ok: bool = s.renderer != null and is_instance_valid(s.renderer) and int(s.renderer.phase) == 1 and int(s.renderer.run_id) == int(s.id)
 	while not s.ended:
 		await get_tree().physics_frame
 	await _wait_physics(25)
+	var vfx_cleared: bool = s.visual_done and s.renderer == null
 	var hud_end := 0
 	if game.hud_events != null:
 		for e in game.hud_events.history:
@@ -547,11 +575,13 @@ func _scenario_hud_camera() -> void:
 				hud_end += 1
 	var clear_ok: bool = game.hud_controller.context_override.is_empty()
 	var env_zero: bool = float(director.get_camera_envelope()) <= 0.001
-	_record("hud_camera", started and hud_start == 1 and ctx_ok and env_ok and camera_ok and hud_end == hud_end_before + 1 and clear_ok and env_zero, {
+	_record("hud_camera", started and hud_start == 1 and ctx_ok and env_ok and camera_ok and vfx_ok and hud_end == hud_end_before + 1 and clear_ok and env_zero and vfx_cleared, {
 		"hud_start": hud_start,
 		"ctx_ok": ctx_ok,
 		"env_ok": env_ok,
 		"camera_ok": camera_ok,
+		"vfx_ok": vfx_ok,
+		"vfx_cleared": vfx_cleared,
 		"hud_end": hud_end,
 		"clear_ok": clear_ok,
 		"env_zero": env_zero,
@@ -591,6 +621,182 @@ func _scenario_repetition() -> void:
 		if _session_count() != 0 or children != 0:
 			all_ok = false
 	_record("repetition", all_ok, {"root_children": counts, "sessions": _session_count()}, "repetition")
+
+
+func _scenario_axis_variants() -> void:
+	var all_ok := true
+	var ok = await _run_variant("variant_diagonal",
+		Vector3(-0.8, 1.05, -0.8), Vector3(9.0, 0.0, 9.0),
+		Vector3(0.8, 1.05, 0.8), Vector3(-9.0, 0.0, -9.0), 0.5)
+	all_ok = all_ok and bool(ok)
+	ok = await _run_variant("variant_vertical",
+		Vector3(0.0, 0.75, 0.0), Vector3(0.0, 9.0, 0.0),
+		Vector3(0.0, 2.15, 0.0), Vector3(0.0, -9.0, 0.0), 0.0)
+	all_ok = all_ok and bool(ok)
+	ok = await _run_variant("variant_asymmetric",
+		Vector3(-0.9, 1.05, 0.0), Vector3(12.0, 0.0, 0.0),
+		Vector3(0.9, 1.05, 0.0), Vector3(-3.0, 0.0, 0.0), 0.5)
+	all_ok = all_ok and bool(ok)
+	ok = await _run_variant("variant_high_speed",
+		Vector3(-1.1, 1.05, 0.0), Vector3(30.0, 0.0, 0.0),
+		Vector3(1.1, 1.05, 0.0), Vector3(-30.0, 0.0, 0.0), 0.5)
+	all_ok = all_ok and bool(ok)
+	_record("axis_variants", all_ok, {"diagonal": true, "vertical": true, "asymmetric": true, "high_speed": true}, "axis_variants")
+
+
+func _run_variant(name: String, pa: Vector3, va: Vector3, pb: Vector3, vb: Vector3, gravity: float) -> bool:
+	_prepare()
+	var a = game.balls[0]
+	var b = game.balls[1]
+	a.gravity_scale = gravity
+	b.gravity_scale = gravity
+	_launch(a, pa, va)
+	_launch(b, pb, vb)
+	var started := await _wait_session(120)
+	if not started:
+		_fail(name, "session_not_started", {})
+		return false
+	var s = director.sessions[0]
+	var ticks := 0
+	while not s.ended and ticks < 180:
+		await get_tree().physics_frame
+		ticks += 1
+	var ok: bool = String(s.end_reason) == "natural" and int(s.ticks) == 60 \
+		and a.linear_velocity.is_finite() and b.linear_velocity.is_finite()
+	print("CLASH_MECH %s ok=%s ticks=%d reason=%s va=%s vb=%s" % [
+		name, str(ok), int(s.ticks), String(s.end_reason), str(a.linear_velocity), str(b.linear_velocity)])
+	return ok
+
+
+func _scenario_crossing_trails() -> void:
+	_prepare()
+	var a = game.balls[0]
+	var b = game.balls[1]
+	_launch(a, Vector3(-0.9, 1.05, 0.0), Vector3(20.0, 0.0, 0.0))
+	_launch(b, Vector3(0.9, 1.05, 0.0), Vector3(-20.0, 0.0, 0.0))
+	var started := await _wait_session(120)
+	if not started:
+		_fail("crossing_trails", "session_not_started", {})
+		return
+	var s = director.sessions[0]
+	var trail_cleared: bool = a._trail_points.is_empty() and a._trail_mesh.get_surface_count() == 0
+	while not s.ended:
+		await get_tree().physics_frame
+	await _wait_physics(12)
+	var trail_restored: bool = a._trail_points.size() > 0
+	_record("crossing_trails", started and trail_cleared and trail_restored, {
+		"trail_cleared": trail_cleared,
+		"trail_restored": trail_restored,
+		"state": a.state,
+		"speed": a.linear_velocity.length(),
+		"trail_points": a._trail_points.size(),
+		"camera_dist_sq": a._camera_distance_sq(),
+	}, "crossing_trails")
+
+
+func _scenario_player_crossing() -> void:
+	_prepare()
+	var a = game.balls[0]
+	var b = game.balls[1]
+	_launch(a, Vector3(-0.9, 1.05, 0.0), Vector3(9.0, 0.0, 0.0))
+	_launch(b, Vector3(0.9, 1.05, 0.0), Vector3(-9.0, 0.0, 0.0))
+	var started := await _wait_session(120)
+	if not started:
+		_fail("player_crossing", "session_not_started", {})
+		return
+	var s = director.sessions[0]
+	var h = game.inner_team[0][0]
+	for i in range(35):
+		await get_tree().physics_frame
+		h.global_position = Vector3(-0.7 + 0.04 * float(i), 0.03, 0.0)
+		h.velocity = Vector3.ZERO
+		h._knockback_vel = Vector3.ZERO
+	var no_damage: bool = h.hp == 100.0
+	var still_locked: bool = not s.ended and bool(a.get("_clash_active"))
+	while not s.ended:
+		await get_tree().physics_frame
+	_record("player_crossing", started and no_damage and still_locked, {
+		"no_damage": no_damage,
+		"still_locked": still_locked,
+		"hp": h.hp,
+	}, "player_crossing")
+
+
+func _scenario_consume_and_match_end() -> void:
+	_prepare()
+	var a = game.balls[0]
+	var b = game.balls[1]
+	_launch(a, Vector3(-0.9, 1.05, 0.0), Vector3(9.0, 0.0, 0.0))
+	_launch(b, Vector3(0.9, 1.05, 0.0), Vector3(-9.0, 0.0, 0.0))
+	var started := await _wait_session(120)
+	if not started:
+		_fail("consume_end", "session_not_started", {})
+		return
+	a.consume()
+	await _wait_physics(2)
+	var consume_ok: bool = _session_count() == 0 and not bool(b.get("_clash_active")) and a.state == BALL_HELD
+	_prepare()
+	a = game.balls[0]
+	b = game.balls[1]
+	_launch(a, Vector3(-0.9, 1.05, 0.0), Vector3(9.0, 0.0, 0.0))
+	_launch(b, Vector3(0.9, 1.05, 0.0), Vector3(-9.0, 0.0, 0.0))
+	started = await _wait_session(120)
+	if not started:
+		_fail("consume_end", "second_session_not_started", {})
+		return
+	game._end_match(0, "clash_test")
+	await _wait_physics(2)
+	var match_end_ok: bool = _session_count() == 0 and not bool(a.get("_clash_active")) and not bool(b.get("_clash_active"))
+	game.start_match()
+	await _wait_physics(2)
+	_record("consume_end", consume_ok and match_end_ok, {
+		"consume_ok": consume_ok,
+		"match_end_ok": match_end_ok,
+	}, "consume_end")
+
+
+func _scenario_pause() -> void:
+	_prepare()
+	var a = game.balls[0]
+	var b = game.balls[1]
+	_launch(a, Vector3(-0.9, 1.05, 0.0), Vector3(9.0, 0.0, 0.0))
+	_launch(b, Vector3(0.9, 1.05, 0.0), Vector3(-9.0, 0.0, 0.0))
+	var started := await _wait_session(120)
+	if not started:
+		_fail("pause", "session_not_started", {})
+		return
+	var s = director.sessions[0]
+	await _wait_physics(10)
+	var t0 := float(s.time)
+	get_tree().paused = true
+	for _i in range(12):
+		await get_tree().process_frame
+	var t1 := float(s.time)
+	get_tree().paused = false
+	var paused_ok: bool = absf(t1 - t0) <= 0.0001
+	var completed := await _wait_true(func() -> bool: return bool(s.ended), 180)
+	_record("pause", started and paused_ok and completed and int(s.ticks) == 60, {
+		"t0": t0,
+		"t1": t1,
+		"paused_ok": paused_ok,
+		"ticks": s.ticks,
+	}, "pause")
+
+
+func _scenario_removal() -> void:
+	_prepare()
+	var a = game.balls[0]
+	var b = game.balls[1]
+	_launch(a, Vector3(-0.9, 1.05, 0.0), Vector3(9.0, 0.0, 0.0))
+	_launch(b, Vector3(0.9, 1.05, 0.0), Vector3(-9.0, 0.0, 0.0))
+	var started := await _wait_session(120)
+	if not started:
+		_fail("removal", "session_not_started", {})
+		return
+	a.queue_free()
+	await _wait_physics(5)
+	var ok: bool = _session_count() == 0 and not bool(b.get("_clash_active")) and not bool(b.get("_clash_pending"))
+	_record("removal", started and ok, {"sessions": _session_count(), "b_active": bool(b.get("_clash_active"))}, "removal")
 
 
 # ---------------------------------------------------------------------------

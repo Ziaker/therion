@@ -1,4 +1,4 @@
-﻿extends Node
+extends Node
 
 ## SuÃ­te CLI v5 â€” cenÃ¡rios determinÃ­sticos, fÃ­sica real, saÃ­da JSON e exit code.
 ## Uso: godot --headless --path <projeto> res://tests/cli_runner.tscn -- --test=<cenÃ¡rio>
@@ -516,9 +516,14 @@ func _run_air_invasion() -> void:
 	_neutralize(enemy)
 	var key := _key_toward_x(-1.0)
 	_key(key, true)
-	await _wait(0.05)
+	var grounded := false
+	for _i in range(30):
+		await get_tree().physics_frame
+		if h.is_on_floor():
+			grounded = true
+			break
 	_key(KEY_SPACE, true)
-	for _i in range(10):
+	for _i in range(20):
 		await get_tree().physics_frame
 		if not h.is_on_floor():
 			break
@@ -906,6 +911,13 @@ func _run_ai_air_controlled() -> void:
 	_neutralize(enemy)
 	_use_ai(ai)
 	ai._ai_throw_cd = 999.0
+	# Controlled invasion: force the AI's invade intent; the random decision is
+	# covered by the ai_usage scenario. This test verifies the airborne crossing.
+	ai._ai_jump_want = true
+	ai._ai_invade = true
+	ai._ai_invade_dir = Vector3(-1.0, 0.0, 0.0)
+	ai._ai_dir = Vector3(-1.0, 0.0, 0.0)
+	ai._ai_jump_cd = 0.0
 	var b = game.balls[0]
 	b.capture(ai)
 	ai.has_ball = true
@@ -1063,7 +1075,7 @@ func _run_ball_collision() -> void:
 	var checks := {
 		"collided_and_reversed": collided,
 		"clash_seen": clash_seen,
-		"clash_90_ticks": clash_ticks == 90,
+		"clash_60_ticks": clash_ticks == 60,
 		"both_flying": b1.state == 1 and b2.state == 1,
 		"impact_feedback": bounced,
 		"no_player_damage": no_damage,

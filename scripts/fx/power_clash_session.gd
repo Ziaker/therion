@@ -11,7 +11,8 @@ extends RefCounted
 ##
 ## Ball.gd never runs a second clash timer. The director ticks this object.
 
-const SUSTAIN := 1.5
+const SUSTAIN := 1.0
+const REFERENCE_SUSTAIN := 1.5
 const RELEASE := 0.36
 const NORMAL := 0.22
 const RESTITUTION := 0.36
@@ -25,6 +26,8 @@ var ball_a: Node = null
 var ball_b: Node = null
 var contact_point := Vector3.ZERO
 var axis := Vector3.RIGHT
+var basis_up := Vector3.UP
+var basis_side := Vector3.FORWARD
 var tint_a := Color("#66ecdd")
 var tint_b := Color("#ff8551")
 var comic := true
@@ -65,6 +68,12 @@ func setup(p_director: Node, p_game: Node, p_id: int, p_match_id: int,
 	ball_b = p_b
 	contact_point = p_contact
 	axis = p_axis.normalized() if p_axis.length_squared() > 0.0001 else Vector3.RIGHT
+	basis_up = Vector3.UP
+	basis_side = axis.cross(Vector3.UP)
+	if basis_side.length_squared() < 0.000001:
+		basis_side = axis.cross(Vector3.FORWARD)
+	basis_side = basis_side.normalized()
+	basis_up = basis_side.cross(axis).normalized()
 	tint_a = Color("#66ecdd")
 	tint_b = Color("#ff8551")
 	camera = p_game.camera if p_game != null and "camera" in p_game else null
@@ -90,6 +99,8 @@ func setup(p_director: Node, p_game: Node, p_id: int, p_match_id: int,
 	phase_time = 0.0
 	ball_a.call("clash_hold_begin", self)
 	ball_b.call("clash_hold_begin", self)
+	ball_a.call("clash_set_basis", 0, basis_up, basis_side, axis)
+	ball_b.call("clash_set_basis", 1, basis_up, basis_side, axis)
 	_configure_renderer()
 	if ball_a.has_method("_impact"):
 		ball_a.call("_impact", 0.42, normal)
@@ -107,7 +118,7 @@ func _configure_renderer() -> void:
 	if renderer == null or not is_instance_valid(renderer):
 		return
 	renderer.call("configure", id, match_id, contact_point, axis,
-		tint_a, tint_b, comic, camera)
+		tint_a, tint_b, comic, camera, basis_up, basis_side)
 	renderer.call("set_phase", 1, 0.0, "")
 
 
@@ -218,6 +229,23 @@ func camera_envelope() -> float:
 	return 0.0
 
 
+## The renderer keeps the approved HTML timeline (1.5 s). The mechanical hold
+## is 1.0 s, so sustain time is mapped to the reference timeline. Release and
+## normal durations stay at their approved 0.36 s / 0.22 s.
+func visual_reference_time(frac: float, dt: float) -> float:
+	match phase:
+		1:
+			var mapped := (time / SUSTAIN) * REFERENCE_SUSTAIN
+			var step := maxf(dt, 0.0) * (REFERENCE_SUSTAIN / SUSTAIN)
+			return minf(mapped + clampf(frac, 0.0, 1.0) * step, REFERENCE_SUSTAIN)
+		2:
+			return minf(phase_time + clampf(frac, 0.0, 1.0) * maxf(dt, 0.0), RELEASE)
+		3:
+			return minf(phase_time + clampf(frac, 0.0, 1.0) * maxf(dt, 0.0), NORMAL)
+		_:
+			return phase_time
+
+
 func contains(ball: Node) -> bool:
 	return ball != null and (ball == ball_a or ball == ball_b)
 
@@ -251,6 +279,9 @@ func debug_state() -> Dictionary:
 		"v_b_pre": v_b_pre,
 		"v_a_post": v_a_post,
 		"v_b_post": v_b_post,
+		"axis": axis,
+		"basis_up": basis_up,
+		"basis_side": basis_side,
 		"ball_a": String(ball_a.name) if ball_a != null and is_instance_valid(ball_a) else "",
 		"ball_b": String(ball_b.name) if ball_b != null and is_instance_valid(ball_b) else "",
 	}

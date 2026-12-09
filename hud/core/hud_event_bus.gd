@@ -230,7 +230,7 @@ func control_changed(old_player: Node, new_player: Node, reason: String) -> HudE
 func clash_started(session) -> HudEvent:
 	var fields := {
 		"value": int(session.id) if session != null else 0,
-		"amount": float(session.time_left()) if session != null else 1.5,
+		"amount": float(session.time_left()) if session != null else 1.0,
 		"reason": "sustain",
 		"ball_id": String(session.ball_a.name) if session != null and _valid(session.ball_a) else "",
 		"other_id": String(session.ball_b.name) if session != null and _valid(session.ball_b) else "",

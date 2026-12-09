@@ -21,6 +21,7 @@ const BALL_LAYER := 4
 const ACTIVE_MASK := 1 | BALL_LAYER
 const OUTER_LAYER := 8
 const DEAD_BALL_RECOVERY_TIME := 1.5
+const CLASH_HOLD_SECONDS := 1.0
 
 const TRAIL_LIFETIME := 0.28
 const TRAIL_SAMPLE_DIST := 0.14
@@ -105,6 +106,10 @@ var _clash_visual_time := 0.0
 var _clash_prev_freeze := false
 var _clash_saved_velocity := Vector3.ZERO
 var _clash_saved_angular := Vector3.ZERO
+var _clash_phase := 0
+var _clash_up := Vector3.UP
+var _clash_side := Vector3.RIGHT
+var _clash_axis := Vector3.RIGHT
 
 # Rastro 3D reutilizável com ImmediateMesh (sem alocar SurfaceTool a cada frame)
 var _trail_node: MeshInstance3D
@@ -941,7 +946,7 @@ func clash_hold_begin(session) -> void:
 	_clash_pending = false
 	_clash_active = true
 	_clash_session = session
-	_clash_timer = 1.5
+	_clash_timer = CLASH_HOLD_SECONDS
 	_clash_visual_time = 0.0
 	freeze = true
 	linear_velocity = Vector3.ZERO
@@ -955,7 +960,14 @@ func clash_promote(session) -> void:
 	_clash_active = true
 	_clash_session = session
 	if _clash_timer <= 0.0:
-		_clash_timer = 1.5
+		_clash_timer = CLASH_HOLD_SECONDS
+
+
+func clash_set_basis(phase: int, up: Vector3, side: Vector3, axis: Vector3) -> void:
+	_clash_phase = phase
+	_clash_up = up.normalized() if up.length_squared() > 0.000001 else Vector3.UP
+	_clash_side = side.normalized() if side.length_squared() > 0.000001 else Vector3.RIGHT
+	_clash_axis = axis.normalized() if axis.length_squared() > 0.000001 else Vector3.RIGHT
 
 
 func clash_hold_end(release_velocity: Vector3, release_angular: Vector3, apply := true) -> void:
@@ -1117,6 +1129,12 @@ func _update_visual(delta: float) -> void:
 		basis = tensor * basis
 	basis = Basis(basis.x.limit_length(1.65), basis.y.limit_length(1.65), basis.z.limit_length(1.65))
 	visual.global_transform = Transform3D(basis, _visual_pos + Vector3(0.0, idle_bob, 0.0))
+	if _clash_active:
+		var ct := _clash_visual_time
+		var cp := float(_clash_phase) * PI
+		var cosmetic := _clash_up * (sin(ct * 35.0 + cp) * 0.018) \
+			+ _clash_side * (cos(ct * 28.0 + cp) * 0.017)
+		visual.global_position += cosmetic
 
 	# 3) rotação PURA da superfície no filho '_mesh_instance' (rolamento/giro)
 	var flat_vel := Vector3(linear_velocity.x, 0.0, linear_velocity.z)

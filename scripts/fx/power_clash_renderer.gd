@@ -63,6 +63,8 @@ var tint_b: Color = TINT[1]
 var comic_fx := true
 var camera_override: Camera3D = null
 var end_reason := ""
+var external_up := Vector3.ZERO
+var external_side := Vector3.ZERO
 
 # --- authoritative presentation state ---
 var phase: int = Phase.NONE
@@ -86,7 +88,8 @@ func _ready() -> void:
 
 func configure(p_run_id: int, p_match_id: int, p_contact: Vector3, p_axis: Vector3,
 		p_tint_a: Color = TINT[0], p_tint_b: Color = TINT[1],
-		p_comic: bool = true, p_camera: Camera3D = null) -> void:
+		p_comic: bool = true, p_camera: Camera3D = null,
+		p_up: Vector3 = Vector3.ZERO, p_side: Vector3 = Vector3.ZERO) -> void:
 	run_id = p_run_id
 	match_id = p_match_id
 	contact_point = p_contact
@@ -95,6 +98,8 @@ func configure(p_run_id: int, p_match_id: int, p_contact: Vector3, p_axis: Vecto
 	tint_b = p_tint_b
 	comic_fx = p_comic
 	camera_override = p_camera
+	external_up = p_up
+	external_side = p_side
 	_build_basis()
 	queue_redraw()
 
@@ -140,6 +145,15 @@ func metrics() -> Dictionary:
 
 func _build_basis() -> void:
 	_axis = clash_axis.normalized() if clash_axis.length_squared() > 0.0001 else Vector3.RIGHT
+	# External basis is supplied by the session; it is projected exactly like
+	# the HTML U/B vectors. Fall back to the canonical construction if absent.
+	if external_up.length_squared() > 0.000001 and external_side.length_squared() > 0.000001:
+		_up = external_up.normalized()
+		_side = external_side - _axis * external_side.dot(_axis)
+		if _side.length_squared() > 0.000001:
+			_side = _side.normalized()
+			_up = _side.cross(_axis).normalized()
+			return
 	# Canonical HTML basis: B = cross(AX, worldUp). When the axis is nearly
 	# vertical, worldUp is unusable, so a stable fallback keeps B non-zero.
 	var up_hint := Vector3.UP
