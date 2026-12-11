@@ -1,4 +1,5 @@
 extends CanvasLayer
+const _UserPaths = preload("res://scripts/core/user_paths.gd")
 
 ## Options screen for Dodgeball 3v3.
 ## All UI, persistence, preview and ball palette application live in this file.
@@ -21,6 +22,8 @@ const TERRA := Color("#c65f3e")
 const TERRA_LIGHT := Color("#ef9a78")
 const YELLOW := Color("#ffe066")
 const CREAM := Color("#f4f1de")
+
+const BallPresets = preload("res://scripts/match/ball_presets.gd")
 
 const BALL_COLORS := [
 	{"key": "base_color", "label": "Cor base", "group": "surface", "uniform": "base_color", "default": Color(1.0, 0.541, 0.239), "preview": "ball"},
@@ -70,6 +73,11 @@ var _ball_group_buttons: Dictionary = {}
 var _ball_group_bodies: Dictionary = {}
 
 var _colors: Dictionary = {}
+## Paleta escolhida pelo jogador; guardada a parte quando a paleta aleatoria por partida esta ligada.
+var _manual_colors: Dictionary = {}
+var _random_each_match := false
+var _random_toggle: Button = null
+var _rng := RandomNumberGenerator.new()
 var _color_pickers: Dictionary = {}
 var _color_previews: Dictionary = {}
 var _color_hex_labels: Dictionary = {}
@@ -91,8 +99,17 @@ var _shake_scale := 1.0
 var _distant_shake := true
 var _energy_conservation := true
 var _hitstop_enabled := true
+var _helix_enabled := true
+var _helix_toggle: Button
 var _aim_assist := true
 var _aim_toggle: Button
+## Correr com dois toques (criador, 2026-12-11): ligado por padrao.
+var _double_tap_sprint := true
+var _double_tap_toggle: Button
+## Tempo para o bonus progressivo do sprint decair a zero (criador: padrao 0,7 s, 0,3 a 2 s).
+var _sprint_decay_time := 0.7
+var _sprint_decay_slider: HSlider
+var _sprint_decay_value: Label
 var _hitstop_ticks := 4
 var _hud_theme := "panel"
 
@@ -465,6 +482,15 @@ func _build_game_tab(parent: ScrollContainer) -> void:
 		_hitstop_value.text = "%d ticks" % _hitstop_ticks
 	_update_toggle_text(_hitstop_toggle, _hitstop_enabled)
 
+	_helix_toggle = _toggle_row(v, "Fita helicoidal no disparo (bola a 30+ m/s)", _helix_enabled)
+	_helix_toggle.toggled.connect(func(on: bool) -> void:
+		_helix_enabled = on
+		_dirty = true
+		_apply_gameplay()
+		_update_toggle_text(_helix_toggle, on)
+	)
+	_update_toggle_text(_helix_toggle, _helix_enabled)
+
 	v.add_child(_section("CONTROLES"))
 	_aim_toggle = _toggle_row(v, "Assistência de mira (puxa para o rival próximo)", _aim_assist)
 	_aim_toggle.toggled.connect(func(on: bool) -> void:
@@ -474,6 +500,24 @@ func _build_game_tab(parent: ScrollContainer) -> void:
 		_update_toggle_text(_aim_toggle, on)
 	)
 	_update_toggle_text(_aim_toggle, _aim_assist)
+	_double_tap_toggle = _toggle_row(v, "Correr com dois toques (WASD)", _double_tap_sprint)
+	_double_tap_toggle.toggled.connect(func(on: bool) -> void:
+		_double_tap_sprint = on
+		_dirty = true
+		_apply_gameplay()
+		_update_toggle_text(_double_tap_toggle, on)
+	)
+	_update_toggle_text(_double_tap_toggle, _double_tap_sprint)
+	_sprint_decay_slider = _slider_row(v, "Queda do embalo da corrida", 0.3, 2.0, 0.05, _sprint_decay_time, "s", func(value: float) -> void:
+		_sprint_decay_time = clampf(value, 0.3, 2.0)
+		if _sprint_decay_value != null:
+			_sprint_decay_value.text = "%.2f s" % _sprint_decay_time
+		_dirty = true
+		_apply_gameplay()
+	)
+	_sprint_decay_value = _slider_value_label(_sprint_decay_slider.get_parent(), _sprint_decay_slider.value, "s")
+	if _sprint_decay_value != null:
+		_sprint_decay_value.text = "%.2f s" % _sprint_decay_time
 
 	v.add_child(_section("HUD"))
 	_hud_option = _option_row(v, "Tema da HUD", ["PANEL BREAK", "PRINT LEAGUE", "HYPER INK"], [_hud_theme_name(_hud_theme)])
@@ -660,6 +704,16 @@ func _build_ball_tab(parent: ScrollContainer) -> void:
 	desc.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	info.add_child(desc)
 	info.add_child(_note("As mudanças são aplicadas imediatamente em todas as bolas, na bola carregada e nos efeitos já existentes."))
+	var rand_btn := _button("RANDOMIZAR CORES", true)
+	rand_btn.custom_minimum_size = Vector2(0, 36)
+	rand_btn.pressed.connect(randomize_ball_colors)
+	info.add_child(rand_btn)
+	_random_toggle = _toggle_row(info, "Nova paleta aleatória a cada partida", _random_each_match)
+	_random_toggle.toggled.connect(func(on: bool) -> void:
+		_set_random_each_match(on)
+		_update_toggle_text(_random_toggle, on)
+	)
+	_update_toggle_text(_random_toggle, _random_each_match)
 
 	var groups := HBoxContainer.new()
 	groups.add_theme_constant_override("separation", 6)
@@ -1360,6 +1414,62 @@ func _color_hex(c: Color) -> String:
 
 
 ## Aplica um estilo de bola: volta tudo ao padrao e sobrescreve as cores do preset.
+## Sorteia uma paleta coerente (todos os componentes derivados da mesma cor base) e a adota.
+func randomize_ball_colors() -> void:
+	_rng.randomize()
+	apply_ball_preset(BallPresets.random_palette(_rng))
+
+
+func _set_random_each_match(on: bool) -> void:
+	if on == _random_each_match:
+		return
+	_random_each_match = on
+	if on:
+		_manual_colors = _colors.duplicate()
+	else:
+		# volta a paleta que o jogador tinha escolhido
+		if not _manual_colors.is_empty():
+			_show_colors(_manual_colors)
+		_manual_colors = {}
+	_dirty = true
+	_save_config()
+
+
+## Chamado por main.start_match: com a opcao ligada, cada partida usa uma paleta nova.
+func on_match_start() -> void:
+	if not _random_each_match:
+		return
+	_rng.randomize()
+	var pal: Dictionary = BallPresets.random_palette(_rng)
+	_show_colors(pal)
+	# a bola de cor propria acompanha a paleta (complementar), em vez de ficar na cor antiga
+	var base: Color = pal.get("base_color", Color.WHITE)
+	var comp := Color.from_hsv(fposmod(base.h + 0.5, 1.0), base.s, base.v)
+	if game != null:
+		for b in game.get("balls"):
+			if is_instance_valid(b) and bool(b.get("custom_skin")):
+				b.call("set_ball_skin", comp)
+
+
+## Mostra/aplica cores sem tocar no que sera gravado em disco.
+func _show_colors(colors: Dictionary) -> void:
+	for def in BALL_COLORS:
+		var k := String(def.key)
+		var c: Color = colors.get(k, def.default)
+		c.a = 1.0
+		_colors[k] = c
+		if _color_previews.has(k):
+			(_color_previews[k] as ColorPreview).tint = c
+		if _color_hex_labels.has(k):
+			(_color_hex_labels[k] as Label).text = _color_hex(c)
+		if _color_pickers.has(k):
+			var picker: ColorPickerButton = _color_pickers[k]
+			picker.set_block_signals(true)
+			picker.color = c
+			picker.set_block_signals(false)
+	_apply_ball_palette()
+
+
 func apply_ball_preset(colors: Dictionary) -> void:
 	for def in BALL_COLORS:
 		var k := String(def.key)
@@ -1374,6 +1484,8 @@ func apply_ball_preset(colors: Dictionary) -> void:
 			picker.set_block_signals(true)
 			picker.color = c
 			picker.set_block_signals(false)
+	if _random_each_match:
+		_manual_colors = _colors.duplicate()
 	_dirty = true
 	_apply_ball_palette()
 	_save_config()
@@ -1393,6 +1505,8 @@ func _set_ball_color(key: String, c: Color) -> void:
 			picker.set_block_signals(true)
 			picker.color = c
 			picker.set_block_signals(false)
+	if _random_each_match:
+		_manual_colors[key] = c
 	_apply_ball_palette()
 
 
@@ -1418,9 +1532,22 @@ func _update_all_controls() -> void:
 	if _hitstop_toggle != null:
 		_hitstop_toggle.set_pressed_no_signal(_hitstop_enabled)
 		_update_toggle_text(_hitstop_toggle, _hitstop_enabled)
+	if _helix_toggle != null:
+		_helix_toggle.set_pressed_no_signal(_helix_enabled)
+		_update_toggle_text(_helix_toggle, _helix_enabled)
 	if _aim_toggle != null:
 		_aim_toggle.set_pressed_no_signal(_aim_assist)
 		_update_toggle_text(_aim_toggle, _aim_assist)
+	if _double_tap_toggle != null:
+		_double_tap_toggle.set_pressed_no_signal(_double_tap_sprint)
+		_update_toggle_text(_double_tap_toggle, _double_tap_sprint)
+	if _sprint_decay_slider != null:
+		_sprint_decay_slider.set_value_no_signal(_sprint_decay_time)
+	if _sprint_decay_value != null:
+		_sprint_decay_value.text = "%.2f s" % _sprint_decay_time
+	if _random_toggle != null:
+		_random_toggle.set_pressed_no_signal(_random_each_match)
+		_update_toggle_text(_random_toggle, _random_each_match)
 	if _hitstop_slider != null:
 		_hitstop_slider.set_value_no_signal(float(_hitstop_ticks))
 	if _hitstop_value != null:
@@ -1502,11 +1629,15 @@ func _apply_camera() -> void:
 
 
 func _apply_gameplay() -> void:
+	# a fita helicoidal e lida direto pela bola (nao depende do jogo estar carregado)
+	load("res://scripts/fx/ball_fx_config.gd").helix_on = _helix_enabled
 	if game == null:
 		return
 	game.set("hitstop_enabled", _hitstop_enabled)
 	game.set("hitstop_ticks", _hitstop_ticks)
 	game.set("aim_assist", _aim_assist)
+	game.set("double_tap_sprint", _double_tap_sprint)
+	game.set("sprint_decay_time", _sprint_decay_time)
 
 
 func _apply_hud() -> void:
@@ -1709,7 +1840,7 @@ func _alpha_of(mat: ShaderMaterial, param: String, fallback: float) -> float:
 # ============================================================
 func _load_config() -> void:
 	var cfg := ConfigFile.new()
-	var load_err := cfg.load(SAVE_PATH)
+	var load_err := cfg.load(_UserPaths.resolve(SAVE_PATH))
 	if load_err != OK:
 		for id in FilterCatalog.ORDER:
 			_filter_params[id] = FilterCatalog.default_params(id)
@@ -1732,6 +1863,9 @@ func _load_config() -> void:
 	_energy_conservation = bool(cfg.get_value("camera", "energy_conservation", _energy_conservation))
 	_hitstop_enabled = bool(cfg.get_value("gameplay", "hitstop_enabled", _hitstop_enabled))
 	_aim_assist = bool(cfg.get_value("gameplay", "aim_assist", _aim_assist))
+	_double_tap_sprint = bool(cfg.get_value("gameplay", "double_tap_sprint", _double_tap_sprint))
+	_sprint_decay_time = clampf(float(cfg.get_value("gameplay", "sprint_decay_time", _sprint_decay_time)), 0.3, 2.0)
+	_helix_enabled = bool(cfg.get_value("gameplay", "helix_enabled", _helix_enabled))
 	_hitstop_ticks = clampi(int(cfg.get_value("gameplay", "hitstop_ticks", _hitstop_ticks)), 0, 24)
 	_hud_theme = String(cfg.get_value("hud", "theme", _hud_theme))
 	for def in BALL_COLORS:
@@ -1740,6 +1874,9 @@ func _load_config() -> void:
 		var c: Color = Color.from_string(html, def.default)
 		c.a = 1.0
 		_colors[key] = c
+	_random_each_match = bool(cfg.get_value("ball", "random_each_match", false))
+	if _random_each_match:
+		_manual_colors = _colors.duplicate()
 	var active_value = cfg.get_value("filters", "active", "")
 	if typeof(active_value) == TYPE_STRING and FilterCatalog.has_filter(String(active_value)):
 		_filter_active_id = String(active_value)
@@ -1760,9 +1897,9 @@ func _save_config() -> bool:
 	if not _dirty:
 		return true
 	var cfg := ConfigFile.new()
-	var load_err := cfg.load(SAVE_PATH)
+	var load_err := cfg.load(_UserPaths.resolve(SAVE_PATH))
 	if load_err != OK and load_err != ERR_FILE_NOT_FOUND:
-		push_warning("Nao foi possivel ler %s antes de salvar (%s); gravando somente as chaves conhecidas." % [SAVE_PATH, error_string(load_err)])
+		push_warning("Nao foi possivel ler %s antes de salvar (%s); gravando somente as chaves conhecidas." % [_UserPaths.resolve(SAVE_PATH), error_string(load_err)])
 	cfg.set_value("audio", "master", _master)
 	cfg.set_value("audio", "sfx", _sfx)
 	cfg.set_value("audio", "music", _music)
@@ -1779,18 +1916,23 @@ func _save_config() -> bool:
 	cfg.set_value("camera", "energy_conservation", _energy_conservation)
 	cfg.set_value("gameplay", "hitstop_enabled", _hitstop_enabled)
 	cfg.set_value("gameplay", "aim_assist", _aim_assist)
+	cfg.set_value("gameplay", "double_tap_sprint", _double_tap_sprint)
+	cfg.set_value("gameplay", "sprint_decay_time", _sprint_decay_time)
+	cfg.set_value("gameplay", "helix_enabled", _helix_enabled)
 	cfg.set_value("gameplay", "hitstop_ticks", _hitstop_ticks)
 	cfg.set_value("hud", "theme", _hud_theme)
+	var save_colors: Dictionary = _manual_colors if (_random_each_match and not _manual_colors.is_empty()) else _colors
 	for def in BALL_COLORS:
 		var key := String(def.key)
-		cfg.set_value("ball_colors", key, (_colors[key] as Color).to_html(true))
+		cfg.set_value("ball_colors", key, (save_colors[key] as Color).to_html(true))
+	cfg.set_value("ball", "random_each_match", _random_each_match)
 	cfg.set_value("filters", "active", _filter_active_id)
 	for id in FilterCatalog.ORDER:
 		for key in FilterCatalog.param_keys(id):
 			cfg.set_value("filter_" + id, key, float(_filter_params[id][key]))
-	var save_err := cfg.save(SAVE_PATH)
+	var save_err := cfg.save(_UserPaths.resolve(SAVE_PATH))
 	if save_err != OK:
-		push_error("Falha ao salvar %s: %s" % [SAVE_PATH, error_string(save_err)])
+		push_error("Falha ao salvar %s: %s" % [_UserPaths.resolve(SAVE_PATH), error_string(save_err)])
 		return false
 	_dirty = false
 	return true
@@ -1812,9 +1954,14 @@ func _reset_defaults() -> void:
 	_distant_shake = true
 	_energy_conservation = true
 	_hitstop_enabled = true
+	_helix_enabled = true
 	_aim_assist = true
+	_double_tap_sprint = true
+	_sprint_decay_time = 0.7
 	_hitstop_ticks = 4
 	_hud_theme = "panel"
+	_random_each_match = false
+	_manual_colors = {}
 	_filter_active_id = ""
 	_filter_focus_id = FilterCatalog.PRINT
 	for id in FilterCatalog.ORDER:

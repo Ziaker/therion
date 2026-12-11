@@ -9,11 +9,13 @@ const LoadingScreen := preload("res://scripts/ui/loading_screen.gd")
 
 static var done := false
 ## A passada roda em velocidade dupla (a fisica e as animacoes andam 2x; os efeitos sao os mesmos).
-const SPEED := 2.0
+static var speed := 2.0
+## Fator sobre as esperas da sequencia (menor = loading mais curto).
+static var wait_scale := 0.5
 
 
 static func _wait(main: Node, secs: float) -> void:
-	await main.get_tree().create_timer(secs / SPEED, true, false, true).timeout
+	await main.get_tree().create_timer(secs * wait_scale / speed, true, false, true).timeout
 
 
 static func _poll(main: Node, secs: float, cond: Callable) -> void:
@@ -46,7 +48,7 @@ static func run(main: Node) -> void:
 	AudioServer.set_bus_mute(bus, true)
 	var saved_countdown: bool = main.countdown_enabled
 	var saved_scale := Engine.time_scale
-	Engine.time_scale = SPEED
+	Engine.time_scale = speed
 	main.countdown_enabled = false
 
 	main.start_match()
@@ -86,6 +88,13 @@ static func _sequence(main: Node, ls: Control) -> void:
 	await _wait(main, 0.9)
 
 	ls.set_progress(0.28)
+	# 2b) variantes do arremesso (rapido, potente, voleio, tapa): cada perfil monta seus proprios efeitos
+	for prof in range(5):
+		var o: Vector3 = d.global_position + Vector3(-9.0, 1.3, float(prof) - 2.0)
+		var v: Vector3 = (d.global_position + Vector3(0, 1.0, 0) - o).normalized() * (20.0 + 6.0 * float(prof))
+		ball.call("launch", o, v, h, int(h.get("team")), 10.0, prof == 1, null, prof)
+		await _wait(main, 0.3)
+
 	# 3) esquiva do humano
 	h.stats_runtime.dodge.clear()
 	h.request_dodge(Vector3(0, 0, 1))
@@ -96,7 +105,7 @@ static func _sequence(main: Node, ls: Control) -> void:
 	h.global_position = Vector3(-4.0, 0.0, 0.0)
 	h.catch_cd = 0.0
 	_fire(main, ball, h, 18.0, d)
-	await _poll(main, 2.0, func() -> bool: return ball.global_position.distance_to(h.global_position + Vector3(0, 1, 0)) < 5.0)
+	await _poll(main, 0.9, func() -> bool: return ball.global_position.distance_to(h.global_position + Vector3(0, 1, 0)) < 5.0)
 	h.request_catch()
 	await _wait(main, 0.6)
 
@@ -109,13 +118,13 @@ static func _sequence(main: Node, ls: Control) -> void:
 		pass
 	main._lock_aim = true
 	_fire(main, ball, h, 18.0, d)
-	await _poll(main, 2.0, func() -> bool: return ball.global_position.distance_to(h.global_position + Vector3(0, 1, 0)) < 5.0)
+	await _poll(main, 0.9, func() -> bool: return ball.global_position.distance_to(h.global_position + Vector3(0, 1, 0)) < 5.0)
 	h.request_parry()
 	var sky = h.sky_counter
 	if sky != null:
-		await _poll(main, 2.5, func() -> bool: return int(sky.get("state")) == 2 and float(sky.get("lift_elapsed")) >= 0.27)
+		await _poll(main, 1.0, func() -> bool: return int(sky.get("state")) == 2 and float(sky.get("lift_elapsed")) >= 0.27)
 		h.request_sky_jump()
-		await _poll(main, 1.8, func() -> bool: return bool(sky.call("is_air_lock")))
+		await _poll(main, 0.9, func() -> bool: return bool(sky.call("is_air_lock")))
 		sky.call("set_aim_point", Vector3(d.global_position.x, 1.05, d.global_position.z))
 		await _wait(main, 0.35)
 		h.request_sky_strike()

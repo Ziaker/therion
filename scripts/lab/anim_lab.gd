@@ -1021,14 +1021,12 @@ func _tab_ball() -> Control:
 	_lbl(v, "Smear / FX da bola")
 	var r3 := _row(v)
 	_btn(r3, "Burst FX", func() -> void:
-		var m := _ball_mesh()
-		if m != null:
-			_SmearFX.apply_ball_burst_fx(m, Vector3(1, 0, 0), _ball_speed.value, Color(1.0, 0.541, 0.239), Color(1.0, 0.78, 0.35), game)
+		if _ball != null:
+			_ball.call("pulse_echo", 1.0)
 	)
 	_btn(r3, "Afterimage", func() -> void:
-		var m := _ball_mesh()
-		if m != null:
-			_SmearFX.spawn_ball_afterimage(m, Vector3(-1, 0, 0), Color(1.0, 0.541, 0.239), 0.4, 1.3, Color(1.0, 0.78, 0.35), game)
+		if _ball != null:
+			_ball.call("pulse_echo", 0.7)
 	)
 	_lbl(v, "BOLA FX - 15 extras (trail/anel/afterimage valem no proximo arremesso)")
 	var fxc = load("res://scripts/fx/ball_fx_config.gd")

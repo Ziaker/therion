@@ -1,5 +1,6 @@
 class_name InputActions
 extends RefCounted
+const _UserPaths = preload("res://scripts/core/user_paths.gd")
 
 ## Registro centralizado de acoes no InputMap com defaults de teclado e gamepad,
 ## alem de persistencia de remapeamento em user://input_remaps.cfg.
@@ -87,8 +88,8 @@ static func reset_to_defaults() -> void:
 		if InputMap.has_action(action):
 			InputMap.action_erase_events(action)
 	ensure_registered(false)
-	if FileAccess.file_exists(REMAP_PATH):
-		DirAccess.remove_absolute(ProjectSettings.globalize_path(REMAP_PATH))
+	if FileAccess.file_exists(_UserPaths.resolve(REMAP_PATH)):
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(_UserPaths.resolve(REMAP_PATH)))
 
 
 static func save_remaps() -> void:
@@ -102,12 +103,12 @@ static func save_remaps() -> void:
 				keys.append(int((ev as InputEventKey).physical_keycode))
 		if not keys.is_empty():
 			cfg.set_value("keys", String(action), keys)
-	cfg.save(REMAP_PATH)
+	cfg.save(_UserPaths.resolve(REMAP_PATH))
 
 
 static func load_remaps() -> void:
 	var cfg := ConfigFile.new()
-	if cfg.load(REMAP_PATH) != OK:
+	if cfg.load(_UserPaths.resolve(REMAP_PATH)) != OK:
 		return
 	for action_str in cfg.get_section_keys("keys"):
 		var action := StringName(action_str)

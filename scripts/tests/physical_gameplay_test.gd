@@ -451,8 +451,11 @@ func _scenario_ricochet() -> void:
 	var hp1_0: float = v1.hp
 	var hp2_0: float = v2.hp
 	var b = main.balls[0]
-	var origin := Vector3(3.3, 1.13, 0.10)
-	var target := Vector3(-4.0, 0.90, 0.10)
+	# Contato obliquo (~12 graus): com RICOCHET_FRICTION 0,6 o rebote perde 60% da
+	# componente tangencial, entao o desvio lateral vem do angulo de contato.
+	# Ajuste do teste aprovado pelo criador em 2026-12-11: "Mantém".
+	var origin := Vector3(3.3, 1.13, 0.22)
+	var target := Vector3(-4.0, 0.90, 0.22)
 	var launch_vel: Vector3 = main.compute_launch_velocity(origin, target, 22.0)
 	b.launch(origin, launch_vel, shooter, 0, 20.0)
 	print("PHYS_EVENT scenario=%s event=launch origin=%s vel=%s v1=%s v2=%s" % [
@@ -646,6 +649,7 @@ func _scenario_air_invasion() -> void:
 	var landing_tick := -1
 	var return_tick := -1
 	var max_y: float = h.global_position.y
+	var home_key := 0
 	for i in range(MAX_TICKS):
 		await physics_frame
 		var airborne: bool = not h.is_on_floor()
@@ -667,6 +671,11 @@ func _scenario_air_invasion() -> void:
 			landed = true
 			landed_x = h.global_position.x
 			landing_tick = i
+			# Regra D (criador, 2026-12-11): no chao do campo rival o direcional age normal e a
+			# forca de volta e 15 m/s2. A volta por locomocao e o jogador andando para casa.
+			main._send_key(key, false)
+			home_key = _key_toward_x(1.0)
+			main._send_key(home_key, true)
 			print("PHYS_EVENT scenario=%s tick=%d event=landed x=%.3f z=%.3f min_x=%.3f air_invading=%s" % [
 				scenario, i, h.global_position.x, h.global_position.z, min_x, str(air_invading_seen)
 			])
@@ -676,6 +685,8 @@ func _scenario_air_invasion() -> void:
 			print("PHYS_EVENT scenario=%s tick=%d event=returned x=%.3f" % [scenario, i, h.global_position.x])
 			break
 	main._send_key(key, false)
+	if home_key != 0:
+		main._send_key(home_key, false)
 	main._send_key(KEY_SPACE, false)
 	await _wait_phys(2)
 
@@ -1059,10 +1070,11 @@ func _scenario_player_collision() -> void:
 func _scenario_dead_ball_recovery() -> void:
 	var scenario := "dead_ball_recovery"
 	await _reset_to_playing()
+	# Cantos: soltas um pouco acima, caem sobre a rampa invisivel do canto.
 	var positions := [
-		Vector3(21.35, 0.28, SupportTerritory.FLOOR_HZ - 0.65),
+		Vector3(21.35, 0.9, SupportTerritory.FLOOR_HZ - 0.65),
 		Vector3(0.0, 0.28, SupportTerritory.FLOOR_HZ - 0.6),
-		Vector3(-21.35, 0.28, -SupportTerritory.FLOOR_HZ + 0.65),
+		Vector3(-21.35, 0.9, -SupportTerritory.FLOOR_HZ + 0.65),
 	]
 	var tracked: Array = []
 	for i in range(main.balls.size()):
@@ -1076,6 +1088,12 @@ func _scenario_dead_ball_recovery() -> void:
 
 	var reset_tick := [-1, -1, -1]
 	var dead_start_tick := [-1, -1, -1]
+	var max_jump := [0.0, 0.0, 0.0]
+	var last_pos: Array = []
+	var last_spd: Array = []
+	for b in tracked:
+		last_pos.append(b.global_position)
+		last_spd.append(b.linear_velocity.length())
 	var snapshot_ticks := [30, 60, 90, 120, 150, 180, 240, 300]
 	var waited := 0
 	for _i in range(300):
@@ -1087,6 +1105,11 @@ func _scenario_dead_ball_recovery() -> void:
 				dead_start_tick[i] = waited
 			if reset_tick[i] < 0 and _is_at_any_spawn(b):
 				reset_tick[i] = waited
+			# Salto alem do que a velocidade explica = teleporte.
+			var step: float = b.global_position.distance_to(last_pos[i]) - maxf(last_spd[i], b.linear_velocity.length()) / 60.0 * 1.5
+			max_jump[i] = maxf(max_jump[i], step)
+			last_pos[i] = b.global_position
+			last_spd[i] = b.linear_velocity.length()
 		if waited in snapshot_ticks:
 			_dead_balls_telemetry(waited, tracked)
 
@@ -1099,11 +1122,12 @@ func _scenario_dead_ball_recovery() -> void:
 		var reset: bool = _is_at_any_spawn(b)
 		var info: Dictionary = _reach_info(b)
 		var reachable: bool = bool(info["reachable"])
-		# Regra A aprovada: 1,5 s (90 ticks a 60 Hz) contados a partir do
-		# repouso no chão. Não pode resetar em 1,0 s.
+		# Nada teleporta (criador, 2026-12-11): a bola parada fora de alcance rola de volta
+		# (rampa do canto ou empurrao fisico) e termina ao alcance, sem salto de posicao.
 		var start_tick: int = dead_start_tick[i]
-		var timing_ok: bool = reset_tick[i] >= 0 and start_tick >= 0 and reset_tick[i] >= start_tick + 84 and reset_tick[i] <= start_tick + 110
-		var ball_ok: bool = (reset or reachable) and timing_ok
+		var no_teleport: bool = max_jump[i] <= 0.05 and reset_tick[i] < 0
+		var timing_ok: bool = no_teleport
+		var ball_ok: bool = reachable and no_teleport
 		ok = ok and ball_ok
 		checks["b%d_ok" % i] = ball_ok
 		checks["b%d_reset" % i] = reset
@@ -1203,7 +1227,9 @@ func _scenario_air_invasion_snap() -> void:
 			landed = true
 			first_landed_x = x_now
 			landing_tick = i
-			var pre_landing_delta: float = absf(first_landed_x - last_airborne_x)
+			# Passo do quadro anterior ao pouso: last_airborne_x so e amostrado com y > 0,20 e pode
+			# estar 2+ quadros antes, somando passos normais e acusando um snap que nao existe.
+			var pre_landing_delta: float = absf(first_landed_x - prev_x)
 			snap_delta = maxf(max_frame_delta, pre_landing_delta)
 			snap = snap_delta > 0.20
 			print("PHYS_EVENT scenario=%s tick=%d event=landed last_airborne_x=%.3f first_landed_x=%.3f prev_x=%.3f pre_landing_delta=%.3f max_frame_delta=%.3f snap_frame=%d snap_from=%.3f snap_to=%.3f delta=%.3f snap=%s tail=%s" % [
@@ -1489,11 +1515,13 @@ func _scenario_territory_velocity_return() -> void:
 	var dx: float = h.global_position.x - x0
 	var vx: float = h.velocity.x
 
+	# Regra D (criador, 2026-12-11): parado no campo rival, so a forca de 15 m/s2 contra o
+	# atrito normal; ele deriva para casa sem teleporte (antes: retorno forcado a 10,5 m/s).
 	var checks := {
-		"moved_toward_home": dx > 0.20,
-		"velocity_drives_return": vx > 4.0,
+		"moved_toward_home": dx > 0.0,
+		"velocity_drives_return": vx > 0.0,
 	}
-	var ok: bool = dx > 0.20 and vx > 4.0
+	var ok: bool = dx > 0.0 and vx > 0.0
 	_record(scenario, ok, checks, {
 		"x_start": x0,
 		"x_after": h.global_position.x,
@@ -2380,6 +2408,8 @@ func _scenario_run_momentum() -> void:
 	var target := Vector3(-4.0, 1.0, 0.0)
 	var base_sol: Dictionary = h.get_throw_solution(target, 0.0)
 	h._run_momentum = 1.0
+	# O bonus vale na direcao da corrida: o acumulo cheio aqui e de uma corrida rumo ao alvo (-x).
+	h._run_dir = Vector3(-1.0, 0.0, 0.0)
 	var boosted_sol: Dictionary = h.get_throw_solution(target, 0.0)
 	var base_speed: float = float(base_sol["nominal_speed"])
 	var boosted_speed: float = float(boosted_sol["nominal_speed"])
@@ -2391,6 +2421,7 @@ func _scenario_run_momentum() -> void:
 	h.has_ball = true
 	h.held_ball = b
 	h._run_momentum = 1.0
+	h._run_dir = Vector3(-1.0, 0.0, 0.0)
 	h.throw_cd = 0.0
 	h._throw_phase = 0
 	main._lock_aim = true

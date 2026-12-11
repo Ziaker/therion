@@ -767,89 +767,49 @@ static func clear_character_smear(mesh: MeshInstance3D) -> void:
 # ============================================================================
 # EXTENSÃO BOLA — AfterImage Ghost + Lascas 3D + Eco para Arremessos/Impactos
 # ============================================================================
+## Cor atual da bola (skin) para os ecos: o shader da bola guarda em "base_color".
+static func _ball_color(ball_mesh: MeshInstance3D) -> Color:
+	var mat = ball_mesh.material_override
+	if mat is ShaderMaterial:
+		var c = (mat as ShaderMaterial).get_shader_parameter("base_color")
+		if c is Color:
+			return c
+	return Color(1.0, 0.541, 0.239)
+
+
+## Material de eco para as camadas PRESAS a bola (ver ball.gd, _build_echo_layers):
+## mesmo shader do eco de partida da esquiva (faixas + espinhos), na cor atual da bola.
+static func make_ball_echo_material(ball_mat: Material, aabb: AABB, color: Color, alpha: float, seed_val: float) -> ShaderMaterial:
+	var opts := {"band_frequency": 28.0, "band_jitter": 0.30, "echo_tint_strength": 0.0, "base_albedo": color}
+	# spike_strength baixo: no eco da esquiva os espinhos chegam a varios raios de distancia; na bola
+	# eles precisam ficar colados nela (poucos cm), senao o eco vira uma mancha solta no chao.
+	return _make_echo_mat(ball_mat, Vector3.BACK, aabb, 0.3, 0.3, alpha, seed_val, opts)
+
+
+## DESCONTINUADO: eco/afterimage soltos da bola (copias deixadas para tras) se descolavam do modelo.
+## O eco agora vive em camadas presas a bola (ball.gd). Mantidos como no-op para compatibilidade.
 static func spawn_ball_afterimage(
-	ball_mesh: MeshInstance3D,
-	dissipate_dir: Vector3,
-	base_color: Color = Color(1.0, 0.541, 0.239),
-	duration: float = 0.28,
-	strength: float = 1.15,
-	energy_color: Color = Color(1.0, 0.78, 0.35),
-	parent_node: Node = null
+	_ball_mesh: MeshInstance3D,
+	_dissipate_dir: Vector3,
+	_base_color: Color = Color.WHITE,
+	_duration: float = 0.28,
+	_strength: float = 1.15,
+	_energy_color: Color = Color.WHITE,
+	_parent_node: Node = null
 ) -> MeshInstance3D:
-	if ball_mesh == null or not is_instance_valid(ball_mesh) or ball_mesh.mesh == null:
-		return null
-	var host := _resolve_host(ball_mesh, parent_node)
-	if host == null:
-		return null
-
-	var d := dissipate_dir.normalized() if dissipate_dir.length_squared() > 0.0001 else Vector3.RIGHT
-	var ghost := MeshInstance3D.new()
-	ghost.mesh = ball_mesh.mesh
-	ghost.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	host.add_child(ghost)
-	ghost.global_transform = ball_mesh.global_transform
-	ghost.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
-	ghost.reset_physics_interpolation()
-
-	var aabb := ball_mesh.mesh.get_aabb()
-	var mat := ShaderMaterial.new()
-	mat.shader = BLINK_SHADER_UNSHADED
-	mat.set_shader_parameter("base_albedo", Color(base_color.r, base_color.g, base_color.b, 1.0))
-	mat.set_shader_parameter("dissipate_dir_world", d)
-	mat.set_shader_parameter("blink_stretch", strength * 0.45)
-	mat.set_shader_parameter("dissolve", 0.22)
-	mat.set_shader_parameter("streak_up_tilt", 0.12)
-	mat.set_shader_parameter("shard_density", 7.2)
-	mat.set_shader_parameter("shard_drift", 0.55)
-	mat.set_shader_parameter("noise_tex", shard_noise_tex())
-	mat.set_shader_parameter("use_noise_tex", true)
-	mat.set_shader_parameter("mesh_center", aabb.get_center())
-	mat.set_shader_parameter("mesh_half_extents", (aabb.size * 0.5).max(Vector3(0.15, 0.15, 0.15)))
-	mat.set_shader_parameter("energy_rim_color", energy_color)
-	mat.set_shader_parameter("energy_rim_strength", 1.35)
-	ghost.material_override = mat
-
-	var tw := ghost.create_tween()
-	tw.bind_node(ghost)
-	var update_fn := func(t: float) -> void:
-		if not is_instance_valid(ghost) or not is_instance_valid(mat):
-			return
-		mat.set_shader_parameter("blink_stretch", lerpf(strength * 0.45, strength * 1.35, ease(t, 0.55)))
-		mat.set_shader_parameter("dissolve", lerpf(0.22, 1.0, ease(t, 1.25)))
-	tw.tween_method(update_fn, 0.0, 1.0, duration)
-	tw.tween_callback(func() -> void:
-		if is_instance_valid(ghost):
-			ghost.queue_free()
-	)
-	return ghost
+	return null
 
 
 static func apply_ball_burst_fx(
-	ball_mesh: MeshInstance3D,
-	move_dir: Vector3,
-	speed: float,
-	base_color: Color = Color(1.0, 0.541, 0.239),
-	energy_color: Color = Color(1.0, 0.78, 0.35),
-	parent_node: Node = null
+	_ball_mesh: MeshInstance3D,
+	_move_dir: Vector3,
+	_speed: float,
+	_base_color: Color = Color.WHITE,
+	_energy_color: Color = Color.WHITE,
+	_parent_node: Node = null
 ) -> void:
-	if ball_mesh == null or not is_instance_valid(ball_mesh) or ball_mesh.mesh == null:
-		return
-	var host := _resolve_host(ball_mesh, parent_node)
-	if host == null:
-		return
-	var d := move_dir.normalized() if move_dir.length_squared() > 0.0001 else Vector3.RIGHT
-	var power := clampf(remap(speed, 12.0, 28.0, 0.75, 1.45), 0.75, 1.45)
-	spawn_ball_afterimage(ball_mesh, -d, base_color, 0.26, 1.1 * power, energy_color, host)
-	spawn_independent_shards(
-		ball_mesh.global_transform,
-		ball_mesh.mesh.get_aabb(),
-		-d,
-		energy_color,
-		host,
-		int(round(10.0 * power)),
-		0.30,
-		0.18
-	)
+	pass
+
 
 # ============================================================================
 # DODGE REFERENCE API — Vídeo 1 (AfterImageBlink) e Vídeo 2 (Echo Phase)

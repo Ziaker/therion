@@ -109,11 +109,14 @@ static func build(host: Node3D, dims: Dictionary, guardian_scene: PackedScene) -
 	for xx in [-2.4, 2.4]:
 		_box_mesh(Vector3(0.07, 0.015, 4.8), Vector3(xx, 0.030, 0), line_color, world)
 
+	# Altura da colisao = topo do capeamento visual de RockArena (2,2 + 0,175 + 0,06 + 0,175).
+	# Com 2,4 m a bola atravessava a fiada de pedra visivel entre 2,4 e 2,61 m.
+	var wall_h := RockArena.WALL_COLLISION_H
 	var wall_defs := [
-		[Vector3(floor_hx * 2.0, 2.4, 0.5), Vector3(0, 0.7, floor_hz)],
-		[Vector3(floor_hx * 2.0, 2.4, 0.5), Vector3(0, 0.7, -floor_hz)],
-		[Vector3(0.5, 2.4, floor_hz * 2.0), Vector3(floor_hx, 0.7, 0)],
-		[Vector3(0.5, 2.4, floor_hz * 2.0), Vector3(-floor_hx, 0.7, 0)],
+		[Vector3(floor_hx * 2.0, wall_h, 0.5), Vector3(0, 0.7, floor_hz)],
+		[Vector3(floor_hx * 2.0, wall_h, 0.5), Vector3(0, 0.7, -floor_hz)],
+		[Vector3(0.5, wall_h, floor_hz * 2.0), Vector3(floor_hx, 0.7, 0)],
+		[Vector3(0.5, wall_h, floor_hz * 2.0), Vector3(-floor_hx, 0.7, 0)],
 	]
 	for wd in wall_defs:
 		var wsize: Vector3 = wd[0]
@@ -122,6 +125,12 @@ static func build(host: Node3D, dims: Dictionary, guardian_scene: PackedScene) -
 		var wb := StaticBody3D.new()
 		wb.collision_layer = 1
 		wb.collision_mask = 0
+		# Atrito da bola na muralha e aplicado pela propria bola (RICOCHET_FRICTION em ball.gd);
+		# o material da muralha nao soma atrito do motor por cima.
+		var wall_mat := PhysicsMaterial.new()
+		wall_mat.friction = 0.0
+		wb.physics_material_override = wall_mat
+		wb.add_to_group(&"arena_wall")
 		var wc := CollisionShape3D.new()
 		var ws := BoxShape3D.new()
 		ws.size = wsize
@@ -130,11 +139,78 @@ static func build(host: Node3D, dims: Dictionary, guardian_scene: PackedScene) -
 		wb.add_child(wc)
 		world.add_child(wb)
 
+	_build_ball_enclosure(world, floor_hx, floor_hz)
 	_build_arena_guardians(world, floor_hx, guardian_scene)
 	RockArena.build(world)
 	CourtVisual.build(world)
 	return world
 
+
+## Camada fisica so da bola (ball.gd BALL_LAYER): jogadores, camera e raycasts nao a enxergam.
+const BALL_ONLY_LAYER := 4
+const WALL_HEIGHT := RockArena.WALL_COLLISION_H
+const WALL_THICK := 0.5
+## Teto invisivel (criador, 2026-12-11: "teto invisivel"): acima da maior altura que a bola
+## atinge em jogo (passe a 16 m/s sobe ate ~26 m no limite; auditoria: passe a 11,7 m), para so
+## impedir a saida por cima e nao mexer em nenhum lob que fica dentro.
+const BALL_CEILING_Y := 30.0
+## Rampa invisivel nos 4 cantos: o alcance dos apoios (territorio + 1,35 m) nao cobre a quina;
+## a bola parada ali rola de volta para dentro do alcance em vez de ser teleportada.
+const CORNER_RAMP_LEG := 2.0
+const CORNER_RAMP_HEIGHT := 0.45
+
+static func _ball_only_body(world: Node3D, group: StringName) -> StaticBody3D:
+	var body := StaticBody3D.new()
+	body.collision_layer = BALL_ONLY_LAYER
+	body.collision_mask = 0
+	var mat := PhysicsMaterial.new()
+	mat.friction = 0.0
+	body.physics_material_override = mat
+	body.add_to_group(group)
+	world.add_child(body)
+	return body
+
+static func _build_ball_enclosure(world: Node3D, floor_hx: float, floor_hz: float) -> void:
+	# Extensao invisivel da muralha, do topo (2,4 m) ate o teto: mesma regra de atrito da muralha.
+	var ext_h := BALL_CEILING_Y - WALL_HEIGHT
+	var ext_y := WALL_HEIGHT + ext_h * 0.5
+	var ext_defs := [
+		[Vector3(floor_hx * 2.0 + WALL_THICK, ext_h, WALL_THICK), Vector3(0, ext_y, floor_hz)],
+		[Vector3(floor_hx * 2.0 + WALL_THICK, ext_h, WALL_THICK), Vector3(0, ext_y, -floor_hz)],
+		[Vector3(WALL_THICK, ext_h, floor_hz * 2.0 + WALL_THICK), Vector3(floor_hx, ext_y, 0)],
+		[Vector3(WALL_THICK, ext_h, floor_hz * 2.0 + WALL_THICK), Vector3(-floor_hx, ext_y, 0)],
+	]
+	for d in ext_defs:
+		var body := _ball_only_body(world, &"arena_wall")
+		var cs := CollisionShape3D.new()
+		var bs := BoxShape3D.new()
+		bs.size = d[0]
+		cs.shape = bs
+		cs.position = d[1]
+		body.add_child(cs)
+	var ceil_body := _ball_only_body(world, &"arena_ceiling")
+	var ccs := CollisionShape3D.new()
+	var cbs := BoxShape3D.new()
+	cbs.size = Vector3(floor_hx * 2.0 + WALL_THICK, WALL_THICK, floor_hz * 2.0 + WALL_THICK)
+	ccs.shape = cbs
+	ccs.position = Vector3(0, BALL_CEILING_Y + WALL_THICK * 0.5, 0)
+	ceil_body.add_child(ccs)
+	# Rampas dos cantos: tetraedro com a aresta alta na quina e a hipotenusa no chao.
+	var ix := floor_hx - WALL_THICK * 0.5
+	var iz := floor_hz - WALL_THICK * 0.5
+	for sx in [-1.0, 1.0]:
+		for sz in [-1.0, 1.0]:
+			var ramp := _ball_only_body(world, &"arena_corner_ramp")
+			var rcs := CollisionShape3D.new()
+			var poly := ConvexPolygonShape3D.new()
+			poly.points = PackedVector3Array([
+				Vector3(sx * ix, 0.0, sz * iz),
+				Vector3(sx * (ix - CORNER_RAMP_LEG), 0.0, sz * iz),
+				Vector3(sx * ix, 0.0, sz * (iz - CORNER_RAMP_LEG)),
+				Vector3(sx * ix, CORNER_RAMP_HEIGHT, sz * iz),
+			])
+			rcs.shape = poly
+			ramp.add_child(rcs)
 
 static func _build_arena_guardians(world: Node3D, floor_hx: float, guardian_scene: PackedScene) -> void:
 	var guardians := Node3D.new()

@@ -1,4 +1,5 @@
 extends RefCounted
+const _UserPaths = preload("res://scripts/core/user_paths.gd")
 ## Extras do lab (F7): acoes reais do jogador, medicao, valores ajustaveis e utilidades.
 ## Ligado por anim_lab.gd (abas JOGO, MEDIR, VALORES, LAB). Nao muda regra do jogo:
 ## so aciona as mesmas funcoes que o jogo usa e mostra o resultado.
@@ -1157,12 +1158,12 @@ func save_state() -> void:
 		cf.set_value("lab", "dummy_char", String(d.get("_character_id")))
 	cf.set_value("lab", "auto_play", L._auto_check.button_pressed)
 	cf.set_value("lab", "ball_speed", L._ball_speed.value)
-	cf.save(STATE_PATH)
+	cf.save(_UserPaths.resolve(STATE_PATH))
 
 
 func load_state() -> void:
 	var cf := ConfigFile.new()
-	if cf.load(STATE_PATH) != OK:
+	if cf.load(_UserPaths.resolve(STATE_PATH)) != OK:
 		return
 	var sc := String(cf.get_value("lab", "subject_char", ""))
 	if sc != "" and CHARS.has(sc) and sc != String(_s().get("_character_id")):

@@ -72,7 +72,7 @@ func update_shadow(ball_pos: Vector3, enabled: bool, delta: float) -> void:
 
 	var k := clampf(height / max_h, 0.0, 1.0)
 	global_position = Vector3(_floor_point.x, _floor_point.y + 0.04, _floor_point.z)
-	scale = Vector3.ONE * (0.75 + 0.45 * k)
+	scale = Vector3.ONE * (0.75 + 0.45 * k) * FXC.FX_SCALE
 	var alpha := 0.5 * (1.0 - k) * (1.0 - k)
 	if FXC.enabled(14):
 		alpha = 0.14 + 0.36 * (1.0 - k) * (1.0 - k)

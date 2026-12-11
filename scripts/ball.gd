@@ -16,16 +16,19 @@ const SPARK_DISC_SHADER: Shader = preload("res://vfx/shaders/soft_disc.gdshader"
 const BALL_CONTACT_SHADOW_SCRIPT = preload("res://scripts/ball_contact_shadow.gd")
 const BALL_IMPACT_FX_SCRIPT = preload("res://scripts/ball_impact_fx.gd")
 const FXC = preload("res://scripts/fx/ball_fx_config.gd")
+## Damping linear da bola (modo COMBINE: soma com o default do projeto). Lido tambem pela mira.
+const LINEAR_DAMP := 0.25
 const LANDING_SHADER: Shader = preload("res://shaders/landing_marker.gdshader")
 
 ## Bola 20% maior (pedido do criador, 2026-12-10): fisica, visual e mao seguem este fator.
-const SIZE_MULT := 1.2
+const SIZE_MULT := 1.2 ## 1,2 (2026-12-10) x 1,2 (2026-12-11, "aumenta 20%" de novo)
 const RADIUS := 0.28 * SIZE_MULT
 const HIT_LAYER := 2
 const BALL_LAYER := 4
 const ACTIVE_MASK := 1 | BALL_LAYER
 const OUTER_LAYER := 8
 const DEAD_BALL_RECOVERY_TIME := 1.5
+const DEAD_BALL_NUDGE_SPEED := 3.0
 ## Fração da velocidade horizontal perdida por segundo com a bola rolando no chão.
 const CLASH_HOLD_SECONDS := 1.0
 
@@ -35,7 +38,10 @@ const TRAIL_MAX_POINTS := 110
 const MAX_RICOCHETS := 2
 const VICTIM_IMMUNITY_TIME := 0.26
 const RICOCHET_RESTITUTION := 0.45
-const RICOCHET_TANGENT_KEEP := 0.82
+## Atrito do ricochete (criador, 2026-12-11): 60% da velocidade tangencial se perde ao bater em
+## personagem e ao quicar na parede.
+const RICOCHET_FRICTION := 0.6
+const RICOCHET_TANGENT_KEEP := 1.0 - RICOCHET_FRICTION
 const RICOCHET_MOMENTUM_TRANSFER := 0.18
 const RICOCHET_MIN_SPEED := 6.5
 const SWEEP_STEP := 0.25
@@ -89,6 +95,32 @@ var _hit_flash := 0.0
 var _impact_frame_timer := 0.0
 var _smear_current := 0.0
 var _ghost_cd := 0.0
+## Eco da bola: camadas PRESAS a ela (nunca deixam copias para tras). _echo_pulse reforca no lancamento/ricochete.
+var _echo_layers: Array[MeshInstance3D] = []
+var _echo_mats: Array[ShaderMaterial] = []
+var _echo_pulse := 0.0
+const ECHO_LAYERS := 2
+
+## Fita helicoidal do disparo (pedido do criador): so em bola a 30 m/s ou mais, e a fita acompanha
+## a bola apenas nos primeiros 0,20 s. Depois a ponta para e o rastro some. Os demais numeros
+## (raio, passo, largura, tempo de sumico, cor) sao ponto de partida e podem ser ajustados.
+const HELIX_MIN_SPEED := 30.0
+const HELIX_FOLLOW_TIME := 0.20
+const HELIX_FADE_TIME := 0.30
+const HELIX_RADIUS := 0.66 ## 0,55 x 1,2 (efeitos +20%)
+const HELIX_PITCH := 0.66 ## metros por volta (0,55 x 1,2)
+const HELIX_WIDTH := 0.336 ## largura da fita ao longo do eixo (0,28 x 1,2)
+const HELIX_SPIN := 14.0 ## rad/s: a hélice gira (animada)
+const HELIX_COLOR := Color(0.93, 1.0, 0.97)
+const HELIX_SHADER: Shader = preload("res://shaders/ball_helix_ribbon.gdshader")
+var _helix_mat: ShaderMaterial
+var _helix_node: MeshInstance3D
+var _helix_mesh: ImmediateMesh
+var _helix_origin := Vector3.ZERO
+var _helix_head := Vector3.ZERO
+var _helix_dir := Vector3.RIGHT
+var _helix_age := 999.0
+var _helix_phase0 := 0.0
 var _idle_seed := 0.0
 var _rng := RandomNumberGenerator.new()
 
@@ -169,7 +201,7 @@ func _ready() -> void:
 	collision_layer = BALL_LAYER
 	collision_mask = ACTIVE_MASK
 	gravity_scale = FXC.n("gravity_scale")
-	linear_damp = 0.25
+	linear_damp = LINEAR_DAMP
 	angular_damp = 0.6
 	continuous_cd = true
 	contact_monitor = true
@@ -201,6 +233,8 @@ func _ready() -> void:
 	_mesh_instance.scale = Vector3.ONE * SIZE_MULT
 	_mesh_instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	visual.add_child(_mesh_instance)
+	_build_echo_layers()
+	_build_helix()
 
 	var shape := SphereShape3D.new()
 	shape.radius = RADIUS
@@ -468,11 +502,9 @@ func launch(
 		var ring_edge := _profile_accent_color()
 		var scale_m := 1.2 if attack_profile in [AttackProfile.POWER, AttackProfile.VOLLEY, AttackProfile.PARRY] else 0.85
 		_spawn_sonic_ring(origin, dir, scale_m, ring_edge)
-		if _mesh_instance and _camera_distance_sq() > 25.0:
-			SmearFX.apply_ball_burst_fx(
-				_mesh_instance, dir, sp,
-				(SMEAR_ORANGE if FXC.enabled(2) else Color(0.95, 0.95, 0.94)), ring_edge, get_parent()
-			)
+		pulse_echo(1.0)
+	if FXC.helix_on and not as_pass and sp >= HELIX_MIN_SPEED:
+		_start_helix(origin, launch_vel / sp)
 
 ## Tapa / Parry: inverte dono, direção e amplifica velocidade mantendo a bola letal.
 func deflect_parry(parrier: Node, new_vel: Vector3, bonus_damage: float = 8.0) -> void:
@@ -520,11 +552,7 @@ func deflect_parry(parrier: Node, new_vel: Vector3, bonus_damage: float = 8.0) -
 	if new_vel.length() > 1.0:
 		var d := new_vel.normalized()
 		_spawn_sonic_ring(global_position, d, 1.35, Color(0.98, 0.98, 0.97, 0.85))
-		if _mesh_instance and _camera_distance_sq() > 25.0:
-			SmearFX.apply_ball_burst_fx(
-				_mesh_instance, d, new_vel.length(),
-				(SMEAR_ORANGE if FXC.enabled(2) else Color(0.95, 0.95, 0.94)), Color(0.98, 0.98, 0.97), get_parent()
-			)
+		pulse_echo(1.0)
 
 ## SKY COUNTER — eleva a MESMA bola, sem possui-la e sem dano de lift.
 ## O chamador já registrou |v_in| antes de qualquer mudança física.
@@ -707,7 +735,7 @@ func _spawn_sonic_ring(pos: Vector3, dir: Vector3, scale_mult: float, edge_col: 
 		return
 	var ring := MeshInstance3D.new()
 	var q := QuadMesh.new()
-	q.size = Vector2(1.15 * scale_mult, 1.15 * scale_mult)
+	q.size = Vector2(1.15 * scale_mult, 1.15 * scale_mult) * FXC.FX_SCALE
 	ring.mesh = q
 	ring.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	var mat := ShaderMaterial.new()
@@ -923,11 +951,8 @@ func bounce_off_hit(pos: Vector3, incoming_vel: Vector3, victim: Node = null) ->
 	_ensure_fx()
 	if _fx != null and is_instance_valid(_fx) and _camera_distance_sq() > 25.0:
 		_fx.ricochet(global_position, incoming_vel, in_speed)
-	if in_speed > 8.0 and _mesh_instance and _camera_distance_sq() > 25.0:
-		SmearFX.apply_ball_burst_fx(
-			_mesh_instance, incoming_vel.normalized(), in_speed,
-			(SMEAR_ORANGE if FXC.enabled(2) else Color(0.95, 0.95, 0.94)), Color(0.96, 0.97, 0.98), get_parent()
-		)
+	if in_speed > 8.0:
+		pulse_echo(0.9)
 	bounced.emit(global_position, in_speed, false)
 
 ## Bloqueio fisico: neutraliza o ataque e repele a bola do corpo, sem ricochete
@@ -1098,6 +1123,7 @@ func get_debug_state() -> Dictionary:
 	}
 
 func _process(delta: float) -> void:
+	_update_helix(delta)
 	if state == BallState.HELD or visual == null or not visual.visible:
 		return
 	_idle_time += delta
@@ -1130,9 +1156,16 @@ func _on_body_entered(body: Node) -> void:
 		return
 	var normal := _contact_normal()
 	var is_floor := normal.y > 0.55
+	# Piso e muralha sao corpos separados: contato com a face da muralha nunca e piso, mesmo
+	# quando o CCD de uma bola rapida devolve uma normal vertical.
+	# A extensao invisivel cobre o topo da muralha ate o teto: todo contato com o grupo e face de parede.
+	var is_wall: bool = body is StaticBody3D and body.is_in_group(&"arena_wall")
+	if is_wall:
+		is_floor = false
+		normal = _arena_wall_normal(normal)
 	# A 90 m/s o CCD pode devolver normal lateral no piso; a altura do centro é
 	# o discriminante confiável entre piso e parede.
-	if not is_floor and state == BallState.FLYING and body is StaticBody3D \
+	if not is_floor and not is_wall and state == BallState.FLYING and body is StaticBody3D \
 			and global_position.y <= RADIUS + 0.22 and _frame_velocity.y < -0.5:
 		is_floor = true
 		normal = Vector3.UP
@@ -1196,6 +1229,13 @@ func _on_body_entered(body: Node) -> void:
 		is_pass = false
 		pass_target = null
 
+	if is_wall:
+		# Quique na parede (voando ou rolando): atrito remove RICOCHET_FRICTION da componente tangencial.
+		var wall_n := normal
+		var vn_w := linear_velocity.dot(wall_n)
+		var vt_w := linear_velocity - wall_n * vn_w
+		linear_velocity = wall_n * vn_w + vt_w * (1.0 - RICOCHET_FRICTION)
+		_frame_velocity = linear_velocity
 	if _impact_vfx_cd > 0.0:
 		return
 	_impact_vfx_cd = 0.12
@@ -1394,6 +1434,14 @@ func clash_force_clear() -> void:
 	freeze = _clash_prev_freeze
 	_clash_cooldown = 0.35
 
+## Normal da muralha do perimetro: o eixo da face mais proxima (o sinal de contato nem sempre a expoe).
+func _arena_wall_normal(fallback: Vector3) -> Vector3:
+	var dx: float = _ST.FLOOR_HX - absf(global_position.x)
+	var dz: float = _ST.FLOOR_HZ - absf(global_position.z)
+	if minf(dx, dz) > 1.5:
+		return fallback
+	return Vector3(-signf(global_position.x), 0.0, 0.0) if dx < dz else Vector3(0.0, 0.0, -signf(global_position.z))
+
 func _contact_normal() -> Vector3:
 	var st := PhysicsServer3D.body_get_direct_state(get_rid())
 	var count := st.get_contact_count() if st != null else 0
@@ -1550,20 +1598,6 @@ func _update_visual(delta: float) -> void:
 			target_smear = minf(target_smear * 1.25, 1.65)
 	_smear_current = lerpf(_smear_current, target_smear, clampf(delta * 20.0, 0.0, 1.0))
 
-	if state == BallState.FLYING and not is_pass and speed > (FXC.n("ghost_speed") if FXC.enabled(3) else 21.5) and _ghost_cd <= 0.0 and _mesh_instance and _camera_distance_sq() > 25.0:
-		_ghost_cd = 0.085 if speed > 21.5 else 0.12
-		var ghost_col := SMEAR_ORANGE if FXC.enabled(2) else Color(0.95, 0.95, 0.94)
-		var ghost_energy := Color(1.0, 0.78, 0.35) if FXC.enabled(2) else Color(0.96, 0.97, 0.98)
-		var ghost = SmearFX.spawn_ball_afterimage(
-			_mesh_instance, -linear_velocity.normalized(),
-			ghost_col, 0.18, 0.85,
-			ghost_energy, get_parent()
-		)
-		if ghost != null and is_instance_valid(ghost):
-			_afterimage_nodes.append(ghost)
-			if _afterimage_nodes.size() > 12:
-				_afterimage_nodes.pop_front()
-
 	if _ball_mat:
 		_ball_mat.set_shader_parameter("hit_flash", _hit_flash)
 		_ball_mat.set_shader_parameter("impact_frame", 1.0 if _impact_frame_timer > 0.0 else 0.0)
@@ -1588,7 +1622,156 @@ func _update_visual(delta: float) -> void:
 			charge = maxf(charge, 0.45 * _threat * (0.65 + 0.35 * sin(t_idle * 3.4)))
 		_ball_mat.set_shader_parameter("charge_level", charge)
 
+	_update_echo_layers(speed, delta)
 	_update_landing_marker()
+
+func _build_helix() -> void:
+	_helix_mesh = ImmediateMesh.new()
+	_helix_node = MeshInstance3D.new()
+	_helix_node.mesh = _helix_mesh
+	_helix_node.top_level = true
+	_helix_node.visible = false
+	_helix_node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_helix_node.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
+	_helix_mat = ShaderMaterial.new()
+	_helix_mat.shader = HELIX_SHADER
+	_helix_mat.set_shader_parameter("tint", HELIX_COLOR)
+	_helix_node.material_override = _helix_mat
+	add_child(_helix_node)
+	_helix_node.global_transform = Transform3D.IDENTITY
+
+
+## Inicia a fita helicoidal no disparo (so chamada com HELIX_MIN_SPEED ou mais).
+func _start_helix(origin: Vector3, dir: Vector3) -> void:
+	if _helix_node == null:
+		return
+	_helix_origin = origin
+	_helix_head = origin
+	_helix_dir = dir.normalized()
+	_helix_age = 0.0
+	_helix_phase0 = randf() * TAU
+	var skin = _ball_mat.get_shader_parameter("base_color") if _ball_mat != null else null
+	if skin is Color:
+		_helix_mat.set_shader_parameter("edge_color", skin)
+	_helix_node.visible = true
+
+
+## A ponta da fita acompanha a bola por HELIX_FOLLOW_TIME; depois ela para e o rastro some.
+func _update_helix(delta: float) -> void:
+	if _helix_node == null or not _helix_node.visible:
+		return
+	if state == BallState.HELD or _helix_age > HELIX_FOLLOW_TIME + HELIX_FADE_TIME:
+		_helix_node.visible = false
+		_helix_mesh.clear_surfaces()
+		_helix_age = 999.0
+		return
+	_helix_age += delta
+	if _helix_age <= HELIX_FOLLOW_TIME:
+		_helix_head = _visual_pos
+	var seg := _helix_head - _helix_origin
+	var length := seg.length()
+	_helix_mesh.clear_surfaces()
+	if length < 0.12:
+		return
+	var dir := seg / length
+	var u := dir.cross(Vector3.UP)
+	if u.length() < 0.1:
+		u = dir.cross(Vector3.RIGHT)
+	u = u.normalized()
+	var v := dir.cross(u)
+	var past := maxf(0.0, _helix_age - HELIX_FOLLOW_TIME) / HELIX_FADE_TIME
+	var fade := 1.0 - smoothstep(0.0, 1.0, past)
+	var grow := 1.0 + 0.6 * past
+	var n := clampi(int(length / 0.06), 4, 120)
+	var spin := _helix_phase0 + HELIX_SPIN * _helix_age
+	_helix_mesh.surface_begin(Mesh.PRIMITIVE_TRIANGLE_STRIP)
+	for i in range(n + 1):
+		var f := float(i) / float(n)
+		var s := f * length
+		# Assimetria (pedido do criador): passo, raio, achatamento, centro e largura variam ao longo da fita,
+		# com sementes sorteadas a cada disparo, para nao ficar uma helice perfeita.
+		var sd := _helix_phase0
+		var ang := TAU * (s / HELIX_PITCH + 0.16 * sin(s * 1.3 + sd) + 0.07 * sin(s * 3.1 + sd * 2.0)) + spin
+		var rad := HELIX_RADIUS * (1.0 + 0.30 * sin(s * 1.9 + sd * 1.7) + 0.14 * sin(s * 4.3 + sd * 0.6))
+		var ru := 1.0
+		var rv := 0.72 + 0.2 * sin(s * 0.8 + sd)
+		var tilt := 0.6 * sin(s * 0.7 + sd * 3.0)
+		var ca := cos(ang)
+		var sa := sin(ang)
+		var radial := u * (ca * ru * cos(tilt) - sa * rv * sin(tilt)) + v * (ca * ru * sin(tilt) + sa * rv * cos(tilt))
+		var drift := (u * sin(s * 0.9 + sd * 2.3) + v * cos(s * 1.1 + sd)) * 0.10
+		# Comeca GRANDE junto da bola (f = 1) e vai ficando menor ate a ponta (f = 0), que some em opacidade.
+		var taper := 0.10 + 0.90 * pow(f, 0.85)
+		var c := _helix_origin + dir * s + radial * rad * taper * grow + drift * taper
+		var a := fade * smoothstep(0.0, 0.55, f)
+		var w := HELIX_WIDTH * taper * (0.72 + 0.5 * (0.5 + 0.5 * sin(s * 5.3 + sd * 4.1)))
+		var col := Color(1.0, 1.0, 1.0, a)
+		_helix_mesh.surface_set_color(col)
+		_helix_mesh.surface_set_uv(Vector2(f, 0.0))
+		_helix_mesh.surface_add_vertex(c - dir * w * 0.5)
+		_helix_mesh.surface_set_color(col)
+		_helix_mesh.surface_set_uv(Vector2(f, 1.0))
+		_helix_mesh.surface_add_vertex(c + dir * w * 0.5)
+	_helix_mesh.surface_end()
+
+
+func _build_echo_layers() -> void:
+	if _mesh_instance == null or _mesh_instance.mesh == null:
+		return
+	var col := Color(1.0, 0.541, 0.239)
+	var aabb := _mesh_instance.mesh.get_aabb()
+	for i in range(ECHO_LAYERS):
+		var layer := MeshInstance3D.new()
+		layer.mesh = _mesh_instance.mesh
+		layer.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		layer.top_level = true
+		layer.visible = false
+		layer.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
+		var mat := SmearFX.make_ball_echo_material(_ball_mat, aabb, col, 0.6 / float(i + 1), 17.3 * float(i + 1))
+		layer.material_override = mat
+		visual.add_child(layer)
+		_echo_layers.append(layer)
+		_echo_mats.append(mat)
+
+
+## Reforca momentanea do eco (lancamento, ricochete, tapa, botao do lab).
+func pulse_echo(amount: float = 1.0) -> void:
+	_echo_pulse = maxf(_echo_pulse, amount)
+
+
+## As camadas seguem a bola a cada quadro, atras dela: a forca vem da velocidade (e do pulso).
+func _update_echo_layers(spd: float, delta: float) -> void:
+	if _echo_layers.is_empty() or _mesh_instance == null:
+		return
+	_echo_pulse = maxf(0.0, _echo_pulse - delta * 3.0)
+	var thr: float = FXC.n("ghost_speed") if FXC.enabled(3) else 21.5
+	var flying := state == BallState.FLYING and not is_pass and spd > 1.0
+	var k := clampf((spd - thr * 0.75) / 14.0, 0.0, 1.0) if flying else 0.0
+	k = maxf(k, _echo_pulse * 0.8)
+	var show_it := k > 0.03 and _camera_distance_sq() > 25.0
+	var back := -(linear_velocity / spd) if spd > 0.5 else Vector3.ZERO
+	if back == Vector3.ZERO:
+		back = -Vector3.RIGHT
+	# comprimento da bola no sentido do voo (diametro x o esticamento do squash & stretch)
+	var stretch := clampf(visual.global_transform.basis.get_scale().y, 1.0, 1.8) if visual != null else 1.0
+	var extent := RADIUS * 2.0 * stretch
+	var skin = _ball_mat.get_shader_parameter("base_color") if _ball_mat != null else null
+	for i in range(_echo_layers.size()):
+		var layer := _echo_layers[i]
+		layer.visible = show_it
+		if not show_it:
+			continue
+		if skin is Color:
+			_echo_mats[i].set_shader_parameter("base_albedo", skin)
+		var xf := _mesh_instance.global_transform
+		# Cada camada nasce no fim da bola e segue para tras: nunca cobre o modelo (fica ATRAS dele).
+		xf.origin += back * extent * (0.95 + 0.85 * float(i))
+		layer.global_transform = xf
+		var m := _echo_mats[i]
+		m.set_shader_parameter("dissipate_dir_world", back)
+		m.set_shader_parameter("layer_alpha", (0.65 / float(i + 1)) * clampf(k * 1.3, 0.0, 1.0))
+		m.set_shader_parameter("echo_progress", 0.30 + 0.12 * float(i))
+
 
 func _camera_distance_sq() -> float:
 	if not is_inside_tree():
@@ -1820,8 +2003,15 @@ func _physics_process(delta: float) -> void:
 		if _is_in_dead_zone(p):
 			_unreachable_timer += delta
 			if _unreachable_timer >= DEAD_BALL_RECOVERY_TIME:
-				reset_to_spawn()
-				return
+				# Nada teleporta (criador, 2026-12-11): a bola fora de alcance recebe um empurrao
+				# fisico para o centro e rola ate onde alguem a alcanca.
+				var inward := Vector3(-p.x, 0.0, -p.z)
+				if inward.length_squared() > 0.0001:
+					# Velocidade direta (e nao impulso): acorda o corpo que o motor ja pos para dormir.
+					can_sleep = false
+					sleeping = false
+					linear_velocity = inward.normalized() * DEAD_BALL_NUDGE_SPEED
+				_unreachable_timer = 0.0
 		else:
 			_unreachable_timer = 0.0
 	else:
@@ -1845,8 +2035,13 @@ func _physics_process(delta: float) -> void:
 	if physics_material_override != null:
 		var bnc := 0.32
 		if FXC.enabled(11):
-			bnc = clampf(remap(absf(linear_velocity.y), 1.5, 12.0, 0.14, FXC.n("bounce_base")), 0.14, maxf(0.14, FXC.n("bounce_base"))) * maxf(0.55, pow(0.9, float(_bounces)))
+			# velocidade de impacto = a maior entre a vertical (chao) e a horizontal (parede);
+			# usar so a vertical deixava a bola morta ao bater na parede (restituicao minima)
+			var impact := maxf(absf(linear_velocity.y), Vector2(linear_velocity.x, linear_velocity.z).length())
+			bnc = clampf(remap(impact, 1.5, 12.0, 0.14, FXC.n("bounce_base")), 0.14, maxf(0.14, FXC.n("bounce_base"))) * maxf(0.55, pow(0.9, float(_bounces)))
 		physics_material_override.bounce = bnc
+		# O atrito da muralha e o RICOCHET_FRICTION (aplicado em _on_body_entered); a muralha tem
+		# material de atrito zero, entao o atrito do material da bola so age no chao.
 		physics_material_override.friction = FXC.n("friction")
 	_update_ground_motion(delta)
 	can_sleep = state == BallState.GROUND and _is_settled()
@@ -1898,7 +2093,7 @@ func _check_hits() -> void:
 	var space := world.direct_space_state
 	if space == null:
 		return
-	var hit_mask := (HIT_LAYER | OUTER_LAYER) if is_pass else HIT_LAYER
+	var hit_mask := HIT_LAYER | OUTER_LAYER # apoio tambem pode pegar a bola no ar
 	_ray_query.collision_mask = hit_mask
 	_hit_shape_query.collision_mask = hit_mask
 	var start := _last_pos
@@ -1948,6 +2143,13 @@ func _handle_player_hit(collider, pos: Vector3) -> bool:
 	if collider == thrown_by and ricochet_count == 0:
 		return false
 	if _hit_history.has(collider.get_instance_id()):
+		return false
+	if not is_pass and not collider.is_inner():
+		# Jogador de apoio: nao leva dano, mas pega a bola no ar se a janela de captura estiver aberta.
+		if state == BallState.FLYING and "catch_timer" in collider and float(collider.catch_timer) > 0.0 \
+				and not bool(collider.has_ball) and game != null and game.is_playing():
+			if bool(collider.call("catch_ball", self)):
+				return true
 		return false
 	if collider.team == team:
 		if is_pass and state == BallState.FLYING:
@@ -2105,7 +2307,7 @@ func _update_landing_marker() -> void:
 				land.z = clampf(land.z, -_ST.FLOOR_HZ, _ST.FLOOR_HZ)
 				_landing_node.global_position = Vector3(land.x, 0.052, land.z)
 				var near := clampf(tfall / 1.6, 0.0, 1.0)
-				_landing_node.scale = Vector3.ONE * (0.75 + 0.9 * near)
+				_landing_node.scale = Vector3.ONE * (0.75 + 0.9 * near) * FXC.FX_SCALE
 				_landing_mat.set_shader_parameter("color", Color(FXC.c("landing").r, FXC.c("landing").g, FXC.c("landing").b, 0.35 + 0.5 * (1.0 - near)))
 				shown = true
 	_landing_node.visible = shown

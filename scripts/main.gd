@@ -1,7 +1,9 @@
 extends Node3D
+const _UserPaths = preload("res://scripts/core/user_paths.gd")
 
 const SupportTerritory = preload("res://scripts/support_territory.gd")
 const PlayerScript = preload("res://scripts/player.gd")
+const BallFXC = preload("res://scripts/fx/ball_fx_config.gd")
 const TeamBlackboardScript = preload("res://scripts/team_blackboard.gd")
 const MatchSettingsScript = preload("res://scripts/match/match_settings.gd")
 const MatchStatsScript = preload("res://scripts/match/match_stats.gd")
@@ -84,8 +86,10 @@ const SFX_POOL_SIZE := 3
 ## Propriedades fisicas da bola (ver scripts/ball.gd em _ready).
 ## O damping do corpo combina com o default do projeto; por isso o solver soma
 ## os dois. Mantidos aqui para o calculo balistico e os testes.
-const BALL_LINEAR_DAMP := 0.25
-const BALL_GRAVITY_SCALE := 0.5
+const BALL_LINEAR_DAMP := BallScript.LINEAR_DAMP
+## Escala de gravidade da bola: a mesma fonte que a bola usa (FXC, ajustavel no laboratorio).
+static func ball_gravity_scale() -> float:
+	return BallFXC.n("gravity_scale")
 const THROW_MOMENTUM_TRANSFER := 0.35
 
 const INK := Color("#0c1216")
@@ -165,6 +169,11 @@ var _pause_panel: Control = null
 var _menu_orbit_t := 0.0
 ## Assistencia de mira para o jogador humano (puxa levemente para o rival proximo).
 var aim_assist := true
+## Correr com dois toques na mesma direcao (Opcoes; criador: ligado por padrao).
+var double_tap_sprint := true
+## Tempo para o bonus progressivo do sprint decair a zero (Opcoes; criador: 0,7 s, 0,3 a 2 s).
+var sprint_decay_time := 0.7
+var _movement_telemetry: CanvasLayer = null
 var audio: Node = null
 var _heartbeat_timer := 0.0
 var _sd_hp := [0.0, 0.0]
@@ -628,6 +637,14 @@ func _unhandled_input(event: InputEvent) -> void:
 			get_viewport().set_input_as_handled()
 		elif k.keycode == KEY_F7:
 			toggle_anim_lab()
+			get_viewport().set_input_as_handled()
+		elif k.keycode == KEY_F4:
+			# Melhoria 2026-12-11: telemetria de movimento (texto) para testar as regras de movimento.
+			if _movement_telemetry == null:
+				_movement_telemetry = load("res://scripts/debug/movement_telemetry.gd").new()
+				_movement_telemetry.game = self
+				add_child(_movement_telemetry)
+			_movement_telemetry.toggle()
 			get_viewport().set_input_as_handled()
 		elif event.is_action_pressed(&"cycle_target") and match_state == MatchState.PLAYING:
 			if not _autoplay:
@@ -1604,7 +1621,7 @@ func compute_launch_velocity(origin: Vector3, target: Vector3, speed: float, mom
 	var dir := flat / dist
 	var damp := BALL_LINEAR_DAMP + float(ProjectSettings.get_setting("physics/3d/default_linear_damp", 0.1))
 	damp = maxf(damp, 0.001)
-	var g := float(ProjectSettings.get_setting("physics/3d/default_gravity", 9.8)) * BALL_GRAVITY_SCALE
+	var g := float(ProjectSettings.get_setting("physics/3d/default_gravity", 9.8)) * ball_gravity_scale()
 	var along := momentum.dot(dir)
 	var effective := clampf(speed + along * THROW_MOMENTUM_TRANSFER, speed * 0.55, speed * 1.45)
 	var t := maxf(dist / maxf(effective, 1.0), 0.06)
@@ -1875,6 +1892,8 @@ func start_match() -> void:
 	time_left = settings.match_time()
 	_apply_human_character()
 	_apply_match_setup()
+	if options_menu != null and options_menu.has_method("on_match_start"):
+		options_menu.on_match_start()
 	if not _register_stats_for_match():
 		match_state = MatchState.MENU
 		return
@@ -2984,6 +3003,8 @@ func _build_hud() -> void:
 	legacy_hud_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	legacy_hud_root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	hud_root.add_child(legacy_hud_root)
+	# Os anuncios centrais (VOLEIO!, PARRY!, FINTA!, RODADA - VAI!) ficam no LegacyHud escondido:
+	# o criador mandou tira-los da tela. Nao reativar.
 	for child in hud_root.get_children():
 		if child != legacy_hud_root:
 			child.reparent(legacy_hud_root)
@@ -3577,19 +3598,19 @@ func _test_filters() -> void:
 	check.call(is_equal_approx(FilterCatalog.sanitize_param("scan", "detail", 3.13), 3.25), "sanitize_step")
 	# Persistencia: preserva uma chave desconhecida e restaura o arquivo original.
 	var original := PackedByteArray()
-	var had_file := FileAccess.file_exists("user://dodgeball_options.cfg")
+	var had_file := FileAccess.file_exists(_UserPaths.resolve("user://dodgeball_options.cfg"))
 	if had_file:
-		original = FileAccess.get_file_as_bytes("user://dodgeball_options.cfg")
+		original = FileAccess.get_file_as_bytes(_UserPaths.resolve("user://dodgeball_options.cfg"))
 	var seed_cfg := ConfigFile.new()
-	seed_cfg.load("user://dodgeball_options.cfg")
+	seed_cfg.load(_UserPaths.resolve("user://dodgeball_options.cfg"))
 	seed_cfg.set_value("concurrent_test", "sentinel", "preservar")
-	seed_cfg.save("user://dodgeball_options.cfg")
+	seed_cfg.save(_UserPaths.resolve("user://dodgeball_options.cfg"))
 	options_menu.debug_apply_filter("signal", {"strength": 0.42, "detail": 7.25, "grain": 0.11, "tone": 0.87})
 	options_menu._dirty = true
 	var saved: bool = options_menu._save_config()
 	check.call(saved, "save_ok")
 	var reread := ConfigFile.new()
-	check.call(reread.load("user://dodgeball_options.cfg") == OK, "reload_ok")
+	check.call(reread.load(_UserPaths.resolve("user://dodgeball_options.cfg")) == OK, "reload_ok")
 	check.call(String(reread.get_value("concurrent_test", "sentinel", "")) == "preservar", "preserva_chave_concorrente")
 	check.call(String(reread.get_value("filters", "active", "")) == "signal", "persiste_ativo")
 	check.call(is_equal_approx(float(reread.get_value("filter_signal", "detail", 0.0)), 7.25), "persiste_detail")
@@ -3602,11 +3623,11 @@ func _test_filters() -> void:
 	check.call(is_equal_approx(float(options_menu._filter_params["signal"]["grain"]), 0.11), "load_restaura_grain")
 	check.call(is_equal_approx(float(options_menu._filter_params["signal"]["detail"]), 7.25), "load_restaura_detail")
 	var bad_cfg := ConfigFile.new()
-	bad_cfg.load("user://dodgeball_options.cfg")
+	bad_cfg.load(_UserPaths.resolve("user://dodgeball_options.cfg"))
 	bad_cfg.set_value("filters", "active", "cel")
 	bad_cfg.set_value("filter_print", "detail", "abc")
 	bad_cfg.set_value("filter_signal", "strength", 99.0)
-	bad_cfg.save("user://dodgeball_options.cfg")
+	bad_cfg.save(_UserPaths.resolve("user://dodgeball_options.cfg"))
 	options_menu._load_config()
 	check.call(options_menu._filter_active_id == "", "load_id_invalido_desativa")
 	check.call(is_equal_approx(float(options_menu._filter_params["print"]["detail"]), 5.2), "load_tipo_invalido_default")
@@ -3615,15 +3636,15 @@ func _test_filters() -> void:
 	options_menu._dirty = true
 	options_menu.close(true)
 	var close_cfg := ConfigFile.new()
-	check.call(close_cfg.load("user://dodgeball_options.cfg") == OK, "close_salva_cfg")
+	check.call(close_cfg.load(_UserPaths.resolve("user://dodgeball_options.cfg")) == OK, "close_salva_cfg")
 	check.call(String(close_cfg.get_value("filters", "active", "")) == "scan", "close_persiste_ativo")
 	if had_file:
-		var f := FileAccess.open("user://dodgeball_options.cfg", FileAccess.WRITE)
+		var f := FileAccess.open(_UserPaths.resolve("user://dodgeball_options.cfg"), FileAccess.WRITE)
 		if f != null:
 			f.store_buffer(original)
 			f.close()
 	else:
-		DirAccess.remove_absolute(ProjectSettings.globalize_path("user://dodgeball_options.cfg"))
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(_UserPaths.resolve("user://dodgeball_options.cfg")))
 	options_menu.debug_apply_filter("")
 	options_menu.close(false)
 	var ok := failures.is_empty()

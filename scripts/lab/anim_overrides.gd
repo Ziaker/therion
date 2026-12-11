@@ -1,4 +1,5 @@
 extends RefCounted
+const _UserPaths = preload("res://scripts/core/user_paths.gd")
 
 ## Overrides de animacao definidos no LAB (F7 > ACOES) e usados no jogo normal.
 ## Por personagem e por acao: clipe, velocidade e corte (inicio/fim). Tambem guarda as
@@ -25,12 +26,12 @@ static func _ensure() -> void:
 	if DisplayServer.get_name() == "headless":
 		persist = false
 		return
-	_cfg.load(PATH)
+	_cfg.load(_UserPaths.resolve(PATH))
 
 
 static func _save() -> void:
 	if persist:
-		_cfg.save(PATH)
+		_cfg.save(_UserPaths.resolve(PATH))
 
 
 static func _key(char_id: String, action: String) -> String:

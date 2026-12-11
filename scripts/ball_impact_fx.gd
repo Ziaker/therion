@@ -167,7 +167,7 @@ func _spawn_floor_mark(pos: Vector3, speed: float) -> void:
 	var a := clampf(remap(speed, 3.0, 20.0, 0.22, 0.5), 0.22, 0.5)
 	mat.set_shader_parameter("color", Color(0.0, 0.0, 0.0, a))
 	node.global_position = Vector3(pos.x, 0.046, pos.z)
-	node.scale = Vector3.ONE * clampf(remap(speed, 3.0, 20.0, 0.45, 0.95), 0.45, 0.95)
+	node.scale = Vector3.ONE * clampf(remap(speed, 3.0, 20.0, 0.45, 0.95), 0.45, 0.95) * FXC.FX_SCALE
 	node.visible = true
 	var tw := _start_mesh_tween(node)
 	tw.tween_method(func(v: float) -> void:
@@ -187,10 +187,10 @@ func _spawn_ring(pos: Vector3, normal: Vector3, speed: float, mode: int, duratio
 	mat.set_shader_parameter("progress", 0.0)
 	mat.set_shader_parameter("seed", randf())
 	_orient_ring(node, pos, normal, mode)
-	node.scale = Vector3.ONE * 0.16
+	node.scale = Vector3.ONE * 0.16 * FXC.FX_SCALE
 	node.visible = true
 
-	var target := clampf(remap(speed, 2.0, 24.0, 0.55, 1.55), 0.55, 1.55)
+	var target := clampf(remap(speed, 2.0, 24.0, 0.55, 1.55), 0.55, 1.55) * FXC.FX_SCALE
 	var tw := _start_mesh_tween(node)
 	tw.set_parallel(true)
 	tw.tween_property(node, "scale", Vector3.ONE * target, duration).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
@@ -340,8 +340,8 @@ func _spawn_dust(pos: Vector3, normal: Vector3, speed: float) -> void:
 	ppm.direction = normal.normalized() if normal.length_squared() > 0.0001 else Vector3.UP
 	ppm.initial_velocity_min = 1.2 * power
 	ppm.initial_velocity_max = 2.8 * power
-	ppm.scale_min = 0.22 * power
-	ppm.scale_max = 0.46 * power
+	ppm.scale_min = 0.22 * power * FXC.FX_SCALE
+	ppm.scale_max = 0.46 * power * FXC.FX_SCALE
 	p.global_position = pos + (normal.normalized() * 0.03 if normal.length_squared() > 0.0001 else Vector3.ZERO)
 	p.emitting = true
 	p.restart()
@@ -382,7 +382,7 @@ func _spawn_smear(pos: Vector3, dir: Vector3, speed: float) -> void:
 	var x_axis := y_axis.cross(z_axis).normalized()
 	z_axis = x_axis.cross(y_axis).normalized()
 	node.global_transform = Transform3D(Basis(x_axis, y_axis, z_axis), pos)
-	node.scale = Vector3(1.0, clampf(speed * 0.05, 0.55, 1.65), 1.0)
+	node.scale = Vector3(1.0, clampf(speed * 0.05, 0.55, 1.65), 1.0) * FXC.FX_SCALE
 	node.visible = true
 
 	var tw := _start_mesh_tween(node)
@@ -404,12 +404,12 @@ func _spawn_flash(pos: Vector3) -> void:
 		var to_cam := cam.global_position - pos
 		if to_cam.length_squared() > 0.0001 and absf(to_cam.normalized().dot(Vector3.UP)) < 0.98:
 			node.look_at(cam.global_position, Vector3.UP)
-	node.scale = Vector3.ONE * 0.22
+	node.scale = Vector3.ONE * 0.22 * FXC.FX_SCALE
 	node.visible = true
 
 	var tw := _start_mesh_tween(node)
 	tw.set_parallel(true)
-	tw.tween_property(node, "scale", Vector3.ONE * 0.75, 0.20).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
+	tw.tween_property(node, "scale", Vector3.ONE * 0.75 * FXC.FX_SCALE, 0.20).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
 	tw.tween_property(node, "transparency", 1.0, 0.20)
 	tw.chain().tween_callback(func() -> void:
 		if is_instance_valid(node):

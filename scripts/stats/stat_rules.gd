@@ -41,6 +41,10 @@ static func sprint_speed(agility: int, outer: bool = false) -> float:
 static func jump_velocity(agility: int) -> float:
 	return 9.2 * (0.85 + 0.03 * clampi(agility, 0, 10))
 
+## Fracao do ACCEL que vale no ar (criador, 2026-12-11): minimo 30% ao pular + 5% por ponto de AGI.
+static func air_control(agility: int) -> float:
+	return 0.30 + 0.05 * clampi(agility, 0, 10)
+
 static func dodge_recovery(sagacity: int) -> float:
 	return 1.8 - 0.10 * clampi(sagacity, 0, 10)
 
@@ -107,3 +111,7 @@ static func resolve(base: Vector4i, effective: Vector4i) -> Dictionary:
 		"dodge_recovery": dodge_recovery(effective.w),
 		"knockback_mult": knockback_mult(effective.w),
 	}
+
+## C: embalo do sprint (criador, 2026-12-11): 2%/s + 2%/s por ponto de AGI sobre a velocidade base de sprint.
+static func sprint_bonus_rate(agility: int) -> float:
+	return 0.02 + 0.02 * clampi(agility, 0, 10)

@@ -1,5 +1,6 @@
 class_name SaveStore
 extends RefCounted
+const _UserPaths = preload("res://scripts/core/user_paths.gd")
 
 ## Persistencia versionada em JSON (user://save_v1.json) com migracao automatica de schema.
 
@@ -31,9 +32,9 @@ static func default_data() -> Dictionary:
 
 static func load_data() -> Dictionary:
 	var base := default_data()
-	if not FileAccess.file_exists(SAVE_PATH):
+	if not FileAccess.file_exists(_UserPaths.resolve(SAVE_PATH)):
 		return base
-	var f := FileAccess.open(SAVE_PATH, FileAccess.READ)
+	var f := FileAccess.open(_UserPaths.resolve(SAVE_PATH), FileAccess.READ)
 	if f == null:
 		return base
 	var parsed = JSON.parse_string(f.get_as_text())
@@ -44,7 +45,7 @@ static func load_data() -> Dictionary:
 
 static func save_data(data: Dictionary) -> int:
 	var out := migrate(data)
-	var f := FileAccess.open(SAVE_PATH, FileAccess.WRITE)
+	var f := FileAccess.open(_UserPaths.resolve(SAVE_PATH), FileAccess.WRITE)
 	if f == null:
 		return FileAccess.get_open_error()
 	f.store_string(JSON.stringify(out, "\t"))

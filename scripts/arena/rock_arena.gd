@@ -11,6 +11,8 @@ const ArenaThemes = preload("res://scripts/arena/arena_themes.gd")
 const FLOOR_HX := SupportTerritoryRef.FLOOR_HX
 const FLOOR_HZ := SupportTerritoryRef.FLOOR_HZ
 const WALL_T := 0.5
+## Topo maximo do capeamento (cap_y max 2,2 + 0,175 + 0,06, mais meia altura 0,175).
+const WALL_COLLISION_H := 2.61
 const WALL_H := 2.4
 const STATUE_GAP := 4.0
 const COURSE_H := 0.55

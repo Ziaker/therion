@@ -146,6 +146,22 @@ var _airborne_knockback := false
 var _knockdown_timer := 0.0
 var _knockdown_recovery := 0.0
 var _run_momentum := 0.0
+## C (criador, 2026-12-11): embalo progressivo do sprint, fracao da velocidade base de sprint.
+## Cresce 2%/s + 2%/s por AGI correndo no chao; sem teto; decai a zero em game.sprint_decay_time.
+var _sprint_bonus := 0.0
+var _sprint_decay_rate := 0.0
+## E: correr com dois toques. Relogio proprio (fisica) e borda de subida por acao de movimento.
+const DOUBLE_TAP_WINDOW := 0.25
+const DOUBLE_TAP_ACTIONS: Array[StringName] = [&"move_left", &"move_right", &"move_up", &"move_down"]
+var _input_clock := 0.0
+var _dt_last_tap := {}
+var _dt_prev_down := {}
+var _dt_run_action: StringName = &""
+## D: forca de volta ao proprio campo ao invadir pelo chao (criador: 15 m/s2).
+const GROUND_INVASION_PULL := 15.0
+var _was_crossed := false
+## Direcao horizontal da ultima corrida que encheu o acumulo (para o bonus do arremesso).
+var _run_dir := Vector3.ZERO
 var _ko_flight_left := 0.0
 var _breath_seed := 0.0
 var _prev_flat_vel := Vector3.ZERO
@@ -819,6 +835,10 @@ func stat_sprint_speed() -> float:
 	return StatsRules.sprint_speed(stats_effective().z, role == Role.OUTER)
 
 
+func stat_air_control() -> float:
+	return StatsRules.air_control(stats_effective().z)
+
+
 func stat_jump_velocity() -> float:
 	return StatsRules.jump_velocity(stats_effective().z)
 
@@ -945,6 +965,7 @@ func reset_for_match(spawn: Vector3) -> void:
 	_knockdown_timer = 0.0
 	_knockdown_recovery = 0.0
 	_run_momentum = 0.0
+	_sprint_bonus = 0.0
 	visible = true
 	_prev_flat_vel = Vector3.ZERO
 	collision_layer = INNER_LAYER if role == Role.INNER else OUTER_LAYER
@@ -1102,7 +1123,8 @@ func _physics_process(delta: float) -> void:
 		if is_human:
 			move_dir = _human_input_dir()
 			aim_target = game.aim_point
-			if move_dir.length_squared() > 0.01 and (Input.is_key_pressed(KEY_SHIFT) or Input.is_joy_button_pressed(0, JOY_BUTTON_LEFT_STICK) or Input.get_joy_axis(0, JOY_AXIS_TRIGGER_LEFT) > 0.5 or debug_sprint):
+			var double_tap_run := _update_double_tap(delta)
+			if move_dir.length_squared() > 0.01 and (double_tap_run or Input.is_key_pressed(KEY_SHIFT) or Input.is_joy_button_pressed(0, JOY_BUTTON_LEFT_STICK) or Input.get_joy_axis(0, JOY_AXIS_TRIGGER_LEFT) > 0.5 or debug_sprint):
 				speed = stat_sprint_speed()
 				sprinting = true
 			if dodge != null:
@@ -1141,17 +1163,25 @@ func _physics_process(delta: float) -> void:
 				speed = dodge.mummy_speed
 		if not has_ball:
 			_try_pickup()
-		if role == Role.INNER:
-			_try_catch_scan_ai()
+		_try_catch_scan_ai()
 	else:
 		move_dir = Vector3.ZERO
 
-	# Retorno territorial por locomoção: não altera o transform. Aplica
-	# velocidade na direção da própria quadra e deixa o CharacterBody mover.
-	if role == Role.INNER and is_on_floor() and _is_crossed_center() and (dodge == null or (not dodge.mummy_active and not dodge.human_active)):
-		var home_x := 0.7 if team == 0 else -0.7
-		move_dir = Vector3(signf(home_x - global_position.x), 0.0, 0.0)
-		speed = AIR_RETURN_SPEED
+	# Melhoria 2026-12-11: a IA com a bola freia antes da linha central no chao, porque cruzar pelo
+	# chao a obrigaria a soltar a bola (regra D). A invasao pelo ar (pulo) segue liberada.
+	if not is_human and role == Role.INNER and has_ball and is_on_floor() and not _ai_invade:
+		var hs := 1.0 if team == 0 else -1.0
+		var room: float = (global_position.x - 0.7 * hs) * hs
+		var toward_rival: float = -velocity.x * hs
+		var stop_dist: float = (toward_rival * toward_rival) / (2.0 * ACCEL) + 0.35 if toward_rival > 0.0 else 0.35
+		if room <= stop_dist and move_dir.x * hs < 0.0:
+			move_dir.x = 0.0
+	# C: embalo progressivo do sprint (jogador e IA). Esquiva usa a propria velocidade.
+	var dodging: bool = dodge != null and (dodge.human_active or dodge.mummy_active or dodge.ai_timer > 0.0)
+	_update_sprint_bonus(delta, move_dir, dodging)
+	if not dodging and _sprint_bonus > 0.0 and move_dir.length_squared() > 0.01:
+		speed += stat_sprint_speed() * _sprint_bonus
+	# D: a invasao pelo chao nao forca mais o retorno a AIR_RETURN_SPEED (forca de volta abaixo).
 
 	# Tapa por alcance: rebate uma bola inimiga antes de ela acertar o corpo.
 	if role == Role.INNER and not has_ball and parry_timer > 0.0 and game != null and game.is_playing():
@@ -1163,6 +1193,9 @@ func _physics_process(delta: float) -> void:
 	var max_run := (INNER_SPEED if role == Role.INNER else OUTER_SPEED) * SPRINT_MULT
 	if sprinting and is_on_floor() and speed >= max_run * 0.8:
 		_run_momentum = minf(1.0, _run_momentum + delta / MOMENTUM_FILL_TIME)
+		var run_flat := Vector3(velocity.x, 0.0, velocity.z)
+		if run_flat.length_squared() > 0.25:
+			_run_dir = run_flat.normalized()
 	else:
 		_run_momentum = maxf(0.0, _run_momentum - delta / MOMENTUM_DECAY_TIME)
 	# Pulo e combate aéreo para o jogador humano interno
@@ -1194,7 +1227,9 @@ func _physics_process(delta: float) -> void:
 		# controle e desliza de verdade, em vez de o amortecimento comer o golpe.
 		velocity.x = _knockback_vel.x
 		velocity.z = _knockback_vel.z
-		_knockback_vel = _knockback_vel.move_toward(Vector3.ZERO, KNOCKBACK_DECEL * delta)
+		# O freio do knockback e atrito com o chao: no ar a velocidade horizontal se mantem.
+		if is_on_floor():
+			_knockback_vel = _knockback_vel.move_toward(Vector3.ZERO, KNOCKBACK_DECEL * delta)
 		if _knockback_vel.length_squared() <= 0.01:
 			_knockback_vel = Vector3.ZERO
 			_knockback_chain = {}
@@ -1208,9 +1243,20 @@ func _physics_process(delta: float) -> void:
 	elif dodge != null and dodge.ai_timer > 0.0 and dodge.ai_speed > 0.1:
 		velocity.x = dodge.ai_dir.x * dodge.ai_speed
 		velocity.z = dodge.ai_dir.z * dodge.ai_speed
-	else:
+	elif is_on_floor():
+		# D: invadido pelo chao, o direcional age normal (ACCEL inteiro); a forca de volta de
+		# 15 m/s2 soma por cima (decisao do criador, 2026-12-11).
 		velocity.x = move_toward(velocity.x, tx, ACCEL * delta)
 		velocity.z = move_toward(velocity.z, tz, ACCEL * delta)
+	elif move_dir.length_squared() > 0.0001:
+		# No ar o direcional age com uma fracao do ACCEL: 30% + 5% por ponto de AGI
+		# (regra do criador, 2026-12-11). Sem direcional, nada freia: mantem a decolagem.
+		var air_accel := ACCEL * stat_air_control()
+		velocity.x = move_toward(velocity.x, tx, air_accel * delta)
+		velocity.z = move_toward(velocity.z, tz, air_accel * delta)
+	# D: forca de volta ao proprio campo enquanto invadido pelo chao.
+	if role == Role.INNER and is_on_floor() and _is_crossed_center() and _knockback_vel.length_squared() <= 0.01:
+		velocity.x += (1.0 if team == 0 else -1.0) * GROUND_INVASION_PULL * delta
 	# Esquiva nao atravessa a linha territorial: freia na fronteira e retorna.
 	if role == Role.INNER and not air_invading and dodge != null \
 			and (dodge.human_active or dodge.mummy_active or dodge.ai_timer > 0.0):
@@ -1255,23 +1301,67 @@ func _physics_process(delta: float) -> void:
 	_camera_airborne = not grounded_now
 
 	# orientação
+	# Decisao do criador: o boneco NAO fica sempre virado para o alvo. Ele olha para onde anda
+	# (inclusive na esquiva e com a bola) e fica como esta quando parado; so vira para a mira
+	# enquanto carrega/executa o arremesso.
 	var look_dir := Vector3.ZERO
-	if dodge != null and dodge.mummy_active:
-		look_dir = _aim_dir_for_face()
-	elif has_ball and game and game.is_playing():
+	var throwing := _throw_phase != 0 or _throw_hold_active
+	if has_ball and throwing and game and game.is_playing():
 		look_dir = _aim_dir_for_face()
 	elif move_dir.length_squared() > 0.0025:
 		look_dir = move_dir
-	elif role == Role.INNER:
-		var enemy = game.get_nearest_enemy(self) if game else null
-		if enemy:
-			look_dir = Vector3(enemy.global_position.x - global_position.x, 0, enemy.global_position.z - global_position.z)
 	if look_dir.length_squared() > 0.0001:
 		var target_yaw := atan2(look_dir.x, look_dir.z)
 		visual.rotation.y = lerp_angle(visual.rotation.y, target_yaw, clampf(delta * 12.0, 0.0, 1.0))
 
 	_animate(delta, Vector2(velocity.x, velocity.z).length())
 	_update_marker()
+
+## C: cresce correndo no chao, decai linearmente a zero em game.sprint_decay_time, congela no ar.
+func _update_sprint_bonus(delta: float, dir: Vector3, dodging: bool) -> void:
+	if not is_on_floor():
+		return
+	if sprinting and not dodging and dir.length_squared() > 0.01:
+		_sprint_bonus += StatsRules.sprint_bonus_rate(stats_effective().z) * delta
+		_sprint_decay_rate = 0.0
+	elif _sprint_bonus > 0.0:
+		if _sprint_decay_rate <= 0.0:
+			var t := 0.7
+			if game != null and game.get("sprint_decay_time") != null:
+				t = float(game.get("sprint_decay_time"))
+			_sprint_decay_rate = _sprint_bonus / clampf(t, 0.3, 2.0)
+		_sprint_bonus = maxf(0.0, _sprint_bonus - _sprint_decay_rate * delta)
+
+## E: dois toques na mesma direcao em ate 0,25 s; corre enquanto o segundo toque segue apertado.
+func _update_double_tap(delta: float) -> bool:
+	_input_clock += delta
+	for a in DOUBLE_TAP_ACTIONS:
+		if not InputMap.has_action(a):
+			continue
+		var down := Input.is_action_pressed(a)
+		if down and not bool(_dt_prev_down.get(a, false)):
+			if _input_clock - float(_dt_last_tap.get(a, -10.0)) <= DOUBLE_TAP_WINDOW + 0.0001:
+				_dt_run_action = a
+			_dt_last_tap[a] = _input_clock
+		_dt_prev_down[a] = down
+	if _dt_run_action != &"" and not Input.is_action_pressed(_dt_run_action):
+		_dt_run_action = &""
+	if game == null or not bool(game.get("double_tap_sprint")):
+		return false
+	return _dt_run_action != &""
+
+## D: solta a bola onde o personagem esta; ela segue as regras normais de bola no chao.
+func _drop_ball_on_ground_invasion() -> void:
+	held_ball.drop_from_player(self)
+	has_ball = false
+	held_ball = null
+	if _held_mesh:
+		_held_mesh.visible = false
+	_throw_phase = 0
+	_throw_timer = 0.0
+	_cancel_throw_charge()
+	if game != null and game.has_method("on_player_ball_changed"):
+		game.on_player_ball_changed(self)
 
 func _human_input_dir() -> Vector3:
 	var input := Vector2.ZERO
@@ -1334,25 +1424,17 @@ func _constrain_velocity(delta: float) -> void:
 	var hx: float = game.COURT_HX
 	var hz: float = game.COURT_HZ
 	if role == Role.INNER:
-		var home_x := 0.7 if team == 0 else -0.7
-		var crossed := _is_crossed_center()
 		var min_x: float
 		var max_x: float
 		if not is_on_floor():
-			min_x = -AIR_INVASION_DEPTH if team == 0 else -hx + 0.7
-			max_x = hx - 0.7 if team == 0 else AIR_INVASION_DEPTH
-		elif crossed:
-			min_x = -hx + 0.7
-			max_x = hx - 0.7
-		elif team == 0:
-			min_x = home_x
-			max_x = hx - 0.7
+			# Invasao aerea: ate AIR_INVASION_DEPTH alem do centro. Quem ja invadiu pelo chao mais
+			# fundo que isso e pula nao leva tranco de volta: o limite parte de onde ele esta.
+			min_x = minf(-AIR_INVASION_DEPTH, global_position.x) if team == 0 else -hx + 0.7
+			max_x = hx - 0.7 if team == 0 else maxf(AIR_INVASION_DEPTH, global_position.x)
 		else:
-			# Time 1 joga no lado negativo: a faixa precisa ir até -hx+0.7.
-			# Usar home_x como minimo degenerava a faixa em [-0.7,-0.7] e
-			# empurrava o time inteiro para o centro a AIR_RETURN_SPEED.
+			# D (criador, 2026-12-11): pelo chao pode cruzar o centro; a volta e a forca de 15 m/s2.
 			min_x = -hx + 0.7
-			max_x = home_x
+			max_x = hx - 0.7
 		_keep_velocity_inside_x(min_x, max_x, delta)
 		_keep_velocity_inside_z(-hz + 0.7, hz - 0.7, delta)
 	else:
@@ -1387,6 +1469,10 @@ func _update_territory() -> void:
 	if game == null or role != Role.INNER:
 		return
 	var crossed := _is_crossed_center()
+	# D: cruzar para o campo rival PELO CHAO obriga a soltar a bola (invasao pelo ar segue como esta).
+	if crossed and not _was_crossed and is_on_floor() and has_ball and held_ball != null and is_instance_valid(held_ball):
+		_drop_ball_on_ground_invasion()
+	_was_crossed = crossed
 	if crossed:
 		air_invading = true
 		if is_on_floor():
@@ -1809,6 +1895,11 @@ func _mummy_update_anim(speed: float) -> void:
 		if _module_hold_action >= 0 and _anim_ctrl.get_current_action() == _module_hold_action:
 			_anim_ctrl.cancel_action("state_ended")
 		_module_hold_action = -1
+		# Tentativa de segurar / tapa: o clipe dura ~2,7 s, mas a janela do estado dura menos de 0,3 s.
+		# Terminado o estado, solta a trava para o personagem voltar a andar/animar na hora.
+		var cur_act: int = _anim_ctrl.get_current_action()
+		if cur_act == AnimActions.Action.CATCH or cur_act == AnimActions.Action.PARRY:
+			_anim_ctrl.cancel_action("state_ended")
 		_mummy_anim = ""
 		_anim_ctrl.update_locomotion(velocity, is_on_floor(), sprinting, has_ball, visual.rotation.y)
 		return
@@ -1858,11 +1949,11 @@ func _try_pickup() -> void:
 	# alcance = distancia ate a borda do corpo (casco do mesh) + folga (1,10 humano / 0,90 IA)
 	# catch automatico: a bola precisa estar dentro da area ao redor do corpo
 	if role == Role.OUTER:
-		# Jogador de apoio: o alcance e o do territorio (SupportTerritory.can_reach_ball, ja
-		# aplicado em get_nearest_pickable_ball). Exigir tambem o alcance do corpo travava o
-		# apoio parado na borda do territorio a ~0,95 m, perto demais para andar e longe
-		# demais para pegar.
-		pass
+		# Jogador de apoio: alcance do corpo ate o alcance do territorio (1,35 m), nao mais.
+		# Com 0,90 m o apoio parava na borda do territorio a ~0,95 m e nunca pegava; sem
+		# nenhum limite (erro anterior) o apoio pegava a bola de qualquer ponto do territorio.
+		if body_distance(ball.global_position) > SupportTerritory.PICKUP_REACH:
+			return
 	elif _hull_active:
 		if not _pickup_area.overlaps_body(ball):
 			return
@@ -2116,12 +2207,24 @@ func _curve_displacement(curve: Vector3, flight_t: float) -> Vector3:
 	var k := (1.0 - exp(-d * flight_t)) / d
 	return curve * ((flight_t - k) / d)
 
+## Parte da corrida que vai na direcao do arremesso (produto escalar, 0..1): correndo de
+## costas para o alvo o bonus e zero; de lado, proporcional ao cosseno.
+func _run_alignment(throw_vec: Vector3) -> float:
+	var throw_flat := Vector3(throw_vec.x, 0.0, throw_vec.z)
+	if throw_flat.length_squared() < 0.0001:
+		return 0.0
+	var run := Vector3(velocity.x, 0.0, velocity.z)
+	var run_dir := run.normalized() if run.length_squared() > 0.25 else _run_dir
+	if run_dir.length_squared() < 0.0001:
+		return 0.0
+	return maxf(0.0, run_dir.dot(throw_flat.normalized()))
+
 ## Fonte unica para o lancamento real e a previa da mira.
 func get_throw_solution(target: Vector3, charge: float) -> Dictionary:
 	var origin: Vector3 = _held_mesh.global_position if is_instance_valid(_held_mesh) else global_position + Vector3(0, 1.32, 0.7)
 	var airborne := not is_on_floor() and global_position.y > 0.25
 	var base_speed := lerpf(THROW_SPEED, POWER_THROW_SPEED, clampf(charge, 0.0, 1.0))
-	var run_bonus := _run_momentum * INNER_SPEED * SPRINT_MULT * MOMENTUM_MAX_RATIO
+	var run_bonus := _run_momentum * INNER_SPEED * SPRINT_MULT * MOMENTUM_MAX_RATIO * _run_alignment(target - origin)
 	if airborne:
 		base_speed *= 1.12
 	var base_damage := 12.0
@@ -2847,7 +2950,7 @@ func _launch_pass(target: Node) -> void:
 func catch_ball(ball: Node) -> bool:
 	if is_incapacitated():
 		return false
-	if not alive or role != Role.INNER or has_ball:
+	if not alive or has_ball:
 		return false
 	if held_ball != null and is_instance_valid(held_ball):
 		return false
@@ -2861,7 +2964,8 @@ func catch_ball(ball: Node) -> bool:
 		return false
 	has_ball = true
 	held_ball = ball
-	special_points = mini(special_points + 1, SPECIAL_MAX)
+	if role == Role.INNER:
+		special_points = mini(special_points + 1, SPECIAL_MAX)
 	catch_timer = 0.0
 	catch_cd = CATCH_COOLDOWN
 	_catch_pending = false
@@ -2933,6 +3037,7 @@ func take_damage(amount: float, source: Node = null, ball: Node = null, impact_i
 func _start_hitstun() -> void:
 	_hitstun_timer = hitstun_time
 	_run_momentum = 0.0
+	_sprint_bonus = 0.0
 	sprinting = false
 	_throw_phase = 0
 	_throw_timer = 0.0
@@ -2967,6 +3072,7 @@ func apply_knockback(impulse: Vector3, chain: Dictionary = {}, damage: float = 0
 		return
 	_knockback_damage = maxf(_knockback_damage, damage)
 	_run_momentum = 0.0
+	_sprint_bonus = 0.0
 	# Nenhuma acao durante o atropelamento: cancela windup, defesa e captura.
 	_throw_phase = 0
 	_throw_timer = 0.0
@@ -3126,9 +3232,16 @@ func _step_ko_flight(delta: float) -> void:
 		visible = false
 
 func _predict_ball_pos(b: Node, t: float) -> Vector3:
-	# Mesma fisica do RigidBody da bola: gravity_scale 0.5 e damp combinado.
+	# Mesma fisica do RigidBody da bola, lida da propria bola (gravidade ajustavel no laboratorio
+	# e o modo de damping REPLACE do Sky); damp COMBINE soma o default do projeto.
+	var rb := b as RigidBody3D
 	var d := 0.25 + float(ProjectSettings.get_setting("physics/3d/default_linear_damp", 0.1))
 	var g := float(ProjectSettings.get_setting("physics/3d/default_gravity", 9.8)) * 0.5
+	if rb != null:
+		g = float(ProjectSettings.get_setting("physics/3d/default_gravity", 9.8)) * rb.gravity_scale
+		d = rb.linear_damp if rb.linear_damp_mode == RigidBody3D.DAMP_MODE_REPLACE \
+			else rb.linear_damp + float(ProjectSettings.get_setting("physics/3d/default_linear_damp", 0.1))
+	d = maxf(d, 0.001)
 	var k := (1.0 - exp(-d * t)) / d
 	var p0: Vector3 = b.global_position
 	var v0: Vector3 = b.linear_velocity
@@ -3167,6 +3280,9 @@ func _try_catch_scan_ai() -> void:
 	if is_human or not alive or not game or not game.is_playing() or stat_dodge_active() or is_incapacitated():
 		return
 	if has_ball or dodge == null or dodge.reaction_blocked():
+		return
+	if role == Role.OUTER:
+		_outer_catch_scan()
 		return
 	# O cooldown de captura nao pode bloquear tapa/esquiva: ele so vale
 	# para o ramo de captura, verificado abaixo.
@@ -3245,6 +3361,37 @@ func _try_catch_scan_ai() -> void:
 			dodge.start_mummy(d_dir)
 		else:
 			dodge.begin_block(d_dir)
+
+## Jogador de apoio: abre a janela de captura para bola em voo que vem ao corpo (sem tapa/esquiva).
+func _outer_catch_scan() -> void:
+	if catch_cd > 0.0 or catch_timer > 0.0:
+		return
+	var best_t := INF
+	for b in game.balls:
+		if not is_instance_valid(b) or not b.is_flying():
+			continue
+		if b.get("is_pass") or (b.has_method("is_clashing") and b.is_clashing()):
+			continue
+		var v: Vector3 = b.linear_velocity
+		if v.length() < 3.0:
+			continue
+		var to_body: Vector3 = (global_position + Vector3(0.0, 1.0, 0.0)) - b.global_position
+		if to_body.dot(v) <= 0.0:
+			continue
+		var t := _ball_threat_time(b)
+		if t >= 0.05 and t < best_t:
+			best_t = t
+	if best_t > CATCH_WINDOW:
+		return
+	var c_chance := float(ai_difficulty.get("catch_chance")) if ai_difficulty != null else _catch_skill
+	if randf() >= clampf(c_chance * ai_skill, 0.1, 0.95):
+		catch_cd = CATCH_COOLDOWN # falhou a tentativa: espera antes de tentar de novo
+		return
+	catch_timer = CATCH_WINDOW
+	catch_cd = CATCH_COOLDOWN
+	_catch_pending = true
+	catch_attempt_feedback()
+
 
 func _update_marker() -> void:
 	var show_marker := false  # marcadores amarelos ocultos (atrapalhavam a visao)

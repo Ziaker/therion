@@ -25,7 +25,7 @@ window/stretch/aspect="expand"
 
 [rendering]
 
-anti_aliasing/quality/msaa_3d=2
+anti_aliasing/quality/msaa_3d=0
 environment/defaults/default_clear_color=Color(0.105, 0.153, 0.176, 1)
 
 [physics]

@@ -1,4 +1,5 @@
 extends RefCounted
+const _UserPaths = preload("res://scripts/core/user_paths.gd")
 ## Configuracao de partida e progresso de torneio.
 ## Modos inspirados em Battle Dodge Ball (Banpresto): partida avulsa (exibicao)
 ## e torneio contra os outros 5 times em ordem crescente de dificuldade.
@@ -135,12 +136,12 @@ func save() -> void:
 	cfg.set_value("tournament", "losses", tournament_losses)
 	for k in records:
 		cfg.set_value("records", String(k), records[k])
-	cfg.save(SAVE_PATH)
+	cfg.save(_UserPaths.resolve(SAVE_PATH))
 
 
 func load_saved() -> void:
 	var cfg := ConfigFile.new()
-	if cfg.load(SAVE_PATH) != OK:
+	if cfg.load(_UserPaths.resolve(SAVE_PATH)) != OK:
 		return
 	mode = String(cfg.get_value("match", "mode", mode))
 	if mode != MODE_EXHIBITION and mode != MODE_TOURNAMENT:

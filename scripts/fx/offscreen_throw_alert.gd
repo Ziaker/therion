@@ -9,6 +9,9 @@ extends Node
 ## PENDENTE de decisao do criador: tempo na tela, som, tamanho final, forma exata do selo.
 
 const CORNER_SHADER := preload("res://shaders/alert_badge_ui.gdshader")
+const GLOW_SHADER := preload("res://shaders/alert_edge_glow.gdshader")
+## Faixa em que a distancia mira x jogador muda a intensidade do brilho (provisorio): 0 m = maximo, >= 4 m = minimo.
+const AIM_RANGE_M := 4.0
 
 ## Valores provisorios para o criador julgar; nao sao decisao dele.
 ## Criador: "ate a bola sair" -> fica enquanto o inimigo prepara o arremesso; so ha um teto de seguranca.
@@ -30,6 +33,8 @@ var _enemy_ref: Node = null
 var _canvas: CanvasLayer = null
 var _corner: ColorRect = null
 var _corner_mat: ShaderMaterial = null
+var _glow: ColorRect = null
+var _glow_mat: ShaderMaterial = null
 
 
 func _ready() -> void:
@@ -37,6 +42,15 @@ func _ready() -> void:
 	_canvas = CanvasLayer.new()
 	_canvas.layer = 20
 	add_child(_canvas)
+	# lateral da tela ficando vermelha em parte (criador: "o lado da tela podia ficar vermelha em parte")
+	_glow_mat = ShaderMaterial.new()
+	_glow_mat.shader = GLOW_SHADER
+	_glow = ColorRect.new()
+	_glow.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_glow.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_glow.material = _glow_mat
+	_glow.visible = false
+	_canvas.add_child(_glow)
 	_corner_mat = ShaderMaterial.new()
 	_corner_mat.shader = CORNER_SHADER
 	_corner = ColorRect.new()
@@ -104,6 +118,8 @@ func _hide() -> void:
 	_out_t = -1.0
 	if _corner != null:
 		_corner.visible = false
+	if _glow != null:
+		_glow.visible = false
 
 
 ## Entrada elastica com overshoot, tremida de alerta, brilho passando, anel de pulso e saida rapida.
@@ -137,6 +153,15 @@ func _animate_corner(cam: Camera3D, t: float, scale: float, wig: float, rp: floa
 		vp.x - CORNER_SIZE - CORNER_MARGIN if right else CORNER_MARGIN,
 		bottom_y if bottom else top_y)
 	_corner.scale = Vector2.ONE * maxf(scale, 0.001)
+	_glow.visible = true
+	var human = _game.get("human")
+	var aim: Vector3 = _enemy_ref.get("_throw_target")
+	var off := Vector3(aim.x - human.global_position.x, 0.0, aim.z - human.global_position.z)
+	var prox := clampf(1.0 - off.length() / AIM_RANGE_M, 0.0, 1.0)
+	_glow_mat.set_shader_parameter("width", lerpf(0.06, 0.40, prox))
+	_glow_mat.set_shader_parameter("side", 1.0 if right else -1.0)
+	_glow_mat.set_shader_parameter("vert", 1.0 if bottom else -1.0)
+	_glow_mat.set_shader_parameter("intensity", clampf(scale, 0.0, 1.0) * (0.10 + 0.90 * pow(prox, 1.4)) * (0.70 + 0.25 * sin(t * (14.0 + prox * 36.0))))
 	_corner_mat.set_shader_parameter("wiggle", wig)
 	_corner_mat.set_shader_parameter("shine", fposmod(t * 1.6, 1.0))
 	_corner_mat.set_shader_parameter("flash", clampf(1.0 - t / 0.12, 0.0, 1.0))

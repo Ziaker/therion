@@ -22,12 +22,20 @@ const NAMES := {
 	15: "Aviso da bola vindo em voce",
 }
 
+## Escala dos efeitos da bola (aneis, poeira, marca no chao, sombra, fita...): +20% sobre o tamanho anterior.
+const FX_SCALE := 1.2
+
 static var on: Dictionary = {}
+
+## Fita helicoidal do disparo (30+ m/s): ligada/desligada nas opcoes (guardada em dodgeball_options.cfg).
+static var helix_on := true
 
 ## valores ajustaveis: chave -> [padrao, minimo, maximo, passo, rotulo]
 const NUM_DEFS := {
-	"ground_decel": [0.75, 0.0, 0.99, 0.01, "Atrito no chao (desaceleracao/s)"],
-	"friction": [1.0, 0.0, 3.0, 0.05, "Atrito do material"],
+	# +40% de atrito (pedido do criador, 2026-12-11): friction 1.0 -> 1.4; a taxa de amortecimento no chao
+	# (-ln(1-d) = 1,386/s) x1,4 = 1,94/s, ou seja d = 0,856 (somar 40% direto em 0,75 passaria de 1).
+	"ground_decel": [0.856, 0.0, 0.99, 0.01, "Atrito no chao (desaceleracao/s)"],
+	"friction": [1.4, 0.0, 3.0, 0.05, "Atrito do material"],
 	"bounce_base": [0.34, 0.0, 1.0, 0.01, "Quique maximo (item 11)"],
 	"gravity_scale": [0.5, 0.05, 2.0, 0.05, "Gravidade da bola (x)"],
 	"ghost_speed": [15.5, 8.0, 30.0, 0.5, "Afterimage a partir de (m/s) - item 3"],

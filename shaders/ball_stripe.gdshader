@@ -28,7 +28,10 @@ uniform vec3 smear_dir_world = vec3(1.0, 0.0, 0.0);
 uniform float smear_strength : hint_range(0.0, 3.5) = 0.0;
 uniform float smear_spike_sharpness : hint_range(0.5, 4.0) = 1.85;
 uniform float smear_taper : hint_range(0.0, 0.6) = 0.22;
-uniform float smear_stripe_intensity : hint_range(0.0, 1.0) = 0.85;
+// 0 = a cauda mantem o proprio material da bola (referencia Dynamic Smears: sem faixas coloridas na cauda).
+uniform float smear_stripe_intensity : hint_range(0.0, 1.0) = 0.0;
+// Numero de dentes do serrilhado da cauda (inteiro, para fechar a volta sem emenda).
+uniform float smear_teeth : hint_range(3.0, 14.0, 1.0) = 7.0;
 uniform vec3 smear_dark : source_color = vec3(0.02, 0.018, 0.016);
 uniform vec3 smear_light : source_color = vec3(1.0, 0.541, 0.239);
 uniform vec3 smear_accent_color : source_color = vec3(1.0, 0.541, 0.239);
@@ -94,6 +97,13 @@ float vnoise3(vec3 p) {
 	);
 }
 
+float hash11(float p) {
+	p = fract(p * 0.1031);
+	p *= p + 33.33;
+	p *= p + p;
+	return fract(p);
+}
+
 float get_step_time() {
 	return smear_anim_fps > 0.5 ? floor(TIME * smear_anim_fps) / smear_anim_fps : TIME;
 }
@@ -112,15 +122,23 @@ void vertex() {
 		float back_pos = clamp(dot(VERTEX, -dir) / ext, -1.0, 1.0);
 		float trail_mask = pow(smoothstep(-0.18, 0.95, back_pos), 1.3);
 
+		// Cauda serrilhada (referencia Dynamic Smears): a frente fica redonda e a traseira vira uma
+		// fileira de dentes de comprimentos diferentes, que sorteiam de novo em passos de quadro.
 		float t = get_step_time();
-		vec3 np = VERTEX * 7.5;
-		np -= dir * dot(np, dir) * 0.55;
-		np += dir * (t * 6.5);
-		float n_broad = vnoise3(np);
-		float n_sharp = pow(vnoise3(np * 2.1 + vec3(3.1, -2.7, 5.4)), smear_spike_sharpness);
-		float n_comb = clamp(n_broad * 0.5 + n_sharp * 0.8, 0.0, 1.35);
+		vec3 up_ref = abs(dir.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+		vec3 ax_u = normalize(cross(up_ref, dir));
+		vec3 ax_v = cross(dir, ax_u);
+		float turn = atan(dot(VERTEX, ax_v), dot(VERTEX, ax_u)) / 6.2831853 + 0.5; // 0..1
+		float u_t = turn * smear_teeth;
+		float cell = mod(floor(u_t), smear_teeth);
+		float seed = floor(t * 12.0);
+		float tri = 1.0 - abs(2.0 * fract(u_t) - 1.0);
+		float tooth = pow(tri, 1.45);
+		float tooth_len = 0.30 + 0.70 * hash11(cell * 7.13 + seed * 3.77);
+		float n_broad = vnoise3(VERTEX * 5.0 + vec3(t * 3.0));
+		float n_comb = clamp(tooth * tooth_len * 1.15 + n_broad * 0.18, 0.0, 1.3);
 
-		VERTEX -= dir * (trail_mask * smear_strength * (0.35 + 0.65 * n_comb) * ext * 2.2);
+		VERTEX -= dir * (trail_mask * smear_strength * (0.22 + 1.1 * n_comb) * ext * 1.9);
 
 		vec3 perp = VERTEX - dir * dot(VERTEX, dir);
 		VERTEX -= perp * (trail_mask * clamp(smear_strength, 0.0, 1.6) * smear_taper);
