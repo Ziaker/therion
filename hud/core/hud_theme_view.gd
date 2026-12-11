@@ -4,6 +4,8 @@ extends Control
 ## Base class for the three independent layouts. The controller owns all state
 ## and animation values; views are pure renderers and never talk to gameplay.
 
+## Estilo de exibicao da vida no card (0 = texto original; 1 = barra grande; 2 = so numero; 3 = barra + numero).
+static var hp_style := 3
 var profile: HudThemeProfile = null
 var state: Dictionary = {}
 var display_font: Font = null
@@ -177,6 +179,32 @@ func status_sub_text() -> String:
 	return "%s%d / %d HP" % [prefix, hp, hp_max]
 
 
+## Linha de atributos do personagem (STR/DEF/AGI/SAG efetivos) para o card.
+const STAT_COLORS := {"str": Color("#c8321e"), "def": Color("#1f5fbf"), "agi": Color("#1f8a3c"), "sag": Color("#8a2fb5")}
+
+
+## Desenha STR/DEF/AGI/SAG, cada atributo com a sua cor. Retorna sem desenhar se nao houver dados.
+func draw_status_stats(x: float, top: float, size: int, line_h: float) -> void:
+	var e := status_entry()
+	var a = e.get("attrs", {}) if not e.is_empty() else {}
+	if not (a is Dictionary) or a.is_empty():
+		return
+	var cx := x
+	for key in ["str", "def", "agi", "sag"]:
+		var seg := "%s %d" % [String(key).to_upper(), int(a.get(key, 0))]
+		HudPaint.text(self, mono_bold_font, seg, cx, top, size, line_h, STAT_COLORS[key],
+			HORIZONTAL_ALIGNMENT_LEFT, 0.3)
+		cx += HudPaint.text_width(mono_bold_font, seg, size, 0.3) + float(size) * 0.8
+
+
+func status_stats_text() -> String:
+	var e := status_entry()
+	var a = e.get("attrs", {}) if not e.is_empty() else {}
+	if not (a is Dictionary) or a.is_empty():
+		return ""
+	return "STR %d · DEF %d · AGI %d · SAG %d" % [int(a.get("str", 0)), int(a.get("def", 0)), int(a.get("agi", 0)), int(a.get("sag", 0))]
+
+
 func special_count() -> int:
 	var e := controlled()
 	if e.is_empty():
@@ -217,7 +245,7 @@ func draw_keys_box(fit: Dictionary, bottom: float, box_bg: Color, box_border: Co
 	var segments := [
 		["WASD", true], [" mover ", false], ["SHIFT", true], [" correr ", false],
 		["RMB", true], [" catch ", false], ["F", true], [" tapa ", false],
-		["TAB", true], [" trocar", false],
+		["TAB", true], [" alvo", false],
 	]
 	for segment in segments:
 		var value: String = segment[0]

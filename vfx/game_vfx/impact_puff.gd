@@ -6,6 +6,10 @@ var _power := 1.0
 var _pending_finished := 0
 var _dust: GPUParticles3D
 var _grains: GPUParticles3D
+var _dust_ppm: ParticleProcessMaterial
+var _grains_ppm: ParticleProcessMaterial
+var pooled := false
+var busy := false
 
 func configure(impact_speed: float) -> void:
 	_power = clampf(remap(impact_speed, 2.0, 24.0, 0.28, 1.35), 0.28, 1.35)
@@ -13,7 +17,29 @@ func configure(impact_speed: float) -> void:
 func _ready() -> void:
 	_build_dust()
 	_build_grains()
+	if not pooled:
+		_fire_emitters()
+
+func fire(pos: Vector3, impact_speed: float) -> void:
+	configure(impact_speed)
+	global_position = pos
+	if _dust == null:
+		return
+	_dust.amount_ratio = clampf(_power / 1.2, 0.25, 1.0)
+	_dust_ppm.initial_velocity_min = 1.8 * _power
+	_dust_ppm.initial_velocity_max = 4.0 * _power
+	_dust_ppm.scale_min = 0.32 * _power
+	_dust_ppm.scale_max = 0.68 * _power
+	_grains_ppm.initial_velocity_min = 2.6 * _power
+	_grains_ppm.initial_velocity_max = 5.2 * _power
+	visible = true
+	busy = true
+	_fire_emitters()
+
+func _fire_emitters() -> void:
 	_pending_finished = 2
+	_dust.emitting = true
+	_grains.emitting = true
 	_dust.restart()
 	_grains.restart()
 
@@ -65,6 +91,7 @@ func _build_dust() -> void:
 	ppm.angular_velocity_min = -90.0
 	ppm.angular_velocity_max = 90.0
 	ppm.color_ramp = _make_color_ramp([0.0, 0.10, 0.55, 1.0], [0.0, 0.72, 0.38, 0.0])
+	_dust_ppm = ppm
 	_dust.process_material = ppm
 	add_child(_dust)
 
@@ -110,13 +137,18 @@ func _build_grains() -> void:
 		Vector2(1.0, 0.0),
 	])
 	ppm.color_ramp = _make_color_ramp([0.0, 0.08, 0.65, 1.0], [0.0, 0.85, 0.55, 0.0])
+	_grains_ppm = ppm
 	_grains.process_material = ppm
 	add_child(_grains)
 
 func _on_emitter_finished() -> void:
 	_pending_finished -= 1
 	if _pending_finished <= 0:
-		queue_free()
+		if pooled:
+			busy = false
+			visible = false
+		else:
+			queue_free()
 
 func _make_scale_curve(pts: Array[Vector2]) -> CurveTexture:
 	var c := Curve.new()

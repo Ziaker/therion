@@ -2,6 +2,18 @@ extends Node3D
 
 const SupportTerritory = preload("res://scripts/support_territory.gd")
 const PlayerScript = preload("res://scripts/player.gd")
+const TeamBlackboardScript = preload("res://scripts/team_blackboard.gd")
+const MatchSettingsScript = preload("res://scripts/match/match_settings.gd")
+const MatchStatsScript = preload("res://scripts/match/match_stats.gd")
+const GameAudioScript = preload("res://scripts/audio/game_audio.gd")
+const SfxBankScript = preload("res://scripts/audio/sfx_bank.gd")
+const InputActionsScript = preload("res://scripts/input/input_actions.gd")
+const WorldBuilderScript = preload("res://scripts/arena/world_builder.gd")
+const ReplayRecorderScript = preload("res://scripts/match/replay_recorder.gd")
+const VfxBudgetScript = preload("res://scripts/fx/vfx_budget.gd")
+const ArenaThemesScript = preload("res://scripts/arena/arena_themes.gd")
+const BallPresetsScript = preload("res://scripts/match/ball_presets.gd")
+const AB_BASELINE_PATH := "res://tests/player_baseline_ab.gd"
 const BallScript = preload("res://scripts/ball.gd")
 const CameraEngine = preload("res://scripts/camera/camera_engine.gd")
 const CameraNoise = preload("res://scripts/camera/camera_noise.gd")
@@ -11,11 +23,16 @@ const FilterCatalog = preload("res://scripts/filters/filter_catalog.gd")
 const HudEventsScript = preload("res://hud/core/hud_event_bus.gd")
 const HudControllerScript = preload("res://hud/core/hud_controller.gd")
 const HudLabScene: PackedScene = preload("res://hud/lab/hud_lab.tscn")
+const AnimLabScript = preload("res://scripts/lab/anim_lab.gd")
 const ATMO_SCENE: PackedScene = preload("res://vfx/game_vfx/court_atmosphere.tscn")
 const GUARDIAN_SCENE: PackedScene = preload("res://assets/models/therion_arena_guardian.glb")
 const RockArena = preload("res://scripts/arena/rock_arena.gd")
+const CourtVisual = preload("res://scripts/arena/court_visual.gd")
 const DASH_SCENE: PackedScene = preload("res://vfx/game_vfx/dash_trail.tscn")
+const DASH_GROUND_SKIRT := preload("res://vfx/game_vfx/dash_ground_skirt.gd")
+const GameWarmup := preload("res://scripts/fx/game_warmup.gd")
 const IMPACT_PUFF_SCENE: PackedScene = preload("res://vfx/game_vfx/impact_puff.tscn")
+const HIT_BURST_SCENE: PackedScene = preload("res://vfx/hit_fx/hit_burst.tscn")
 const PowerClashDirectorScript = preload("res://scripts/fx/power_clash_director.gd")
 const SkyCounterFXScript = preload("res://scripts/fx/sky_counter_fx.gd")
 const StatsSystemScript = preload("res://scripts/stats/character_stats_system.gd")
@@ -39,6 +56,14 @@ const STATS_PROFILES := {
 	"interceptor": PROFILE_INTERCEPTOR,
 	"titan": PROFILE_TITAN,
 }
+## Roster jogavel desta build. Fichas de Badboon/Ronin ainda sao provisorias
+## (Equilibrado) porque o criador nao definiu as fichas deles.
+const PLAYER_CHARACTERS := {
+	"block": {"name": "Bloco", "model": "block", "profile": "balanced"},
+	"mummy": {"name": "Mummy", "model": "mummy", "profile": "duelist"},
+	"badboon": {"name": "Badboon", "model": "badboon", "profile": "balanced"},
+	"ronin": {"name": "Ronin", "model": "ronin", "profile": "balanced"},
+}
 
 enum MatchState { MENU, PLAYING, PAUSED, RESULT }
 
@@ -46,10 +71,14 @@ const COURT_HX := SupportTerritory.COURT_HX
 const COURT_HZ := SupportTerritory.COURT_HZ
 const OUTER_Z := SupportTerritory.OUTER_Z
 const OUTER_X := SupportTerritory.OUTER_X
-const FLOOR_HX := 22.0
-const FLOOR_HZ := 13.0
+const FLOOR_HX := SupportTerritory.FLOOR_HX
+const FLOOR_HZ := SupportTerritory.FLOOR_HZ
 const MATCH_TIME := 180.0
-const BALL_COUNT := 6
+## Duas bolas, as duas no meio (decisao do criador, 2026-12-10: "so duas no meio").
+const BALL_COUNT := 2
+const BALL_SPAWN_POINTS: Array[Vector3] = [
+	Vector3(2, 0, 0), Vector3(-2, 0, 0),
+]
 const SFX_POOL_SIZE := 3
 
 ## Propriedades fisicas da bola (ver scripts/ball.gd em _ready).
@@ -79,7 +108,18 @@ var _result_show_token := 0
 var distant_camera_events := true
 ## Cadeia conserva energia por padrao; o modo explosivo fica como alternativa.
 var knockback_energy_conservation := true
+## Hitstop de impacto configuravel: liga/desliga e duracao em ticks fisicos.
+var hitstop_enabled := true
+var hitstop_ticks := 4
 var _autoplay := false
+var _ab_mode := 0
+var _seed_value := 0
+var _ai_debug := false
+var _ai_debug_timer := 0.0
+var _ai_debug_label: Label = null
+var blackboards: Array = []
+var _bb_time := 0.0
+var _bb_last := 0.0
 var _lock_aim := false
 var _last_aim := Vector3.ZERO
 var _cam_shake := 0.0
@@ -104,6 +144,38 @@ var inner_team: Array = [[], []]
 var outer_team: Array = [[], []]
 var balls: Array = []
 var human: Node = null
+var human_character := "block"
+var settings = MatchSettingsScript.new()
+var match_stats = MatchStatsScript.new()
+var sudden_death := false
+## Controle (gamepad): mira pelo analogico direito, vibracao nos impactos.
+var rumble_enabled := true
+var _using_pad := false
+var _tip_timer := 0.0
+var _tip_index := 0
+var _tip_label: Label = null
+## Contagem regressiva 3-2-1 e auto-pausa: so no jogo real (nunca em testes/harness).
+var countdown_enabled := false
+var auto_pause := false
+var _countdown_left := 0.0
+var _last_tick_sec := -1
+var _menu_panel: Control = null
+var _result_panel: Control = null
+var _pause_panel: Control = null
+var _menu_orbit_t := 0.0
+## Assistencia de mira para o jogador humano (puxa levemente para o rival proximo).
+var aim_assist := true
+var audio: Node = null
+var _heartbeat_timer := 0.0
+var _sd_hp := [0.0, 0.0]
+var _mode_buttons: Array = []
+var _diff_buttons: Array = []
+var _time_buttons: Array = []
+var _mode_info: Label = null
+var result_stats: Label = null
+var result_again: Button = null
+var _character_buttons: Dictionary = {}
+var _character_stats: Label = null
 var power_clash_director: Node = null
 var _human_dash: Node3D = null
 ## Character Stats V1: uma fachada por partida, um runtime por personagem.
@@ -115,11 +187,28 @@ var inner_spawns: Array = []
 var outer_spawns: Array = []
 
 var camera: Camera3D
+var offscreen_alert: Node = null
 var camera_engine = null
 var options_menu = null
 var filter_fx = null
 var reticle: Node3D
 var aim_point := Vector3.ZERO
+## Mira automatica: alvo atual (escolhido por pontuacao; TAB alterna e trava).
+var auto_target: Node = null
+var _target_locked := false
+var _target_retarget_t := 0.0
+var _target_marker: Node3D = null
+var _target_marker_label: Label3D = null
+var _target_marker_mat: StandardMaterial3D = null
+## Camera controlada pelo mouse (suavizada): yaw/pitch em torno do jogador.
+var _cam_yaw := 0.0
+var _cam_yaw_goal := 0.0
+var _cam_pitch := 0.0
+var _cam_pitch_goal := 0.0
+const CAM_YAW_LIMIT := 1.1
+const CAM_PITCH_MIN := -0.5
+const CAM_PITCH_MAX := 0.3
+const MOUSE_CAM_SENS := 0.0022
 var _camera_lab_root: Control = null
 var _camera_lab_bg: ColorRect = null
 var _camera_lab_label: Label = null
@@ -138,6 +227,7 @@ var legacy_hud_root: Control
 var hud_events: Node
 var hud_controller: Control
 var hud_lab: Node
+var anim_lab: Node
 var stats_status_label: Label
 var name_labels: Array = [[], []]
 var hp_bars: Array = [[], []]
@@ -156,12 +246,39 @@ var result_title: Label
 var result_sub: Label
 var menu_play_button: Button
 
-var _audio_pools: Dictionary = {}
-var _audio_idx: Dictionary = {}
+var _sfx_bank: Node = null
+var replay_recorder := ReplayRecorderScript.new()
+var vfx_budget := VfxBudgetScript.new()
 var _atmo: Node = null
 
 func _ready() -> void:
-	randomize()
+	var seeded := false
+	for arg in OS.get_cmdline_user_args():
+		if arg.begins_with("--seed="):
+			_seed_value = int(arg.substr(7))
+			seed(_seed_value)
+			seeded = true
+		elif arg == "--ab":
+			_ab_mode = 1
+		elif arg == "--ab-reverse":
+			_ab_mode = 2
+		elif arg == "--ai-debug":
+			_ai_debug = true
+	if not seeded:
+		randomize()
+	# Testes/harness (argumentos de usuario) nao herdam o progresso salvo.
+	settings.persist = OS.get_cmdline_user_args().is_empty() and DisplayServer.get_name() != "headless"
+	InputActionsScript.ensure_registered(settings.persist)
+	if settings.persist:
+		settings.load_saved()
+		countdown_enabled = true
+		auto_pause = true
+		if PLAYER_CHARACTERS.has(settings.character):
+			human_character = settings.character
+	for a_arg in OS.get_cmdline_user_args():
+		if String(a_arg).begins_with("--arena="):
+			settings.arena_index = clampi(int(String(a_arg).substr(8)), 0, ArenaThemesScript.THEMES.size() - 1)
+	ArenaThemesScript.current_index = settings.arena_index
 	process_mode = Node.PROCESS_MODE_ALWAYS
 	RenderingServer.set_default_clear_color(Color("#0a1014"))
 	get_window().title = "Dodgeball 3v3 — protótipo Battle Dodgeball"
@@ -186,13 +303,26 @@ func _ready() -> void:
 	_build_ui()
 	_build_camera_lab()
 	_build_audio()
+	audio = GameAudioScript.new()
+	audio.name = "GameAudio"
+	add_child(audio)
+	audio.setup(self)
+	audio.set_music_style(String(ArenaThemesScript.theme().id))
 	_build_filter_fx()
+	offscreen_alert = preload("res://scripts/fx/offscreen_throw_alert.gd").new()
+	offscreen_alert.name = "OffscreenThrowAlert"
+	add_child(offscreen_alert)
+	_setup_ai_debug()
 	_build_options_menu()
+	_prewarm_hit_fx()
+	_prewarm_skirt_pool()
 	show_menu()
 	_snap_camera()
 	_handle_cmdline.call_deferred()
 
 func _process(delta: float) -> void:
+	vfx_budget.update_fps(Engine.get_frames_per_second())
+	_update_ai_debug(delta)
 	if _sky_shot_active and Time.get_ticks_msec() > _sky_shot_deadline:
 		release_sky_shot_boost()
 	var sky_cam := false
@@ -204,23 +334,34 @@ func _process(delta: float) -> void:
 				break
 	if not sky_cam:
 		_update_camera(delta)
+	if match_state == MatchState.MENU:
+		_menu_orbit(delta)
+		_update_tip(delta)
 	if match_state == MatchState.PLAYING:
-		if _hitstop_ticks <= 0:
+		replay_recorder.step(delta, players, balls)
+		if _countdown_left > 0.0:
+			_update_countdown(delta)
+		elif _hitstop_ticks <= 0:
 			time_left -= delta
-			if time_left <= 0.0:
+			_update_time_ticks()
+			if sudden_death:
+				_check_sudden_death()
+			if time_left <= 0.0 and match_state == MatchState.PLAYING:
 				time_left = 0.0
 				_end_by_time()
 		_update_time_label()
 		_update_ball_hint()
+		_update_heartbeat(delta)
 		var sky = human.get("sky_counter") if human != null and is_instance_valid(human) else null
 		if sky != null and bool(sky.call("is_air_lock")):
 			if not _lock_aim:
-				var sp := _mouse_height_point(1.05)
+				var sp := _auto_aim_point(delta)
+				sp.y = 1.05
 				sky.call("set_aim_point", sp)
 			if reticle:
 				reticle.visible = false
 		elif human and human.is_human and human.alive and not _lock_aim:
-			var p := _mouse_court_point()
+			var p := _auto_aim_point(delta)
 			aim_point = p
 			if reticle:
 				reticle.visible = true
@@ -237,6 +378,8 @@ func _process(delta: float) -> void:
 			reticle.visible = false
 
 	_update_stats_status_label()
+	_update_pad_camera(delta)
+	_update_target_marker(delta)
 	if _announce_timer > 0.0:
 		_announce_timer -= delta
 		if announce_label:
@@ -247,9 +390,15 @@ func _process(delta: float) -> void:
 # Hitstop em ticks de física (60 Hz por padrão): 12 ticks = 0,2 s.
 # Congela jogadores e bolas diretamente, sem pausar a árvore:
 # câmera, HUD, timers e menu de pausa continuam funcionando.
-func _start_hitstop(ticks: int) -> void:
+func _start_hitstop(ticks: int, extra: int = 0) -> void:
 	if match_state != MatchState.PLAYING:
 		return
+	# A duracao efetiva vem da opcao de gameplay; o argumento fica por
+	# compatibilidade com os chamadores antigos e com testes.
+	if not hitstop_enabled or hitstop_ticks <= 0:
+		return
+	# extra: impactos fortes/KO congelam um pouco mais; toques leves um pouco menos.
+	ticks = clampi(hitstop_ticks + extra, 1, 60)
 	if _hitstop_ticks <= 0:
 		_hitstop_nodes.clear()
 		for p in players:
@@ -278,6 +427,11 @@ func _end_hitstop() -> void:
 	_hitstop_nodes.clear()
 
 func _physics_process(delta: float) -> void:
+	_bb_time += delta
+	if blackboards.size() == 2 and _bb_time - _bb_last >= 0.05:
+		_bb_last = _bb_time
+		for bb in blackboards:
+			bb.refresh(_bb_time)
 	# Relogio autoritativo do Character Stats: roda antes do retorno de hitstop.
 	character_stats.advance_physics(_match_id, Engine.get_physics_frames(), delta,
 		match_state == MatchState.PLAYING, _hitstop_ticks > 0)
@@ -290,6 +444,61 @@ func _physics_process(delta: float) -> void:
 	if _hitstop_ticks <= 0:
 		_end_hitstop()
 
+## Botoes do gamepad (A arremessa, X catch/finta, B esquiva, Y passa, LB tapa, RB especial,
+## START pausa, BACK troca de interno).
+func _handle_pad_button(e: InputEventJoypadButton) -> void:
+	if match_state == MatchState.PAUSED and e.pressed and e.button_index == JOY_BUTTON_START:
+		_set_paused(false)
+		get_viewport().set_input_as_handled()
+		return
+	if match_state != MatchState.PLAYING:
+		return
+	if e.button_index == JOY_BUTTON_START and e.pressed:
+		_set_paused(true)
+		get_viewport().set_input_as_handled()
+		return
+	if human == null or not is_instance_valid(human) or not human.is_human:
+		return
+	if e.button_index == JOY_BUTTON_A:
+		_using_pad = true
+		if e.pressed:
+			var sky = human.get("sky_counter")
+			if sky != null and bool(sky.call("is_air_lock")):
+				human.request_sky_strike()
+			else:
+				human.request_throw()
+		elif human.has_method("release_throw_input"):
+			human.release_throw_input()
+		get_viewport().set_input_as_handled()
+		return
+	if not e.pressed:
+		return
+	match e.button_index:
+		JOY_BUTTON_X:
+			if human.has_ball and int(human.get("_throw_phase")) == 1 and human.has_method("request_feint"):
+				human.request_feint()
+			else:
+				human.request_catch()
+		JOY_BUTTON_B:
+			if human.request_dodge(human.get_move_intent()):
+				_announce("ESQUIVA!", 0.35)
+		JOY_BUTTON_Y:
+			human.request_pass()
+		JOY_BUTTON_LEFT_SHOULDER:
+			if human.request_parry():
+				_announce("TAPA PRONTO", 0.35)
+		JOY_BUTTON_RIGHT_SHOULDER:
+			human.request_special()
+		JOY_BUTTON_BACK:
+			if not _autoplay:
+				_switch_controlled()
+		JOY_BUTTON_RIGHT_STICK:
+			_cycle_target()
+		_:
+			return
+	get_viewport().set_input_as_handled()
+
+
 func _unhandled_input(event: InputEvent) -> void:
 	if options_menu != null and options_menu.is_open():
 		if event is InputEventKey:
@@ -301,6 +510,19 @@ func _unhandled_input(event: InputEvent) -> void:
 					options_menu.close()
 				get_viewport().set_input_as_handled()
 		return
+	if event is InputEventMouseMotion:
+		_using_pad = false
+		if match_state == MatchState.PLAYING:
+			var mm := event as InputEventMouseMotion
+			_cam_yaw_goal = clampf(_cam_yaw_goal - mm.relative.x * MOUSE_CAM_SENS, -CAM_YAW_LIMIT, CAM_YAW_LIMIT)
+			_cam_pitch_goal = clampf(_cam_pitch_goal - mm.relative.y * MOUSE_CAM_SENS, CAM_PITCH_MIN, CAM_PITCH_MAX)
+	elif event is InputEventJoypadMotion:
+		var jm := event as InputEventJoypadMotion
+		if (jm.axis == JOY_AXIS_RIGHT_X or jm.axis == JOY_AXIS_RIGHT_Y) and absf(jm.axis_value) > 0.4:
+			_using_pad = true
+	elif event is InputEventJoypadButton:
+		_handle_pad_button(event as InputEventJoypadButton)
+		return
 	if event is InputEventMouseButton:
 		var mb := event as InputEventMouseButton
 		if mb.pressed:
@@ -311,6 +533,10 @@ func _unhandled_input(event: InputEvent) -> void:
 					get_viewport().set_input_as_handled()
 					return
 				human.request_throw()
+				get_viewport().set_input_as_handled()
+			elif mb.button_index == MOUSE_BUTTON_MIDDLE and match_state == MatchState.PLAYING:
+				_cam_yaw_goal = 0.0
+				_cam_pitch_goal = 0.0
 				get_viewport().set_input_as_handled()
 			elif mb.button_index == MOUSE_BUTTON_RIGHT and match_state == MatchState.PLAYING and human and human.is_human:
 				if human.has_ball and int(human.get("_throw_phase")) == 1 and human.has_method("request_feint"):
@@ -390,7 +616,7 @@ func _unhandled_input(event: InputEvent) -> void:
 			_adjust_camera("roll_gain", -0.05 if k.shift_pressed else 0.05)
 			get_viewport().set_input_as_handled()
 			return
-		if k.keycode == KEY_ESCAPE:
+		if event.is_action_pressed(&"pause_game"):
 			if match_state == MatchState.PLAYING:
 				_set_paused(true)
 				get_viewport().set_input_as_handled()
@@ -400,25 +626,32 @@ func _unhandled_input(event: InputEvent) -> void:
 		elif k.keycode == KEY_F6:
 			_toggle_hud_lab()
 			get_viewport().set_input_as_handled()
-		elif k.keycode == KEY_TAB and match_state == MatchState.PLAYING:
+		elif k.keycode == KEY_F7:
+			toggle_anim_lab()
+			get_viewport().set_input_as_handled()
+		elif event.is_action_pressed(&"cycle_target") and match_state == MatchState.PLAYING:
+			if not _autoplay:
+				_cycle_target()
+			get_viewport().set_input_as_handled()
+		elif event.is_action_pressed(&"switch_char") and match_state == MatchState.PLAYING:
 			if not _autoplay:
 				_switch_controlled()
 			get_viewport().set_input_as_handled()
-		elif k.keycode == KEY_Q and match_state == MatchState.PLAYING and human and human.is_human:
+		elif event.is_action_pressed(&"pass_ball") and match_state == MatchState.PLAYING and human and human.is_human:
 			human.request_pass()
 			get_viewport().set_input_as_handled()
-		elif k.keycode == KEY_E and match_state == MatchState.PLAYING and human and human.is_human:
+		elif event.is_action_pressed(&"special") and match_state == MatchState.PLAYING and human and human.is_human:
 			human.request_special()
 			get_viewport().set_input_as_handled()
-		elif k.keycode == KEY_SPACE and match_state == MatchState.PLAYING and human and human.is_human:
+		elif event.is_action_pressed(&"jump") and match_state == MatchState.PLAYING and human and human.is_human:
 			if human.has_method("request_sky_jump") and human.request_sky_jump():
 				get_viewport().set_input_as_handled()
 				return
-		elif k.keycode == KEY_F and match_state == MatchState.PLAYING and human and human.is_human:
+		elif event.is_action_pressed(&"parry_ball") and match_state == MatchState.PLAYING and human and human.is_human:
 			if human.request_parry():
 				_announce("TAPA PRONTO", 0.35)
 			get_viewport().set_input_as_handled()
-		elif k.keycode == KEY_C and match_state == MatchState.PLAYING and human and human.is_human:
+		elif event.is_action_pressed(&"dodge") and match_state == MatchState.PLAYING and human and human.is_human:
 			var d_dir: Vector3 = human.get_move_intent()
 			if human.request_dodge(d_dir):
 				_announce("ESQUIVA!", 0.35)
@@ -433,8 +666,38 @@ func _unhandled_input(event: InputEvent) -> void:
 			_capture("user")
 			get_viewport().set_input_as_handled()
 
+## Mira pelo analogico direito: ponto a ~10 m do humano na direcao do stick (relativa a camera).
+func _pad_aim_point() -> Vector3:
+	if human == null or not is_instance_valid(human):
+		return _last_aim
+	var stick := Vector2(Input.get_joy_axis(0, JOY_AXIS_RIGHT_X), Input.get_joy_axis(0, JOY_AXIS_RIGHT_Y))
+	if stick.length() < 0.3:
+		return _last_aim
+	var basis := get_camera_movement_basis()
+	var right := basis.x
+	right.y = 0.0
+	right = right.normalized()
+	var forward := -basis.z
+	forward.y = 0.0
+	forward = forward.normalized()
+	var dir := (right * stick.x + forward * (-stick.y)).normalized()
+	var p: Vector3 = human.global_position + dir * 10.0
+	p.x = clampf(p.x, -COURT_HX + 0.8, COURT_HX - 0.8)
+	p.z = clampf(p.z, -COURT_HZ + 0.8, COURT_HZ - 0.8)
+	p.y = 0.0
+	_last_aim = p
+	return p
+
+
+## Vibracao do controle proporcional ao dano (so se houver gamepad e a opcao estiver ligada).
+func _rumble(strength: float, duration: float) -> void:
+	if not rumble_enabled or Input.get_connected_joypads().is_empty():
+		return
+	Input.start_joy_vibration(0, clampf(strength * 0.6, 0.0, 1.0), clampf(strength, 0.0, 1.0), duration)
+
+
 func is_playing() -> bool:
-	return match_state == MatchState.PLAYING
+	return match_state == MatchState.PLAYING and _countdown_left <= 0.0
 
 func is_clash_clock_running() -> bool:
 	return match_state == MatchState.PLAYING and _hitstop_ticks <= 0
@@ -540,7 +803,7 @@ func add_camera_shake(amount: float) -> void:
 
 func get_camera_movement_basis() -> Basis:
 	if camera_engine != null and camera_engine.is_enabled():
-		return camera_engine.get_movement_basis()
+		return Basis(Vector3.UP, _cam_yaw) * camera_engine.get_movement_basis()
 	if camera != null and is_instance_valid(camera):
 		return camera.global_basis
 	return Basis.IDENTITY
@@ -586,155 +849,40 @@ func on_player_ball_changed(player: Node) -> void:
 func _flat(color: Color) -> StandardMaterial3D:
 	return MeshUtils.mat(color, {"unshaded": true})
 
-func _box_mesh(size: Vector3, pos: Vector3, color: Color, parent: Node = null, shadows: bool = false) -> MeshInstance3D:
-	var m := MeshInstance3D.new()
-	var box := BoxMesh.new()
-	box.size = size
-	m.mesh = box
-	m.material_override = _flat(color)
-	m.position = pos
-	if not shadows:
-		m.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	if parent:
-		parent.add_child(m)
-	else:
-		add_child(m)
-	return m
-
-func _surface(size: Vector3, pos: Vector3, color: Color, parent: Node, roughness: float = 0.78) -> MeshInstance3D:
-	var mesh := _box_mesh(size, pos, color, parent, true)
-	var mat := StandardMaterial3D.new()
-	mat.albedo_color = color
-	mat.roughness = roughness
-	mesh.material_override = mat
-	return mesh
-
 
 func _build_world() -> void:
-	var world := Node3D.new()
-	world.name = "CourtArena"
-	add_child(world)
-	var env_node := WorldEnvironment.new()
-	var env := Environment.new()
-	env.background_mode = Environment.BG_COLOR
-	env.background_color = Color("#0a1014")
-	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
-	env.ambient_light_color = Color("#becbd4")
-	env.ambient_light_energy = 0.65
-	env_node.environment = env
-	world.add_child(env_node)
-	var key := DirectionalLight3D.new()
-	key.rotation_degrees = Vector3(-58.0, -35.0, 0.0)
-	key.light_color = Color("#fff1db")
-	key.light_energy = 1.05
-	key.shadow_enabled = true
-	world.add_child(key)
-
-	# piso grande
-	var floor_body := StaticBody3D.new()
-	floor_body.collision_layer = 1
-	floor_body.collision_mask = 0
-	var col := CollisionShape3D.new()
-	var fshape := BoxShape3D.new()
-	fshape.size = Vector3(FLOOR_HX * 2.0, 0.4, FLOOR_HZ * 2.0)
-	col.shape = fshape
-	col.position.y = -0.2
-	floor_body.add_child(col)
-	world.add_child(floor_body)
-
-	_surface(Vector3(FLOOR_HX * 2.0, 0.4, FLOOR_HZ * 2.0), Vector3(0, -0.2, 0), Color("#17222a"), world)
-	# Court floor, both side corridors and both back corridors, with team ownership.
-	_surface(Vector3(COURT_HX, 0.02, COURT_HZ * 2.0), Vector3(COURT_HX * 0.5, 0.001, 0), Color("#2b5050"), world)
-	_surface(Vector3(COURT_HX, 0.02, COURT_HZ * 2.0), Vector3(-COURT_HX * 0.5, 0.001, 0), Color("#3d3531"), world)
-	var lane_depth := OUTER_Z + 0.7 - COURT_HZ + 0.35
-	var rear_depth := OUTER_X + 0.7 - COURT_HX + 0.35
-	for team in range(2):
-		var side := SupportTerritory.side(team)
-		var color := Color("#30534f") if team == 0 else Color("#68463a")
-		var accent := TEAL_LIGHT if team == 0 else TERRA_LIGHT
-		for z_sign in [-1.0, 1.0]:
-			_surface(Vector3(COURT_HX, 0.02, lane_depth), Vector3(side * COURT_HX * 0.5, 0.001, z_sign * (COURT_HZ + lane_depth * 0.5)), color, world)
-			_box_mesh(Vector3(COURT_HX, 0.012, 0.09), Vector3(side * COURT_HX * 0.5, 0.025, z_sign * (COURT_HZ + lane_depth)), accent, world)
-		_surface(Vector3(rear_depth, 0.02, (COURT_HZ + lane_depth) * 2.0), Vector3(side * (COURT_HX + rear_depth * 0.5), 0.001, 0), color, world)
-		_box_mesh(Vector3(0.09, 0.012, (COURT_HZ + lane_depth) * 2.0), Vector3(side * (COURT_HX + rear_depth), 0.025, 0), accent, world)
-		# Three clearly visible, matching formation marks, flush with the floor.
-		for index in range(3):
-			var mark := SupportTerritory.spawn(team, index)
-			for offset in [-0.55, 0.55]:
-				_box_mesh(Vector3(1.1, 0.012, 0.07), Vector3(mark.x, 0.025, mark.z + offset), accent, world)
-				_box_mesh(Vector3(0.07, 0.012, 1.1), Vector3(mark.x + offset, 0.025, mark.z), accent, world)
-
-	# linhas
-	var line_color := Color("#e9edd8")
-	_box_mesh(Vector3(COURT_HX * 2.0, 0.015, 0.08), Vector3(0, 0.025, COURT_HZ), line_color, world)
-	_box_mesh(Vector3(COURT_HX * 2.0, 0.015, 0.08), Vector3(0, 0.025, -COURT_HZ), line_color, world)
-	_box_mesh(Vector3(0.08, 0.015, COURT_HZ * 2.0), Vector3(COURT_HX, 0.025, 0), line_color, world)
-	_box_mesh(Vector3(0.08, 0.015, COURT_HZ * 2.0), Vector3(-COURT_HX, 0.025, 0), line_color, world)
-	_box_mesh(Vector3(0.08, 0.015, COURT_HZ * 2.0), Vector3(0, 0.025, 0), line_color, world)
-	# quadrado central
-	for zz in [-2.4, 2.4]:
-		_box_mesh(Vector3(4.8, 0.015, 0.07), Vector3(0, 0.025, zz), line_color, world)
-	for xx in [-2.4, 2.4]:
-		_box_mesh(Vector3(0.07, 0.015, 4.8), Vector3(xx, 0.025, 0), line_color, world)
-
-	# Colisao invisivel das muralhas. A parede visivel e feita de rochas 3D em
-	# RockArena; a face da colisao continua exatamente onde era (bolas quicam
-	# antes de entrar nas pedras).
-	var wall_defs := [
-		[Vector3(FLOOR_HX * 2.0, 2.4, 0.5), Vector3(0, 0.7, FLOOR_HZ)],
-		[Vector3(FLOOR_HX * 2.0, 2.4, 0.5), Vector3(0, 0.7, -FLOOR_HZ)],
-		[Vector3(0.5, 2.4, FLOOR_HZ * 2.0), Vector3(FLOOR_HX, 0.7, 0)],
-		[Vector3(0.5, 2.4, FLOOR_HZ * 2.0), Vector3(-FLOOR_HX, 0.7, 0)],
-	]
-	for wd in wall_defs:
-		var wsize: Vector3 = wd[0]
-		var wpos: Vector3 = wd[1]
-		wpos.y = wsize.y * 0.5
-		var wb := StaticBody3D.new()
-		wb.collision_layer = 1
-		wb.collision_mask = 0
-		var wc := CollisionShape3D.new()
-		var ws := BoxShape3D.new()
-		ws.size = wsize
-		wc.shape = ws
-		wc.position = wpos
-		wb.add_child(wc)
-		world.add_child(wb)
-
-	_build_arena_guardians(world)
-	RockArena.build(world)
+	WorldBuilderScript.build(self, {
+		"floor_hx": FLOOR_HX,
+		"floor_hz": FLOOR_HZ,
+		"court_hx": COURT_HX,
+		"court_hz": COURT_HZ,
+		"outer_x": OUTER_X,
+		"outer_z": OUTER_Z,
+		"teal_light": TEAL_LIGHT,
+		"terra_light": TERRA_LIGHT,
+	}, GUARDIAN_SCENE)
 
 
 ## Sentinel statues behind both end walls. Decorative only: they sit outside
 ## the playable floor and carry no collision.
-func _build_arena_guardians(world: Node3D) -> void:
-	var guardians := Node3D.new()
-	guardians.name = "ArenaGuardians"
-	world.add_child(guardians)
-	for team in range(2):
-		# Inner teams own +X (team 0) and -X (team 1); the support territory
-		# uses the opposite side, so the statues follow the court halves here.
-		var side := 1.0 if team == 0 else -1.0
-		var stone := Color("#63b8aa") if team == 0 else Color("#d4947c")
-		var center_x := side * (FLOOR_HX + 2.3)
-		# Plinth: the wall hides the base, so only the upper body reads in-game.
-		_surface(Vector3(4.4, 1.1, 3.0), Vector3(center_x, 0.55, 0.0), Color("#2f3a3e"), guardians, 0.94)
-		var statue: Node3D = GUARDIAN_SCENE.instantiate()
-		statue.name = "Guardian_%d" % team
-		statue.position = Vector3(center_x, 1.1, 0.0)
-		statue.rotation.y = PI if team == 0 else 0.0
-		statue.scale = Vector3.ONE * 5.5
-		var stone_mat := StandardMaterial3D.new()
-		stone_mat.albedo_color = stone
-		stone_mat.roughness = 0.92
-		stone_mat.metallic = 0.0
-		# A small emissive lift keeps the sentinel readable against the dark
-		# backdrop and through the print/CRT filters without becoming a lamp.
-		stone_mat.emission_enabled = true
-		stone_mat.emission = stone * 0.34
-		for mesh in statue.find_children("*", "MeshInstance3D", true, false):
-			(mesh as MeshInstance3D).material_override = stone_mat
-		guardians.add_child(statue)
+## Troca o mapa (tema) so no menu: reconstroi o cenario; colisao e regras sao identicas.
+func set_arena(index: int) -> void:
+	if match_state != MatchState.MENU:
+		return
+	index = clampi(index, 0, ArenaThemesScript.THEMES.size() - 1)
+	if index == ArenaThemesScript.current_index and has_node("CourtArena"):
+		return
+	ArenaThemesScript.current_index = index
+	settings.arena_index = index
+	if audio != null:
+		audio.set_music_style(String(ArenaThemesScript.theme().id))
+	var old := get_node_or_null("CourtArena")
+	if old != null:
+		old.name = "CourtArena_old"
+		old.queue_free()
+	_build_world()
+	if _atmo != null and is_instance_valid(_atmo):
+		move_child(_atmo, get_child_count() - 1)
 
 func _build_camera() -> void:
 	camera = Camera3D.new()
@@ -743,6 +891,8 @@ func _build_camera() -> void:
 	camera.near = 0.05
 	camera.far = 160.0
 	camera.position = Vector3(12, 3, 1)
+	# Camera movida em _process: sem interpolacao de fisica (evita atraso/tremida).
+	camera.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
 	add_child(camera)
 	camera.current = true
 	camera_engine = CameraEngine.new()
@@ -766,16 +916,117 @@ func _build_reticle() -> void:
 		if i == 2: m.position = Vector3(0.32, 0, 0)
 		if i == 3: m.position = Vector3(-0.32, 0, 0)
 		reticle.add_child(m)
+	reticle.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
 	add_child(reticle)
 	reticle.visible = false
+	_build_target_marker()
 
 # ============================================================
 # elenco
 # ============================================================
+## Script do jogador: no modo --ab o time rival usa o baseline antigo da IA.
+func _new_player_script(team: int) -> GDScript:
+	if (_ab_mode == 1 and team == 1) or (_ab_mode == 2 and team == 0):
+		var base = load(AB_BASELINE_PATH)
+		if base != null:
+			return base
+	return PlayerScript
+
+
+func _setup_ai_debug() -> void:
+	if not _ai_debug:
+		return
+	var layer := CanvasLayer.new()
+	layer.layer = 60
+	add_child(layer)
+	_ai_debug_label = Label.new()
+	_ai_debug_label.position = Vector2(14, 12)
+	_ai_debug_label.add_theme_font_size_override("font_size", 14)
+	_ai_debug_label.add_theme_color_override("font_color", Color("#e8eef2"))
+	_ai_debug_label.add_theme_color_override("font_outline_color", Color("#0a1014"))
+	_ai_debug_label.add_theme_constant_override("outline_size", 4)
+	layer.add_child(_ai_debug_label)
+
+
+func _update_ai_debug(delta: float) -> void:
+	if not _ai_debug or _ai_debug_label == null:
+		return
+	_ai_debug_timer -= delta
+	if _ai_debug_timer > 0.0:
+		return
+	_ai_debug_timer = 0.15
+	var lines: Array[String] = []
+	for p in players:
+		if p == null or not is_instance_valid(p) or not bool(p.alive):
+			continue
+		var state := "base"
+		if bool(p.get("has_ball")):
+			state = "BALL"
+		elif p.get("_pass_incoming_until") != null:
+			var at = p.get("_ai_time")
+			var now := float(at) if at != null else 0.0
+			if float(p._pass_incoming_until) > now:
+				state = "RECV"
+		elif p.get("_ai_range_state") != null:
+			state = String(p._ai_range_state)
+		var target = p.get("_ai_target")
+		var tname := "-"
+		if target != null and is_instance_valid(target):
+			tname = String(target.name)
+		lines.append("T%d %s%d  %-4s  >%s" % [int(p.team), "I" if int(p.role) == 0 else "O", int(p.index), state, tname])
+	var focus0 := "-"
+	var focus1 := "-"
+	if blackboards.size() == 2:
+		if blackboards[0].focus_enemy != null and is_instance_valid(blackboards[0].focus_enemy):
+			focus0 = String(blackboards[0].focus_enemy.name)
+		if blackboards[1].focus_enemy != null and is_instance_valid(blackboards[1].focus_enemy):
+			focus1 = String(blackboards[1].focus_enemy.name)
+	_ai_debug_label.text = "AI DEBUG  seed=%d  focus T0=%s T1=%s\n%s" % [_seed_value, focus0, focus1, "\n".join(lines)]
+
+
+## Escolhe um ponto de spawn livre para uma bola que esta renascendo.
+## Evita materializar a bola dentro de um jogador ou de outra bola parada.
+func find_free_ball_spawn(preferred: Vector3) -> Vector3:
+	var candidates: Array[Vector3] = [preferred]
+	for s in BALL_SPAWN_POINTS:
+		if s != preferred:
+			candidates.append(s)
+	var best := preferred
+	var best_clearance := -1.0
+	for c in candidates:
+		var clearance := 99.0
+		for p in players:
+			if p == null or not is_instance_valid(p) or not bool(p.get("alive")):
+				continue
+			var flat := Vector2(c.x - p.global_position.x, c.z - p.global_position.z).length()
+			clearance = minf(clearance, flat)
+		for b in balls:
+			if b == null or not is_instance_valid(b):
+				continue
+			if int(b.get("state")) != 0:
+				continue
+			if b.global_position.distance_to(c) < 0.8:
+				clearance = 0.0
+		if clearance >= 1.15:
+			return c
+		if clearance > best_clearance:
+			best_clearance = clearance
+			best = c
+	return best
+
+
+func get_ball_holder(team_id: int) -> Node:
+	for group in [inner_team[team_id], outer_team[team_id]]:
+		for p in group:
+			if is_instance_valid(p) and bool(p.alive) and bool(p.has_ball):
+				return p
+	return null
+
+
 func _build_players() -> void:
 	inner_spawns = [
-		[Vector3(8, 0.03, 0), Vector3(14, 0.03, -5), Vector3(14, 0.03, 5)],
-		[Vector3(-8, 0.03, 0), Vector3(-14, 0.03, 5), Vector3(-14, 0.03, -5)]
+		[Vector3(8, 0.03, 0), Vector3(14, 0.03, -6.5), Vector3(14, 0.03, 6.5)],
+		[Vector3(-8, 0.03, 0), Vector3(-14, 0.03, 6.5), Vector3(-14, 0.03, -6.5)]
 	]
 	outer_spawns = [[], []]
 	for team in range(2):
@@ -783,7 +1034,7 @@ func _build_players() -> void:
 			outer_spawns[team].append(SupportTerritory.spawn(team, index))
 	for team in range(2):
 		for i in range(3):
-			var p = PlayerScript.new()
+			var p = _new_player_script(team).new()
 			p.name = "Inner_%d_%d" % [team, i]
 			add_child(p)
 			p.configure(self, team, 0, i, inner_spawns[team][i], team == 0 and i == 0)
@@ -791,12 +1042,15 @@ func _build_players() -> void:
 			players.append(p)
 	for team in range(2):
 		for i in range(3):
-			var p = PlayerScript.new()
+			var p = _new_player_script(team).new()
 			p.name = "Outer_%d_%d" % [team, i]
 			add_child(p)
 			p.configure(self, team, 1, i, outer_spawns[team][i], false)
 			outer_team[team].append(p)
 			players.append(p)
+	blackboards = [TeamBlackboardScript.new(), TeamBlackboardScript.new()]
+	for t_id in range(2):
+		blackboards[t_id].setup(self, t_id)
 	human = inner_team[0][0]
 	_human_dash = DASH_SCENE.instantiate() as Node3D
 	_attach_human_dash(human)
@@ -871,15 +1125,15 @@ func _attach_human_dash(target: Node3D) -> void:
 		_human_dash.reset_vfx()
 
 func _build_balls() -> void:
-	var spawn_positions := [
-		Vector3(2, 0, 0), Vector3(6, 0, -5), Vector3(6, 0, 5),
-		Vector3(-2, 0, 0), Vector3(-6, 0, 5), Vector3(-6, 0, -5)
-	]
+	var spawn_positions := BALL_SPAWN_POINTS
 	for i in range(spawn_positions.size()):
 		var b = BallScript.new()
 		b.name = "Ball%d" % i
 		add_child(b)
 		b.setup(self, spawn_positions[i])
+		# Uma bola de cor propria (a outra segue laranja).
+		if i == 0:
+			b.set_ball_skin(Color("#63B8AA"))
 		balls.append(b)
 		# quique (sinal opcional adicionado em ball.gd)
 		if b.has_signal("bounced"):
@@ -887,13 +1141,259 @@ func _build_balls() -> void:
 			if not b.is_connected("bounced", cb):
 				b.connect("bounced", cb)
 
-func spawn_impact_vfx(pos: Vector3, power: float) -> void:
-	var puff := IMPACT_PUFF_SCENE.instantiate()
+var _impact_puff_pool: Array = []
+const IMPACT_PUFF_POOL_MAX := 8
+
+func _new_pooled_impact_puff() -> Node3D:
+	var puff: Node3D = IMPACT_PUFF_SCENE.instantiate()
 	puff.process_mode = Node.PROCESS_MODE_PAUSABLE
-	puff.position = pos
-	if puff.has_method("configure"):
-		puff.configure(power)
+	puff.pooled = true
+	puff.visible = false
 	add_child(puff)
+	_impact_puff_pool.append(puff)
+	return puff
+
+func spawn_impact_vfx(pos: Vector3, power: float) -> void:
+	var puff: Node3D = null
+	for i in range(_impact_puff_pool.size() - 1, -1, -1):
+		var c = _impact_puff_pool[i]
+		if not is_instance_valid(c):
+			_impact_puff_pool.remove_at(i)
+		elif not c.busy and puff == null:
+			puff = c
+	if puff == null and _impact_puff_pool.size() < IMPACT_PUFF_POOL_MAX:
+		puff = _new_pooled_impact_puff()
+	if puff == null and not _impact_puff_pool.is_empty():
+		puff = _impact_puff_pool.pop_front()
+		_impact_puff_pool.append(puff)
+	if puff != null and puff.has_method("fire"):
+		puff.fire(pos, power)
+
+## Saia de terra do VFX Studio (vfx3): toca na arrancada de corrida e na esquiva.
+var _skirt_pool: Array = []
+const SKIRT_POOL_MAX := 4
+
+func _new_pooled_skirt() -> Node3D:
+	var fx := DASH_GROUND_SKIRT.new()
+	fx.name = "DashGroundSkirt"
+	fx.process_mode = Node.PROCESS_MODE_PAUSABLE
+	fx.pooled = true
+	fx.visible = false
+	add_child(fx)
+	_skirt_pool.append(fx)
+	return fx
+
+## Cria a saia do pool antes da partida: montar o efeito custa ~23 ms e viraria engasgo na primeira esquiva.
+func _prewarm_skirt_pool() -> void:
+	if _skirt_pool.is_empty():
+		var fx := _new_pooled_skirt()
+		fx.fire(Vector3(0.0, -50.0, 0.0), Vector3.RIGHT)
+
+func spawn_dash_ground_skirt(pos: Vector3, dir: Vector3) -> void:
+	var fx: Node3D = null
+	for i in range(_skirt_pool.size() - 1, -1, -1):
+		var c = _skirt_pool[i]
+		if not is_instance_valid(c):
+			_skirt_pool.remove_at(i)
+		elif not c.busy and fx == null:
+			fx = c
+	if fx == null and _skirt_pool.size() < SKIRT_POOL_MAX:
+		fx = _new_pooled_skirt()
+	if fx == null:
+		return
+	fx.fire(Vector3(pos.x, 0.005, pos.z), dir)
+
+const MAX_ACTIVE_HIT_BURSTS := 6
+
+func _prewarm_hit_fx() -> void:
+	var script_res := HIT_BURST_SCENE.instantiate()
+	if script_res != null:
+		var scr = script_res.get_script()
+		script_res.free()
+		if scr != null and scr.has_method("prewarm_shaders"):
+			scr.prewarm_shaders(self)
+
+## Hit FX 3D autoral v3 (relevo 3D + anel conico 3D + faiscas 3D + 4 tiers + luz local),
+## exibido apenas quando a bolada realmente causa dano (HIT), nunca em CATCH/PARRY/BLOCK.
+func spawn_hit_burst(
+	pos: Vector3,
+	impact_dir: Vector3 = Vector3.ZERO,
+	damage_amount: float = 20.0,
+	impact_speed: float = 20.0,
+	is_ko: bool = false
+) -> Node3D:
+	# Limite anti-spam (mantem no maximo MAX_ACTIVE_HIT_BURSTS ativos)
+	var active_bursts: Array[Node3D] = []
+	for child in get_children():
+		if is_instance_valid(child) and child.is_in_group("hit_fx") and child is Node3D:
+			active_bursts.append(child as Node3D)
+	while active_bursts.size() >= MAX_ACTIVE_HIT_BURSTS:
+		var oldest: Node3D = active_bursts.pop_front()
+		if is_instance_valid(oldest):
+			oldest.queue_free()
+
+	var fx: Node3D = HIT_BURST_SCENE.instantiate()
+	fx.name = "HitBurst"
+	fx.add_to_group("hit_fx")
+	fx.process_mode = Node.PROCESS_MODE_PAUSABLE
+	add_child(fx)
+
+	var cam: Camera3D = camera
+	if cam == null or not is_instance_valid(cam):
+		cam = get_viewport().get_camera_3d()
+	var dir := impact_dir
+	if dir.length_squared() < 0.0001 and cam != null:
+		dir = pos - cam.global_position
+	var offset := Vector3(0.0, 0.05, 0.0)
+	if cam != null:
+		var to_cam := cam.global_position - pos
+		if to_cam.length_squared() > 0.0001:
+			offset = to_cam.normalized() * 0.36 + Vector3(0.0, 0.04, 0.0)
+	elif dir.length_squared() > 0.0001:
+		offset += -dir.normalized() * 0.24
+
+	var target_pos := pos + offset
+	# Desempate espacial anti-Z-fighting quando dois hits caem quase no mesmo ponto
+	for other in active_bursts:
+		if is_instance_valid(other) and other.global_position.distance_to(target_pos) < 0.18:
+			var bump := (cam.global_position - target_pos).normalized() * 0.08 if cam != null else Vector3(0.0, 0.08, 0.0)
+			target_pos += bump + Vector3(0.0, 0.05, 0.0)
+			break
+	fx.global_position = target_pos
+
+	var tier := 1
+	var scr = fx.get_script()
+	if scr != null and scr.has_method("resolve_tier"):
+		tier = int(scr.resolve_tier(damage_amount, impact_speed, is_ko))
+	var power_scale := clampf(remap(damage_amount, 12.0, 38.0, 0.85, 1.42), 0.82, 1.45)
+	if is_ko:
+		power_scale = maxf(power_scale, 1.40)
+	if fx.has_method("configure_tier"):
+		fx.configure_tier(tier, power_scale)
+	elif fx.has_method("configure_impact"):
+		fx.configure_impact(power_scale, tier >= 2)
+
+	if hitstop_enabled and hitstop_ticks > 0 and fx.has_method("set_hitstop_hold"):
+		fx.set_hitstop_hold(0.045 if tier >= 2 else 0.025)
+
+	if cam != null and fx.has_method("aim_impact_3d"):
+		fx.aim_impact_3d(cam.global_position, dir, 0.30)
+	elif cam != null and fx.has_method("aim_at_camera"):
+		fx.aim_at_camera(cam.global_position, false)
+	elif fx.has_method("aim_along"):
+		fx.aim_along(dir)
+	return fx
+
+func clear_hit_bursts() -> void:
+	for child in get_children():
+		if not is_instance_valid(child):
+			continue
+		if child.is_in_group("hit_fx"):
+			child.queue_free()
+		elif child.is_in_group("damage_fx") and child is Node3D:
+			if child.has_meta("_tw"):
+				var tw = child.get_meta("_tw")
+				if tw is Tween and (tw as Tween).is_valid():
+					(tw as Tween).kill()
+			(child as Node3D).visible = false
+
+var _damage_num_pool: Array = []
+const DAMAGE_NUM_POOL_MAX := 8
+
+func _acquire_damage_number() -> Node3D:
+	for i in range(_damage_num_pool.size() - 1, -1, -1):
+		if not is_instance_valid(_damage_num_pool[i]):
+			_damage_num_pool.remove_at(i)
+	for n in _damage_num_pool:
+		if not (n as Node3D).visible:
+			return n
+	var host: Node3D
+	if _damage_num_pool.size() >= DAMAGE_NUM_POOL_MAX:
+		host = _damage_num_pool.pop_front()
+		_damage_num_pool.append(host)
+		if host.has_meta("_tw"):
+			var old_tw = host.get_meta("_tw")
+			if old_tw is Tween and (old_tw as Tween).is_valid():
+				(old_tw as Tween).kill()
+		host.visible = false
+		return host
+	host = Node3D.new()
+	host.name = "DamageNumber"
+	host.add_to_group("damage_fx")
+	host.process_mode = Node.PROCESS_MODE_PAUSABLE
+	var lbl := Label3D.new()
+	lbl.name = "Label"
+	lbl.font = title_font
+	lbl.font_size = 100
+	lbl.outline_size = 24
+	lbl.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+	lbl.no_depth_test = true
+	lbl.fixed_size = true
+	lbl.pixel_size = 0.0010
+	lbl.render_priority = 30
+	lbl.outline_render_priority = 29
+	lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	lbl.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	lbl.double_sided = true
+	host.add_child(lbl)
+	host.visible = false
+	add_child(host)
+	_damage_num_pool.append(host)
+	return host
+
+## Numero de dano flutuante. So aparece quando a bola e do jogador (ele arremessou)
+## ou quando o jogador e o atingido — aliados acertando ou sendo acertados ficam fora.
+func spawn_damage_number(victim: Node, amount: float, ball: Node = null) -> void:
+	if amount <= 0.0 or victim == null or not is_instance_valid(victim):
+		return
+	if human == null or not is_instance_valid(human):
+		return
+	if ball == null or not is_instance_valid(ball):
+		return
+	var thrower = ball.get("thrown_by")
+	var player_team := int(human.get("team"))
+	var victim_team := int(victim.get("team"))
+	var victim_is_player := victim == human
+	var thrower_is_player: bool = thrower == human and victim_team != player_team
+	if not victim_is_player and not thrower_is_player:
+		return
+	if victim_is_player and thrower != null and is_instance_valid(thrower) \
+			and thrower != human and int(thrower.get("team")) == player_team:
+		return
+
+	var host := _acquire_damage_number()
+	if host.has_meta("_tw"):
+		var old_tw = host.get_meta("_tw")
+		if old_tw is Tween and (old_tw as Tween).is_valid():
+			(old_tw as Tween).kill()
+	host.global_position = victim.global_position + Vector3(
+		randf_range(-0.16, 0.16), 2.12, randf_range(-0.12, 0.12))
+
+	var is_ko := not bool(victim.get("alive")) or float(victim.get("hp")) <= 0.0
+	var is_heavy := amount >= 26.0
+	var num_color := Color("#ff5555") if is_ko else (Color("#ffe066") if is_heavy else Color("#f8efda"))
+	var target_scale := Vector3.ONE * (1.32 if is_ko else (1.18 if is_heavy else 1.0))
+
+	var label := host.get_node("Label") as Label3D
+	label.text = ("K.O. -%d" if is_ko else "-%d") % int(round(amount))
+	label.outline_modulate = Color("#0b1114")
+	label.modulate = num_color
+	label.scale = Vector3(0.55, 0.55, 0.55)
+	host.visible = true
+
+	var tw := host.create_tween()
+	tw.bind_node(host)
+	host.set_meta("_tw", tw)
+	tw.set_parallel(true)
+	tw.tween_property(host, "global_position", host.global_position + Vector3(0.0, 0.9, 0.0), 0.9) \
+		.set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
+	tw.tween_property(label, "scale", target_scale, 0.16).from(Vector3(0.55, 0.55, 0.55)) \
+		.set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
+	tw.tween_property(label, "modulate:a", 0.0, 0.32).set_delay(0.58)
+	tw.tween_property(label, "outline_modulate:a", 0.0, 0.32).set_delay(0.58)
+	tw.chain().tween_callback(func() -> void:
+		if is_instance_valid(host):
+			host.visible = false)
 
 func _set_dodge_vfx_style(style: int) -> void:
 	for p in players:
@@ -915,7 +1415,7 @@ func trigger_smear_all(dir: Vector3 = Vector3.ZERO) -> void:
 		dir = dir.normalized()
 	for p in players:
 		if is_instance_valid(p) and p.block_mesh:
-			SmearFX.apply_character_smear(p.block_mesh, dir, 0.32, 1.6)
+			pass
 	_announce("SMEAR + RASURAS · TODOS", 0.8)
 
 func get_nearest_ricochet_target(pos: Vector3, attacker_team: int, immune_ids: Dictionary, max_dist: float = 7.5) -> Node:
@@ -936,6 +1436,21 @@ func get_nearest_ricochet_target(pos: Vector3, attacker_team: int, immune_ids: D
 func on_volley_executed(_player: Node, _ball: Node) -> void:
 	add_camera_shake(0.18)
 	_announce("VOLEIO!", 0.55)
+
+## Sucesso único do aparo (alcance ou colisão): SFX, HUD, câmera e hitstop.
+func on_sky_parry_success(victim: Node, ball: Node) -> void:
+	if victim == null or not is_instance_valid(victim) or ball == null or not is_instance_valid(ball):
+		return
+	play_sfx("parry")
+	var bus = victim.call("_hud_bus") if victim.has_method("_hud_bus") else null
+	if bus != null:
+		bus.call("parry_contact", victim, ball, float(ball.get("damage")))
+	if _is_camera_near(victim):
+		on_camera_event("parry", 1.0, {"position": ball.global_position})
+	_update_hud()
+	_announce("PARRY!", 0.65)
+	if match_state == MatchState.PLAYING:
+		_start_hitstop(hitstop_ticks)
 
 func on_player_feint(feinter: Node) -> void:
 	if feinter == null or not is_instance_valid(feinter):
@@ -1120,6 +1635,177 @@ func compute_launch_velocity_lead(origin: Vector3, target: Vector3, speed: float
 # ============================================================
 # fluxo
 # ============================================================
+
+## Linha de botoes exclusivos (estilo seletor). Devolve a lista de botoes.
+func _option_row(parent: Control, title: String, labels: Array, selected: int, on_pick: Callable) -> Array:
+	var row := HBoxContainer.new()
+	row.alignment = BoxContainer.ALIGNMENT_BEGIN
+	row.add_theme_constant_override("separation", 8)
+	row.custom_minimum_size = Vector2(700, 0)
+	row.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	parent.add_child(row)
+	var cap := _label(title, 11, MUTED, HORIZONTAL_ALIGNMENT_RIGHT, title_font)
+	cap.custom_minimum_size = Vector2(70, 0)
+	var bw := 130.0 if labels.size() <= 4 else 118.0
+	row.add_child(cap)
+	var group := ButtonGroup.new()
+	var buttons: Array = []
+	for i in range(labels.size()):
+		var b := _button(String(labels[i]), false)
+		b.toggle_mode = true
+		b.button_group = group
+		_style_toggle(b)
+		b.custom_minimum_size = Vector2(bw, 30)
+		b.add_theme_font_size_override("font_size", 12)
+		b.button_pressed = i == selected
+		var idx := i
+		b.toggled.connect(func(on: bool) -> void:
+			if on:
+				on_pick.call(idx)
+		)
+		row.add_child(b)
+		buttons.append(b)
+	return buttons
+
+
+func _refresh_mode_info() -> void:
+	if _mode_info == null:
+		return
+	var diff: Dictionary = settings.difficulty()
+	if settings.is_tournament():
+		if settings.tournament_finished():
+			_mode_info.text = "TORNEIO CONCLUÍDO — você é o CAMPEÃO! Pressione JOGAR para recomeçar."
+		else:
+			var rv: Dictionary = settings.current_rival()
+			_mode_info.text = "RODADA %d/5  ·  %s  ·  IA %s  ·  %d vitórias" % [
+				settings.tournament_stage + 1, String(rv.name), String(diff.name), settings.tournament_wins]
+	else:
+		_mode_info.text = "Amistoso  ·  IA %s  ·  %d:%02d  ·  Vitórias %d/%d" % [
+			String(diff.name), int(settings.match_time()) / 60, int(settings.match_time()) % 60,
+			int(settings.records["wins"]), int(settings.records["matches"])]
+
+
+## Nome do time rival para cabecalhos de HUD.
+func rival_name() -> String:
+	if settings.is_tournament() and not settings.tournament_finished():
+		return String(settings.current_rival().name)
+	return "RIVAIS"
+
+
+## Texto do time rival no HUD (nome do time no torneio).
+func rival_label() -> String:
+	if settings.is_tournament() and not settings.tournament_finished():
+		return String(settings.current_rival().tag)
+	return "RIVAL"
+
+
+## Aplica dificuldade e fichas do rival antes de registrar o Character Stats.
+func _apply_match_setup() -> void:
+	if settings.is_tournament() and settings.tournament_finished():
+		settings.reset_tournament()
+		settings.save()
+	time_left = settings.match_time()
+	var skill: float = settings.rival_skill()
+	var diff_prof: Resource = settings.difficulty_profile()
+	var normal_prof: Resource = load("res://data/ai/normal.tres") if ResourceLoader.exists("res://data/ai/normal.tres") else null
+	for p in players:
+		if not is_instance_valid(p):
+			continue
+		var sk = p.get("ai_skill")
+		if sk == null:
+			continue
+		p.ai_skill = skill if int(p.team) == 1 else 1.0
+		p.set("ai_difficulty", diff_prof if int(p.team) == 1 else normal_prof)
+	if settings.is_tournament():
+		var profs: Array = settings.current_rival().profiles
+		for i in range(3):
+			var rv = inner_team[1][i]
+			if is_instance_valid(rv):
+				set_character_profile(rv.name, String(profs[i]))
+	else:
+		# Fora do torneio os rivais 2 e 3 voltam a ficha padrao (o rival 1 segue _apply_human_character).
+		for i in range(1, 3):
+			var rv2 = inner_team[1][i]
+			if is_instance_valid(rv2):
+				set_character_profile(rv2.name, null)
+	sudden_death = false
+	match_stats.reset()
+
+
+## Batimento cardiaco quando o jogador controlado esta com pouca vida.
+func _update_heartbeat(delta: float) -> void:
+	_heartbeat_timer -= delta
+	if _heartbeat_timer > 0.0 or human == null or not is_instance_valid(human) or not human.alive:
+		return
+	var max_hp: float = human.stat_max_hp() if human.has_method("stat_max_hp") else 100.0
+	if human.hp / maxf(max_hp, 1.0) < 0.3:
+		play_sfx("heartbeat")
+		_heartbeat_timer = lerpf(0.55, 1.0, clampf(human.hp / maxf(max_hp * 0.3, 1.0), 0.0, 1.0))
+
+
+func _announce_match_go() -> void:
+	if settings.is_tournament():
+		_announce("RODADA %d/5 · %s — VAI!" % [settings.tournament_stage + 1, String(settings.current_rival().name)], 1.8)
+	else:
+		_announce("3 INTERNOS + 3 EXTERNOS · HP — VAI!", 1.2)
+
+
+## Contagem 3-2-1 antes da bola rolar: jogadores e relogio parados.
+func _update_countdown(delta: float) -> void:
+	var before := int(ceil(_countdown_left))
+	_countdown_left = maxf(0.0, _countdown_left - delta)
+	var after := int(ceil(_countdown_left))
+	if _countdown_left <= 0.0:
+		play_sfx("beep_go")
+		_announce_match_go()
+		if audio != null:
+			audio.crowd_excite(0.4)
+	elif after != before:
+		_announce(str(after), 0.95)
+		play_sfx("beep")
+
+
+## Tiques de aviso nos ultimos segundos.
+func _update_time_ticks() -> void:
+	if sudden_death:
+		return
+	var sec := int(ceil(time_left))
+	if sec == _last_tick_sec or sec > 10 or sec <= 0:
+		return
+	_last_tick_sec = sec
+	if sec <= 3:
+		play_sfx("beep", 1.25)
+	else:
+		play_sfx("ui_hover", 1.0)
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_APPLICATION_FOCUS_OUT and auto_pause and match_state == MatchState.PLAYING:
+		_set_paused(true)
+
+
+func _begin_sudden_death() -> void:
+	sudden_death = true
+	time_left = 30.0
+	_sd_hp = [_team_hp(0), _team_hp(1)]
+	_announce("MORTE SÚBITA! O PRIMEIRO A PERDER HP CAI", 2.0)
+	play_sfx("start")
+	if hud_events and hud_events.has_method("announce_sudden_death"):
+		hud_events.announce_sudden_death()
+
+
+func _check_sudden_death() -> void:
+	var lost0 := _team_hp(0) < float(_sd_hp[0]) - 0.01
+	var lost1 := _team_hp(1) < float(_sd_hp[1]) - 0.01
+	if lost0 == lost1 and not lost0:
+		return
+	var winner := 0
+	if lost0 and not lost1:
+		winner = 1
+	elif lost0 and lost1:
+		winner = 0 if _team_hp(0) > _team_hp(1) else 1
+	_end_match(winner, "MORTE SÚBITA")
+
 func show_menu() -> void:
 	_result_show_token += 1
 	_match_id += 1
@@ -1139,11 +1825,13 @@ func show_menu() -> void:
 	if announce_label: announce_label.visible = false
 	if menu_play_button: menu_play_button.grab_focus()
 	_snap_camera()
+	_animate_panel_in(_menu_panel, true)
 
 func _reset_all() -> void:
 	_cam_shake = 0.0
 	force_release_sky_time()
 	SkyCounterFXScript.clear_all(self)
+	clear_hit_bursts()
 	_end_hitstop()
 	for t in range(2):
 		for i in range(3):
@@ -1165,6 +1853,15 @@ func _reset_all() -> void:
 	if timer_label:
 		_update_time_label()
 
+## Primeira partida da execucao: aquece os efeitos atras de uma tela de carregamento
+## (sem isso cada efeito compila no primeiro uso e causa travadas de 30 a 130 ms).
+var warmup_enabled := true
+
+func _on_play_pressed() -> void:
+	if warmup_enabled and not GameWarmup.done:
+		await GameWarmup.run(self)
+	start_match()
+
 func start_match() -> void:
 	_result_show_token += 1
 	_match_id += 1
@@ -1175,7 +1872,9 @@ func start_match() -> void:
 		power_clash_director.end_all("match_start")
 	get_tree().paused = false
 	_lock_aim = false
-	time_left = MATCH_TIME
+	time_left = settings.match_time()
+	_apply_human_character()
+	_apply_match_setup()
 	if not _register_stats_for_match():
 		match_state = MatchState.MENU
 		return
@@ -1185,13 +1884,25 @@ func start_match() -> void:
 	if result_root: result_root.visible = false
 	if pause_root: pause_root.visible = false
 	if hud_root: hud_root.visible = true
-	Input.set_mouse_mode(Input.MOUSE_MODE_HIDDEN)
+	Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED)
+	_cam_yaw = 0.0
+	_cam_yaw_goal = 0.0
+	_cam_pitch = 0.0
+	_cam_pitch_goal = 0.0
+	auto_target = null
+	_target_locked = false
 	if reticle: reticle.visible = true
 	_snap_camera()
 	_update_hud()
 	_update_time_label()
 	play_sfx("start")
-	_announce("3 INTERNOS + 3 EXTERNOS · HP — VAI!", 1.2)
+	_countdown_left = 3.0 if countdown_enabled else 0.0
+	_last_tick_sec = -1
+	if _countdown_left > 0.0:
+		_announce("3", 0.95)
+		play_sfx("beep")
+	else:
+		_announce_match_go()
 	if hud_events: hud_events.match_started()
 	if hud_controller and hud_controller.has_method("refresh_now"): hud_controller.refresh_now()
 
@@ -1202,13 +1913,14 @@ func _set_paused(value: bool) -> void:
 		get_tree().paused = true
 		Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
 		if pause_root: pause_root.visible = true
+		_animate_panel_in(_pause_panel, false)
 		if reticle: reticle.visible = false
 		if hud_controller and hud_controller.has_method("refresh_now"): hud_controller.refresh_now()
 	elif not value and match_state == MatchState.PAUSED:
 		match_state = MatchState.PLAYING
 		_end_hitstop()
 		get_tree().paused = false
-		Input.set_mouse_mode(Input.MOUSE_MODE_HIDDEN)
+		Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED)
 		if pause_root: pause_root.visible = false
 		if reticle: reticle.visible = human != null and human.is_human and human.alive
 		if hud_controller and hud_controller.has_method("refresh_now"): hud_controller.refresh_now()
@@ -1338,16 +2050,15 @@ func on_ball_hit(victim: Node, ball: Node, hit_pos: Vector3) -> void:
 	match int(result.outcome):
 		StatsDefense.Outcome.PARRY:
 			victim.execute_parry(ball)
-			_update_hud()
-			_announce("PARRY!", 0.65)
-			_start_hitstop(12)
+			match_stats.add_parry(victim)
 		StatsDefense.Outcome.CATCH:
 			if victim.catch_ball(ball):
+				match_stats.add_catch(victim)
 				if _is_camera_near(victim):
 					on_camera_event("catch", 0.7, {"position": victim.global_position})
 				_update_hud()
 				_announce("CATCH! +1 ESPECIAL", 0.6)
-				_start_hitstop(12)
+				_start_hitstop(hitstop_ticks)
 			# Captura recusada: a bola continua no ar, sem dano ficticio.
 		StatsDefense.Outcome.BLOCK:
 			var block_damage: float = float(result.damage)
@@ -1357,6 +2068,8 @@ func on_ball_hit(victim: Node, ball: Node, hit_pos: Vector3) -> void:
 			if victim.has_method("apply_knockback") and block_impulse.length_squared() > 0.01:
 				victim.apply_knockback(block_impulse, {}, block_damage, pre_vel.length())
 			victim.take_damage(block_damage, ball.thrown_by, ball, block_impulse)
+			match_stats.add_block(victim)
+			match_stats.add_hit(ball.thrown_by, block_damage, false)
 			if hud_events and hud_events.has_method("block_confirmed"):
 				hud_events.block_confirmed(victim, ball, block_damage)
 			if _is_camera_near(victim):
@@ -1366,22 +2079,31 @@ func on_ball_hit(victim: Node, ball: Node, hit_pos: Vector3) -> void:
 			if victim.alive:
 				_announce("BLOCK! -%d HP" % int(block_damage), 0.6)
 			if match_state == MatchState.PLAYING:
-				_start_hitstop(10)
+				_start_hitstop(hitstop_ticks)
 		StatsDefense.Outcome.HIT:
 			var dmg: float = float(result.damage)
+			var spd: float = pre_vel.length()
+			var is_lethal: bool = float(victim.hp) - dmg <= 0.0
 			var impulse: Vector3 = StatsDefense.knockback_vector(pre_vel, float(result.knockback_mult))
 			ball.bounce_off_hit(hit_pos, pre_vel, victim)
+			spawn_hit_burst(hit_pos, pre_vel, dmg, spd, is_lethal)
 			if victim.has_method("apply_knockback") and impulse.length_squared() > 0.01:
-				victim.apply_knockback(impulse, {}, dmg, pre_vel.length())
+				victim.apply_knockback(impulse, {}, dmg, spd)
 			victim.take_damage(dmg, ball.thrown_by, ball, impulse)
+			match_stats.add_hit(ball.thrown_by, dmg, is_lethal)
+			if victim == human:
+				_rumble(clampf(dmg / 30.0, 0.25, 1.0) + (0.3 if is_lethal else 0.0), 0.28 if not is_lethal else 0.6)
 			if _is_camera_near(victim):
-				on_camera_event("hit", clampf(pre_vel.length() / 28.0, 0.4, 1.3), {"position": hit_pos})
+				on_camera_event("hit", clampf(spd / 28.0, 0.4, 1.35), {"position": hit_pos})
 			_update_hud()
-			play_sfx("hit")
+			var hit_pitch := 0.78 if is_lethal else (0.86 if (dmg >= 26.0 or spd >= 26.0) else (1.06 if dmg <= 15.0 else -1.0))
+			play_sfx("hit", hit_pitch, hit_pos)
+			if is_lethal:
+				play_sfx("ko")
 			if victim.alive:
 				_announce("-%d HP" % int(dmg), 0.5)
 			if match_state == MatchState.PLAYING:
-				_start_hitstop(12)
+				_start_hitstop(hitstop_ticks, 3 if is_lethal else (1 if dmg >= 26.0 else (-1 if dmg <= 12.0 else 0)))
 		_:
 			pass
 
@@ -1394,9 +2116,6 @@ func _is_camera_near(victim: Node) -> bool:
 func _on_ball_hit_legacy(victim: Node, ball: Node, hit_pos: Vector3) -> void:
 	if victim.parry_timer > 0.0 and not victim.has_ball:
 		victim.execute_parry(ball)
-		_update_hud()
-		_announce("PARRY!", 0.65)
-		_start_hitstop(12)
 		return
 	if victim.catch_timer > 0.0 and not victim.has_ball:
 		if victim.catch_ball(ball):
@@ -1404,34 +2123,44 @@ func _on_ball_hit_legacy(victim: Node, ball: Node, hit_pos: Vector3) -> void:
 				on_camera_event("catch", 0.7, {"position": victim.global_position})
 			_update_hud()
 			_announce("CATCH! +1 ESPECIAL", 0.6)
-			_start_hitstop(12)
+			_start_hitstop(hitstop_ticks)
 			return
 		return
 	var hit_vel: Vector3 = ball.linear_velocity
 	var dmg: float = ball.damage
+	var spd: float = hit_vel.length()
+	var is_lethal: bool = float(victim.hp) - dmg <= 0.0
 	var impulse: Vector3 = _ball_impact_impulse(hit_vel, dmg, victim, ball.thrown_by)
 	ball.bounce_off_hit(hit_pos, hit_vel, victim)
+	spawn_hit_burst(hit_pos, hit_vel, dmg, spd, is_lethal)
 	if victim.has_method("apply_knockback") and impulse.length_squared() > 0.01:
-		victim.apply_knockback(impulse, {}, dmg, hit_vel.length())
+		victim.apply_knockback(impulse, {}, dmg, spd)
 	victim.take_damage(dmg, ball.thrown_by, ball, impulse)
+	match_stats.add_hit(ball.thrown_by, dmg, is_lethal)
+	if victim == human:
+		_rumble(clampf(dmg / 30.0, 0.25, 1.0) + (0.3 if is_lethal else 0.0), 0.28 if not is_lethal else 0.6)
 	if _is_camera_near(victim):
-		on_camera_event("hit", clampf(hit_vel.length() / 28.0, 0.4, 1.3), {"position": hit_pos})
+		on_camera_event("hit", clampf(spd / 28.0, 0.4, 1.35), {"position": hit_pos})
 	_update_hud()
-	play_sfx("hit")
+	var hit_pitch := 0.78 if is_lethal else (0.86 if (dmg >= 26.0 or spd >= 26.0) else (1.06 if dmg <= 15.0 else -1.0))
+	play_sfx("hit", hit_pitch, hit_pos)
+	if is_lethal:
+		play_sfx("ko")
 	if victim.alive:
 		_announce("-%d HP" % int(dmg), 0.5)
 	if match_state == MatchState.PLAYING:
-		_start_hitstop(12)
+		_start_hitstop(hitstop_ticks, 3 if is_lethal else (1 if dmg >= 26.0 else (-1 if dmg <= 12.0 else 0)))
 
 func _on_ball_bounced(_pos: Vector3, speed: float, _is_floor: bool) -> void:
 	if match_state != MatchState.PLAYING:
 		return
-	play_sfx("bounce", clampf(0.82 + speed * 0.035, 0.85, 1.55))
+	play_sfx("bounce", clampf(0.82 + speed * 0.035, 0.85, 1.55), _pos)
 
 func on_pass_received(receiver: Node, ball: Node) -> bool:
 	if receiver == null or not is_instance_valid(receiver) or not receiver.alive:
 		return false
 	if receiver.receive_pass(ball):
+		match_stats.add_pass(receiver)
 		play_sfx("pass")
 		if receiver == human:
 			on_camera_event("catch", 0.5, {"position": receiver.global_position})
@@ -1521,9 +2250,12 @@ func _end_by_time() -> void:
 		return
 	var h0 := _team_hp(0)
 	var h1 := _team_hp(1)
-	# empate no tempo: derrota do jogador, como no modo de 1P do original
+	if is_equal_approx(h0, h1) and not sudden_death:
+		_begin_sudden_death()
+		return
+	# empate persistente: derrota do jogador, como no modo de 1P do original
 	var winner := 0 if h0 > h1 else 1
-	_end_match(winner, "TEMPO")
+	_end_match(winner, "MORTE SÚBITA" if sudden_death else "TEMPO")
 
 func _end_match(winner_team: int, reason: String) -> void:
 	if match_state == MatchState.RESULT:
@@ -1551,6 +2283,7 @@ func _end_match(winner_team: int, reason: String) -> void:
 	if menu_root: menu_root.visible = false
 	if pause_root: pause_root.visible = false
 	if reticle: reticle.visible = false
+	play_sfx("final_whistle")
 	play_sfx("win" if winner_team == 0 else "lose")
 	if result_root:
 		# Apresentacao atrasada: a vitoria ja esta decidida, mas o Blast KO
@@ -1563,6 +2296,10 @@ func _end_match(winner_team: int, reason: String) -> void:
 	result_tw.tween_callback(func() -> void:
 		if result_token == _result_show_token and match_state == MatchState.RESULT and result_root:
 			result_root.visible = true
+			_animate_panel_in(_result_panel, false)
+			if result_stats:
+				result_stats.visible_ratio = 0.0
+				create_tween().tween_property(result_stats, "visible_ratio", 1.0, 1.1).set_delay(0.35)
 	)
 	if result_title:
 		result_title.text = "VITÓRIA!" if winner_team == 0 else "DERROTA"
@@ -1573,7 +2310,38 @@ func _end_match(winner_team: int, reason: String) -> void:
 		var detail := "OS 3 INTERNOS RIVAIS CAÍRAM" if winner_team == 0 else "SEUS 3 INTERNOS CAÍRAM"
 		if reason == "TEMPO":
 			detail = "TEMPO ESGOTADO"
+		if reason == "MORTE SÚBITA":
+			detail = "MORTE SÚBITA"
 		result_sub.text = "%s\nHP INTERNO  %d × %d" % [detail, int(h0), int(h1)]
+	var outcome: Dictionary = settings.report_result(winner_team == 0, _team_hp(0))
+	if result_title and bool(outcome.champion):
+		result_title.text = "CAMPEÃO!"
+		result_title.add_theme_color_override("font_color", YELLOW)
+	if result_again:
+		if settings.is_tournament():
+			if bool(outcome.champion):
+				result_again.text = "NOVO TORNEIO"
+			elif bool(outcome.advance):
+				result_again.text = "PRÓXIMO RIVAL"
+			else:
+				result_again.text = "TENTAR DE NOVO"
+		else:
+			result_again.text = "JOGAR DE NOVO"
+	if result_stats:
+		var mvp_name: String = match_stats.mvp(0)
+		var lines := PackedStringArray()
+		lines.append("DANO  %d × %d   ·   ACERTOS  %d × %d   ·   CATCHES  %d × %d" % [
+			int(match_stats.damage[0]), int(match_stats.damage[1]), match_stats.hits[0], match_stats.hits[1],
+			match_stats.catches[0], match_stats.catches[1]])
+		lines.append("TAPAS  %d × %d   ·   PASSES  %d × %d   ·   KOs  %d × %d" % [
+			match_stats.parries[0], match_stats.parries[1], match_stats.passes[0], match_stats.passes[1],
+			match_stats.kos[0], match_stats.kos[1]])
+		if mvp_name != "":
+			lines.append("MVP: %s (%d de dano)" % [mvp_name.replace("_", " "), int(match_stats.per_player_damage.get(mvp_name, 0.0))])
+		if settings.is_tournament():
+			lines.append("TORNEIO  %d vitórias · %d derrotas" % [settings.tournament_wins, settings.tournament_losses])
+		result_stats.text = "\n".join(lines)
+	_refresh_mode_info()
 
 func _alive_inner(team: int) -> int:
 	var n := 0
@@ -1607,7 +2375,7 @@ func _camera_goal() -> Dictionary:
 	var base := Vector3(0, 1.1, 0)
 	if focus != null and is_instance_valid(focus):
 		base = focus.global_position + Vector3(0, 1.05, 0)
-	var pos: Vector3 = base + Vector3(4.0, 2.0, 1.0)
+	var pos: Vector3 = base + Vector3(4.0, 3.6, 1.0)
 	var look: Vector3 = base + Vector3(-1.8, -0.45, 0)
 	return {"pos": pos, "look": look}
 
@@ -1633,9 +2401,11 @@ func _update_camera(delta: float) -> void:
 		return
 	if camera_engine != null and camera_engine.is_enabled():
 		camera_engine.update(delta)
+		_apply_camera_orbit(delta)
 		_update_camera_lab()
 		return
 	_update_camera_baseline(delta)
+	_apply_camera_orbit(delta)
 	_update_camera_lab()
 
 func _update_camera_baseline(delta: float) -> void:
@@ -1652,6 +2422,175 @@ func _update_camera_baseline(delta: float) -> void:
 		camera.global_position += Vector3(noise_sample.x, noise_sample.y * 0.7, noise_sample.z)
 		_cam_shake = maxf(0.0, _cam_shake - delta * 2.2)
 	camera.look_at(look, Vector3.UP)
+
+## ---- mira automatica -------------------------------------------------
+func _enemy_candidates() -> Array:
+	var out: Array = []
+	if human == null or not is_instance_valid(human):
+		return out
+	var foe := 1 - int(human.team)
+	for p in inner_team[foe]:
+		if is_instance_valid(p) and p.alive:
+			out.append(p)
+	return out
+
+
+func _target_score(p: Node) -> float:
+	var to_p: Vector3 = p.global_position - human.global_position
+	to_p.y = 0.0
+	var dist := to_p.length()
+	var fwd: Vector3 = -get_camera_movement_basis().z
+	fwd.y = 0.0
+	fwd = fwd.normalized()
+	var align := 1.0
+	if dist > 0.01:
+		align = to_p.normalized().dot(fwd)
+	var s := align * 2.0 - dist * 0.06
+	if p.has_ball:
+		s += 0.35
+	return s
+
+
+func _auto_aim_point(delta: float) -> Vector3:
+	_target_retarget_t -= delta
+	var cands := _enemy_candidates()
+	if auto_target != null and (not is_instance_valid(auto_target) or not (auto_target in cands)):
+		auto_target = null
+		_target_locked = false
+	if not _target_locked and (auto_target == null or _target_retarget_t <= 0.0):
+		_target_retarget_t = 0.2
+		var best: Node = null
+		var best_s := -INF
+		for p in cands:
+			var s := _target_score(p) + (0.3 if p == auto_target else 0.0)
+			if s > best_s:
+				best_s = s
+				best = p
+		auto_target = best
+	if auto_target == null:
+		return _last_aim
+	var tp: Vector3 = auto_target.global_position
+	tp.x = clampf(tp.x, -COURT_HX + 0.8, COURT_HX - 0.8)
+	tp.z = clampf(tp.z, -COURT_HZ + 0.8, COURT_HZ - 0.8)
+	tp.y = 0.0
+	_last_aim = tp
+	return tp
+
+
+## TAB: percorre os rivais da esquerda para a direita da tela; depois do ultimo volta ao automatico.
+func _cycle_target() -> void:
+	if match_state != MatchState.PLAYING or human == null or not is_instance_valid(human):
+		return
+	var cands := _enemy_candidates()
+	if cands.is_empty():
+		return
+	var cam := camera
+	cands.sort_custom(func(a, b) -> bool:
+		var ax: float = cam.unproject_position(a.global_position).x if cam != null else a.global_position.z
+		var bx: float = cam.unproject_position(b.global_position).x if cam != null else b.global_position.z
+		return ax < bx)
+	var idx := cands.find(auto_target) if _target_locked else -1
+	if _target_locked and idx == cands.size() - 1:
+		_target_locked = false
+		_target_retarget_t = 0.0
+		_announce("ALVO AUTOMÁTICO", 0.6)
+	else:
+		auto_target = cands[idx + 1]
+		_target_locked = true
+		_announce("ALVO TRAVADO", 0.6)
+	play_sfx("ui_hover")
+
+
+func _build_target_marker() -> void:
+	_target_marker = Node3D.new()
+	_target_marker.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
+	_target_marker_mat = StandardMaterial3D.new()
+	_target_marker_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	_target_marker_mat.albedo_color = YELLOW
+	_target_marker_mat.no_depth_test = true
+	_target_marker_mat.render_priority = 5
+	var cone := MeshInstance3D.new()
+	var cm := CylinderMesh.new()
+	cm.top_radius = 0.3
+	cm.bottom_radius = 0.0
+	cm.height = 0.42
+	cm.radial_segments = 4
+	cm.rings = 1
+	cone.mesh = cm
+	cone.material_override = _target_marker_mat
+	cone.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_target_marker.add_child(cone)
+	_target_marker_label = Label3D.new()
+	_target_marker_label.text = "ALVO"
+	_target_marker_label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+	_target_marker_label.no_depth_test = true
+	_target_marker_label.pixel_size = 0.0075
+	_target_marker_label.font_size = 40
+	_target_marker_label.outline_size = 12
+	_target_marker_label.outline_modulate = Color("#0a1014")
+	_target_marker_label.modulate = YELLOW
+	_target_marker_label.position = Vector3(0, 0.52, 0)
+	_target_marker.add_child(_target_marker_label)
+	add_child(_target_marker)
+	_target_marker.visible = false
+
+
+func _update_target_marker(_delta: float) -> void:
+	if _target_marker == null:
+		return
+	var show := reticle != null and reticle.visible and auto_target != null and is_instance_valid(auto_target) and match_state == MatchState.PLAYING
+	_target_marker.visible = show
+	if not show:
+		return
+	var t := Time.get_ticks_msec() * 0.001
+	var bob := 0.08 * sin(t * 5.0)
+	_target_marker.global_position = auto_target.global_position + Vector3(0.0, 2.35 + bob, 0.0)
+	_target_marker.rotation.y = t * 2.2
+	var cam_d: float = camera.global_position.distance_to(_target_marker.global_position) if camera != null else 14.0
+	var sc := clampf(cam_d / 12.0, 1.0, 2.6)
+	_target_marker.scale = Vector3(sc, sc, sc)
+	var col := Color("#ff7a3d") if _target_locked else YELLOW
+	_target_marker_mat.albedo_color = col
+	_target_marker_label.modulate = col
+	_target_marker_label.text = "ALVO TRAVADO" if _target_locked else "ALVO"
+	_target_marker_label.rotation.y = -_target_marker.rotation.y
+
+
+## ---- camera controlada pelo mouse / analogico direito ------------------
+func _update_pad_camera(delta: float) -> void:
+	if match_state != MatchState.PLAYING:
+		return
+	var stick := Vector2(Input.get_joy_axis(0, JOY_AXIS_RIGHT_X), Input.get_joy_axis(0, JOY_AXIS_RIGHT_Y))
+	if stick.length() < 0.25:
+		return
+	_cam_yaw_goal = clampf(_cam_yaw_goal - stick.x * 2.0 * delta, -CAM_YAW_LIMIT, CAM_YAW_LIMIT)
+	_cam_pitch_goal = clampf(_cam_pitch_goal - stick.y * 1.2 * delta, CAM_PITCH_MIN, CAM_PITCH_MAX)
+
+
+func _apply_camera_orbit(delta: float) -> void:
+	if camera == null or match_state != MatchState.PLAYING:
+		return
+	var k := 1.0 - exp(-8.0 * delta)
+	_cam_yaw = lerpf(_cam_yaw, _cam_yaw_goal, k)
+	_cam_pitch = lerpf(_cam_pitch, _cam_pitch_goal, k)
+	if absf(_cam_yaw) < 0.0004 and absf(_cam_pitch) < 0.0004:
+		return
+	var focus := _camera_focus()
+	if focus == null or not is_instance_valid(focus):
+		return
+	var pivot: Vector3 = focus.global_position + Vector3(0.0, 1.05, 0.0)
+	var xf := camera.global_transform
+	var ry := Basis(Vector3.UP, _cam_yaw)
+	xf.origin = pivot + ry * (xf.origin - pivot)
+	xf.basis = ry * xf.basis
+	var rp := Basis(xf.basis.x.normalized(), _cam_pitch)
+	xf.origin = pivot + rp * (xf.origin - pivot)
+	xf.basis = rp * xf.basis
+	xf.origin.y = maxf(xf.origin.y, 0.9)
+	xf.origin.x = clampf(xf.origin.x, -(COURT_HX + 9.0), COURT_HX + 9.0)
+	xf.origin.z = clampf(xf.origin.z, -(COURT_HZ + 8.0), COURT_HZ + 8.0)
+	camera.global_transform = xf
+
 
 func _mouse_court_point() -> Vector3:
 	var mp := get_viewport().get_mouse_position()
@@ -1860,7 +2799,17 @@ func _button(text: String, primary: bool = false) -> Button:
 	b.add_theme_stylebox_override("hover", _style(hover, TEAL_LIGHT if primary else PANEL_LINE, 1, 4))
 	b.add_theme_stylebox_override("pressed", _style(Color("#1c3b39") if primary else Color("#1a252c"), PANEL_LINE, 1, 4))
 	b.add_theme_stylebox_override("focus", _style(hover, YELLOW, 2, 4))
+	b.mouse_entered.connect(func() -> void: play_sfx("ui_hover"))
+	b.pressed.connect(func() -> void: play_sfx("ui_click"))
 	return b
+
+## Botao seletor: o estado marcado fica claramente destacado (verde + borda clara).
+func _style_toggle(b: Button) -> void:
+	b.add_theme_stylebox_override("pressed", _style(Color("#2a6f66"), TEAL_LIGHT, 2, 4))
+	b.add_theme_stylebox_override("hover_pressed", _style(Color("#318377"), TEAL_LIGHT, 2, 4))
+	b.add_theme_color_override("font_pressed_color", Color("#ffffff"))
+	b.add_theme_color_override("font_hover_pressed_color", Color("#ffffff"))
+
 
 func _panel(bg: Color = PANEL, border: Color = PANEL_LINE, width: int = 1, radius: int = 5) -> PanelContainer:
 	var p := PanelContainer.new()
@@ -1912,6 +2861,24 @@ func _build_hud_engine() -> void:
 	stats_status_label.offset_bottom = -154
 	stats_status_label.visible = false
 	hud_root.add_child(stats_status_label)
+
+
+## Lab de animacao/debug (F7, botao LAB no menu ou --anim-lab).
+func toggle_anim_lab() -> void:
+	if anim_lab != null and is_instance_valid(anim_lab):
+		anim_lab.close()
+		anim_lab = null
+		return
+	if menu_root != null:
+		menu_root.visible = false
+	anim_lab = AnimLabScript.new()
+	anim_lab.game = self
+	anim_lab.connect("closed", _on_anim_lab_closed)
+	add_child(anim_lab)
+
+
+func _on_anim_lab_closed() -> void:
+	anim_lab = null
 
 
 func _toggle_hud_lab() -> void:
@@ -1998,8 +2965,8 @@ func _build_hud() -> void:
 	var cm := _margin(VBoxContainer.new(), 8)
 	cpanel.add_child(cm)
 	var cv := cm.get_child(0) as VBoxContainer
-	cv.add_child(_label("WASD mover   ·   SHIFT correr   ·   MOUSE mirar   ·   LMB toque=arremesso / segurar=Força   ·   RMB pegar / finta (na carga)", 11, TEXT, HORIZONTAL_ALIGNMENT_CENTER, body_font))
-	cv.add_child(_label("ESPAÇO pular · C esquiva · V estilo smear (Blink/Echo) · F tapa (1 MP) · Q passar · E especial · TAB trocar", 11, MUTED, HORIZONTAL_ALIGNMENT_CENTER, body_font))
+	cv.add_child(_label("WASD mover   ·   SHIFT correr   ·   MOUSE câmera   ·   mira automática   ·   LMB toque=arremesso / segurar=Força   ·   RMB pegar / finta (na carga)", 11, TEXT, HORIZONTAL_ALIGNMENT_CENTER, body_font))
+	cv.add_child(_label("ESPAÇO pular · C esquiva · V estilo smear (Blink/Echo) · F tapa (1 MP) · Q passar · E especial · TAB trocar alvo · R trocar interno", 11, MUTED, HORIZONTAL_ALIGNMENT_CENTER, body_font))
 
 	var ann_center := CenterContainer.new()
 	ann_center.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
@@ -2089,7 +3056,7 @@ func _update_hud() -> void:
 			hp_bars[t][i].value = p.hp if alive else 0
 			hp_texts[t][i].text = "%d/%d" % [int(p.hp), int(max_hp)] if alive else "KO"
 			var prefix := "▶ " if t == 0 and p == human else "  "
-			name_labels[t][i].text = prefix + (("INTERNO %d" if t == 0 else "RIVAL %d") % (i + 1))
+			name_labels[t][i].text = prefix + (("INTERNO %d" % (i + 1)) if t == 0 else ("%s %d" % [rival_label(), i + 1]))
 			name_labels[t][i].add_theme_color_override("font_color",
 				(YELLOW if t == 0 and p == human else (TEXT if alive else Color("#59656e"))))
 	_update_time_label()
@@ -2100,7 +3067,7 @@ func _update_time_label() -> void:
 	if timer_label == null:
 		return
 	var secs := int(ceil(maxf(0.0, time_left)))
-	timer_label.text = "%d:%02d" % [secs / 60, secs % 60]
+	timer_label.text = ("MS %d:%02d" if sudden_death else "%d:%02d") % [secs / 60, secs % 60]
 
 func _update_special() -> void:
 	if special_hint == null or human == null:
@@ -2125,6 +3092,76 @@ func _announce(text: String, duration: float) -> void:
 	announce_label.visible = true
 	announce_label.modulate.a = 1.0
 	_announce_timer = duration
+	_pop_label(announce_label)
+
+## Entrada animada de painel: fade + escala com sobrepasso; no menu, as linhas entram escalonadas.
+const MENU_TIPS := [
+	"DICA · RMB no instante do impacto pega a bola (CATCH) e carrega o especial.",
+	"DICA · Segure LMB para carregar o arremesso de Força; RMB durante a carga é uma finta.",
+	"DICA · C esquiva e F aplica o TAPA: tempo certo vale mais que correr.",
+	"DICA · Q passa para o aliado alinhado com a mira; externos recolhem bolas e passam de volta.",
+	"DICA · Com 4 cargas e a bola na mão, E dispara o SUPER BALL STRIKE nos 3 rivais.",
+	"DICA · No torneio cada rival tem fichas diferentes: STR, DEF, AGI e SAG mudam o jogo.",
+	"DICA · Empate no tempo vai para MORTE SÚBITA: quem perder HP primeiro cai.",
+	"DICA · Controle: analógico esquerdo move, direito gira a câmera, R3 troca alvo, A arremessa, X catch, B esquiva, Y passa.",
+]
+
+
+## Dicas do menu: trocam sozinhas com fade.
+func _update_tip(delta: float) -> void:
+	if _tip_label == null or not is_instance_valid(_tip_label):
+		return
+	_tip_timer -= delta
+	if _tip_timer > 0.0:
+		return
+	_tip_timer = 5.5
+	_tip_label.text = String(MENU_TIPS[_tip_index % MENU_TIPS.size()])
+	_tip_index += 1
+	_tip_label.modulate.a = 0.0
+	create_tween().tween_property(_tip_label, "modulate:a", 1.0, 0.5)
+
+
+func _animate_panel_in(panel: Control, stagger: bool) -> void:
+	if panel == null or not is_instance_valid(panel) or not is_inside_tree():
+		return
+	panel.pivot_offset = panel.size * 0.5
+	panel.modulate.a = 0.0
+	panel.scale = Vector2(0.94, 0.94)
+	var tw := create_tween().set_parallel(true).set_pause_mode(Tween.TWEEN_PAUSE_PROCESS)
+	tw.tween_property(panel, "modulate:a", 1.0, 0.22)
+	tw.tween_property(panel, "scale", Vector2.ONE, 0.32).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
+	if stagger:
+		var box := panel.get_child(0).get_child(0) if panel.get_child_count() > 0 and panel.get_child(0).get_child_count() > 0 else null
+		if box != null:
+			var i := 0
+			for c in box.get_children():
+				if c is CanvasItem:
+					c.modulate.a = 0.0
+					tw.tween_property(c, "modulate:a", 1.0, 0.24).set_delay(0.05 + 0.022 * i)
+					i += 1
+
+
+## "Pop" de texto: escala maior que volta ao normal (anuncios, placares).
+func _pop_label(label: Control) -> void:
+	if label == null or not is_instance_valid(label):
+		return
+	label.pivot_offset = label.size * 0.5
+	label.scale = Vector2(1.28, 1.28)
+	var tw := create_tween().set_pause_mode(Tween.TWEEN_PAUSE_PROCESS)
+	tw.tween_property(label, "scale", Vector2.ONE, 0.2).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
+
+
+## Camera panoramica lenta em volta da arena enquanto o menu esta aberto.
+func _menu_orbit(delta: float) -> void:
+	if camera == null or not is_instance_valid(camera):
+		return
+	_menu_orbit_t += delta * 0.11
+	var r := 26.0
+	var pos := Vector3(cos(_menu_orbit_t) * r, 34.0 + sin(_menu_orbit_t * 0.7) * 3.0, sin(_menu_orbit_t) * r * 0.8)
+	camera.global_position = pos
+	camera.look_at(Vector3(0.0, -1.0, 0.0), Vector3.UP)
+	camera.fov = 52.0
+
 
 func _build_menu() -> void:
 	menu_root = _make_root(20)
@@ -2138,8 +3175,9 @@ func _build_menu() -> void:
 	center.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	menu_root.add_child(center)
 	var panel := _panel(PANEL, PANEL_LINE, 2, 6)
-	panel.custom_minimum_size = Vector2(790, 600)
+	panel.custom_minimum_size = Vector2(790, 820)
 	center.add_child(panel)
+	_menu_panel = panel
 	var margin := _margin(VBoxContainer.new(), 30)
 	panel.add_child(margin)
 	var v := margin.get_child(0) as VBoxContainer
@@ -2150,16 +3188,74 @@ func _build_menu() -> void:
 	v.add_child(title)
 	v.add_child(_label("3 INTERNOS + 3 EXTERNOS  ·  HP  ·  CATCH  ·  ESPECIAL", 13, YELLOW, HORIZONTAL_ALIGNMENT_CENTER, title_font))
 	v.add_child(_label("Mecânicas baseadas em Battle Dodgeball (SNES)", 11, MUTED, HORIZONTAL_ALIGNMENT_CENTER, body_font))
+	_tip_label = _label("", 12, TEAL_LIGHT, HORIZONTAL_ALIGNMENT_CENTER, body_font)
+	v.add_child(_tip_label)
+
+	v.add_child(_label("PERSONAGEM", 10, TEAL_LIGHT, HORIZONTAL_ALIGNMENT_LEFT, title_font))
+	var char_row := HBoxContainer.new()
+	char_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	char_row.add_theme_constant_override("separation", 8)
+	v.add_child(char_row)
+	var char_group := ButtonGroup.new()
+	_character_buttons.clear()
+	for cid in PLAYER_CHARACTERS:
+		var character_id := String(cid)
+		var cfg: Dictionary = PLAYER_CHARACTERS[cid]
+		var char_btn := _button(String(cfg.name), false)
+		char_btn.toggle_mode = true
+		char_btn.button_group = char_group
+		_style_toggle(char_btn)
+		char_btn.custom_minimum_size = Vector2(150, 34)
+		char_btn.add_theme_font_size_override("font_size", 12)
+		char_btn.button_pressed = character_id == human_character
+		char_btn.toggled.connect(func(on: bool) -> void:
+			if on:
+				_select_human_character(character_id)
+		)
+		char_row.add_child(char_btn)
+		_character_buttons[character_id] = char_btn
+	_character_stats = _label("", 11, MUTED, HORIZONTAL_ALIGNMENT_CENTER, body_font)
+	v.add_child(_character_stats)
+	_refresh_character_stats()
+
+	v.add_child(_label("PARTIDA", 10, TEAL_LIGHT, HORIZONTAL_ALIGNMENT_LEFT, title_font))
+	_mode_buttons = _option_row(v, "MODO", MatchSettingsScript.MODES.map(func(m): return String(m.name)),
+		0 if settings.mode == MatchSettingsScript.MODE_EXHIBITION else 1, func(i: int) -> void:
+			settings.mode = String(MatchSettingsScript.MODES[i].id)
+			settings.save()
+			_refresh_mode_info())
+	_diff_buttons = _option_row(v, "IA", MatchSettingsScript.DIFFICULTIES.map(func(d): return String(d.name)),
+		settings.difficulty_index, func(i: int) -> void:
+			settings.difficulty_index = i
+			settings.save()
+			_refresh_mode_info())
+	_time_buttons = _option_row(v, "TEMPO", MatchSettingsScript.TIME_OPTIONS.map(func(s): return "%d:%02d" % [int(s) / 60, int(s) % 60]),
+		settings.time_index, func(i: int) -> void:
+			settings.time_index = i
+			settings.save()
+			_refresh_mode_info())
+	_option_row(v, "ARENA", ArenaThemesScript.names(), settings.arena_index, func(i: int) -> void:
+		settings.arena_index = i
+		settings.save()
+		set_arena(i))
+	_option_row(v, "BOLA", BallPresetsScript.names(), settings.ball_index, func(i: int) -> void:
+		settings.ball_index = i
+		settings.save()
+		if options_menu != null:
+			options_menu.apply_ball_preset(BallPresetsScript.PRESETS[i].colors))
+	_mode_info = _label("", 12, YELLOW, HORIZONTAL_ALIGNMENT_CENTER, body_font)
+	v.add_child(_mode_info)
+	_refresh_mode_info()
 
 	var rules := VBoxContainer.new()
 	rules.add_theme_constant_override("separation", 3)
 	var rule_lines := [
 		"Cada time tem 3 internos (com HP) e 3 externos de apoio nas laterais.",
-		"Zere o HP dos 3 internos rivais. Se o tempo acabar, vence quem tiver mais HP interno.",
+		"Zere o HP dos 3 internos rivais. No tempo, vence quem tiver mais HP; empate vai para MORTE SÚBITA.",
 		"RMB no timing certo = CATCH: anula o dano, pega a bola e ganha 1 carga de especial.",
 		"Com 4 cargas e a bola na mão, E dispara o SUPER BALL STRIKE nos 3 internos rivais.",
 		"TAB troca o interno controlado. Os externos recolhem bolas e passam ou atacam.",
-		"6 bolas em jogo. Partida de 3:00."
+		"2 bolas em jogo. Torneio: vença os 5 times para ser campeão."
 	]
 	for line in rule_lines:
 		var l := _label("• " + line, 13, TEXT, HORIZONTAL_ALIGNMENT_LEFT, body_font)
@@ -2173,14 +3269,56 @@ func _build_menu() -> void:
 	buttons.add_theme_constant_override("separation", 14)
 	v.add_child(buttons)
 	menu_play_button = _button("JOGAR", true)
-	menu_play_button.pressed.connect(start_match)
+	menu_play_button.pressed.connect(_on_play_pressed)
 	buttons.add_child(menu_play_button)
 	var options_btn := _button("OPÇÕES", false)
 	options_btn.pressed.connect(open_options)
 	buttons.add_child(options_btn)
+	var lab_btn := _button("LAB (F7)", false)
+	lab_btn.pressed.connect(toggle_anim_lab)
+	buttons.add_child(lab_btn)
 	var quit := _button("SAIR", false)
 	quit.pressed.connect(func(): get_tree().quit())
 	buttons.add_child(quit)
+
+func _select_human_character(character_id: String) -> void:
+	if not PLAYER_CHARACTERS.has(character_id):
+		return
+	human_character = character_id
+	settings.character = character_id
+	settings.save()
+	_apply_human_character()
+	_refresh_character_stats()
+
+
+func _apply_human_character() -> void:
+	if human == null or not is_instance_valid(human):
+		return
+	var cfg: Dictionary = PLAYER_CHARACTERS.get(human_character, PLAYER_CHARACTERS["block"])
+	human.set_character_visual(String(cfg.model))
+	set_character_profile(human.name, String(cfg.profile))
+	# O mummy e unico: se o humano escolhe o mummy, o rival vira bloco;
+	# nas outras escolhas o rival volta a ser o mummy.
+	var rival = inner_team[1][0] if inner_team.size() > 1 and inner_team[1].size() > 0 else null
+	if rival != null and is_instance_valid(rival):
+		var rival_model := "block" if String(cfg.model) == "mummy" else "mummy"
+		rival.set_character_visual(rival_model)
+		set_character_profile(rival.name, "balanced" if rival_model == "block" else "duelist")
+
+
+func _refresh_character_stats() -> void:
+	if _character_stats == null:
+		return
+	var cfg: Dictionary = PLAYER_CHARACTERS.get(human_character, PLAYER_CHARACTERS["block"])
+	var profile = STATS_PROFILES.get(String(cfg.profile), PROFILE_BALANCED)
+	var hp: int = StatsRules.max_hp(int(profile.defense))
+	var run: float = StatsRules.run_speed(int(profile.agility))
+	var provisional := " (provisório)" if human_character in ["badboon", "ronin"] else ""
+	_character_stats.text = "%s%s  ·  STR %d  DEF %d  AGI %d  SAG %d  ·  HP %d  ·  corrida %.1f m/s" % [
+		String(profile.display_name), provisional,
+		int(profile.strength), int(profile.defense), int(profile.agility), int(profile.sagacity),
+		hp, run]
+
 
 func _build_result() -> void:
 	result_root = _make_root(21)
@@ -2194,8 +3332,9 @@ func _build_result() -> void:
 	center.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	result_root.add_child(center)
 	var panel := _panel(PANEL, PANEL_LINE, 2, 6)
-	panel.custom_minimum_size = Vector2(600, 360)
+	panel.custom_minimum_size = Vector2(680, 440)
 	center.add_child(panel)
+	_result_panel = panel
 	var m := _margin(VBoxContainer.new(), 30)
 	panel.add_child(m)
 	var v := m.get_child(0) as VBoxContainer
@@ -2205,6 +3344,9 @@ func _build_result() -> void:
 	v.add_child(result_title)
 	result_sub = _label("", 15, TEXT, HORIZONTAL_ALIGNMENT_CENTER, body_font)
 	v.add_child(result_sub)
+	result_stats = _label("", 12, MUTED, HORIZONTAL_ALIGNMENT_CENTER, body_font)
+	result_stats.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	v.add_child(result_stats)
 	var buttons := HBoxContainer.new()
 	buttons.alignment = BoxContainer.ALIGNMENT_CENTER
 	buttons.add_theme_constant_override("separation", 12)
@@ -2212,6 +3354,7 @@ func _build_result() -> void:
 	var again := _button("JOGAR DE NOVO", true)
 	again.pressed.connect(start_match)
 	buttons.add_child(again)
+	result_again = again
 	var menu := _button("MENU", false)
 	menu.pressed.connect(return_to_menu)
 	buttons.add_child(menu)
@@ -2230,6 +3373,7 @@ func _build_pause() -> void:
 	var panel := _panel(PANEL, PANEL_LINE, 2, 6)
 	panel.custom_minimum_size = Vector2(700, 270)
 	center.add_child(panel)
+	_pause_panel = panel
 	var m := _margin(VBoxContainer.new(), 26)
 	panel.add_child(m)
 	var v := m.get_child(0) as VBoxContainer
@@ -2243,9 +3387,15 @@ func _build_pause() -> void:
 	var cont := _button("CONTINUAR", true)
 	cont.pressed.connect(func(): _set_paused(false))
 	buttons.add_child(cont)
+	var restart_btn := _button("REINICIAR", false)
+	restart_btn.pressed.connect(func(): start_match())
+	buttons.add_child(restart_btn)
 	var options_btn := _button("OPÇÕES", false)
 	options_btn.pressed.connect(open_options)
 	buttons.add_child(options_btn)
+	var lab_btn := _button("LAB (F7)", false)
+	lab_btn.pressed.connect(toggle_anim_lab)
+	buttons.add_child(lab_btn)
 	var menu := _button("MENU", false)
 	menu.pressed.connect(return_to_menu)
 	buttons.add_child(menu)
@@ -2260,109 +3410,15 @@ func _set_ignore_mouse(node: Node) -> void:
 # áudio sintetizado (com pool de canais para não cortar sons simultâneos)
 # ============================================================
 func _build_audio() -> void:
-	_add_sfx("throw", 0.14, func(t: float) -> float:
-		return (sin(TAU * (700.0 - 400.0 * t) * t) * 0.2 + randf_range(-1, 1) * 0.12) * exp(-t * 24.0)
-	)
-	_add_sfx("hit", 0.22, func(t: float) -> float:
-		return (sin(TAU * 105.0 * t) * 0.5 + randf_range(-1, 1) * 0.25) * exp(-t * 18.0)
-	)
-	_add_sfx("bounce", 0.16, func(t: float) -> float:
-		var thump := sin(TAU * (118.0 - 50.0 * t) * t) * 0.42
-		var noise := randf_range(-1, 1) * 0.16 * exp(-t * 55.0)
-		return (thump + noise) * exp(-t * 24.0)
-	)
-	_add_sfx("catch", 0.12, func(t: float) -> float:
-		return (sin(TAU * 560.0 * t) * 0.22 + sin(TAU * 840.0 * t) * 0.12) * exp(-t * 25.0)
-	)
-	_add_sfx("pass", 0.1, func(t: float) -> float:
-		return sin(TAU * 420.0 * t) * 0.16 * exp(-t * 22.0)
-	)
-	_add_sfx("pickup", 0.1, func(t: float) -> float:
-		return sin(TAU * 720.0 * t) * 0.16 * exp(-t * 28.0)
-	)
-	_add_sfx("special", 0.55, func(t: float) -> float:
-		var env := exp(-t * 4.0)
-		return (sin(TAU * (220.0 + 660.0 * t) * t) * 0.3 + randf_range(-1, 1) * 0.06) * env
-	)
-	_add_sfx("start", 0.3, func(t: float) -> float:
-		return sin(TAU * (440.0 + 380.0 * t) * t) * 0.2 * minf(t * 30.0, 1.0) * exp(-t * 6.0)
-	)
-	_add_sfx("win", 0.5, func(t: float) -> float:
-		var notes: Array[float] = [523.25, 659.25, 783.99, 1046.5]
-		var idx := mini(int(t / 0.12), notes.size() - 1)
-		return sin(TAU * notes[idx] * t) * 0.2 * exp(-t * 5.0)
-	)
-	_add_sfx("lose", 0.5, func(t: float) -> float:
-		var notes: Array[float] = [392.0, 329.63, 261.63, 196.0]
-		var idx := mini(int(t / 0.13), notes.size() - 1)
-		return sin(TAU * notes[idx] * t) * 0.2 * exp(-t * 5.0)
-	)
-	_add_sfx("dodge", 0.16, func(t: float) -> float:
-		var air := randf_range(-1, 1) * 0.26 * sin(minf(t / 0.16, 1.0) * PI)
-		var sweep := sin(TAU * (320.0 + 480.0 * t) * t) * 0.14 * exp(-t * 16.0)
-		return air + sweep
-	)
-	_add_sfx("parry", 0.24, func(t: float) -> float:
-		var clang := (sin(TAU * 980.0 * t) * 0.28 + sin(TAU * 1470.0 * t) * 0.20 + sin(TAU * 2210.0 * t) * 0.12) * exp(-t * 18.0)
-		var punch := sin(TAU * (150.0 - 90.0 * t) * t) * 0.45 * exp(-t * 24.0)
-		return clang + punch
-	)
-	_add_sfx("volley", 0.18, func(t: float) -> float:
-		var snap := (sin(TAU * (1100.0 - 750.0 * t) * t) * 0.28 + randf_range(-1, 1) * 0.22 * exp(-t * 45.0)) * exp(-t * 22.0)
-		var sub := sin(TAU * (180.0 - 110.0 * t) * t) * 0.36 * exp(-t * 20.0)
-		return snap + sub
-	)
-	_add_sfx("power_throw", 0.26, func(t: float) -> float:
-		var boom := sin(TAU * (165.0 - 115.0 * t) * t) * 0.52 * exp(-t * 14.0)
-		var whoosh := (sin(TAU * (520.0 - 320.0 * t) * t) * 0.22 + randf_range(-1, 1) * 0.20) * exp(-t * 18.0)
-		return boom + whoosh
-	)
-	_add_sfx("feint", 0.09, func(t: float) -> float:
-		return sin(TAU * (640.0 - 280.0 * t) * t) * 0.22 * exp(-t * 36.0)
-	)
-	_add_sfx("ko", 0.48, func(t: float) -> float:
-		var sub_drop := sin(TAU * (135.0 * exp(-t * 3.8)) * t) * 0.58 * exp(-t * 5.2)
-		var crack := randf_range(-1, 1) * 0.35 * exp(-t * 38.0)
-		return sub_drop + crack
-	)
+	if _sfx_bank == null:
+		_sfx_bank = SfxBankScript.new()
+		_sfx_bank.name = "SfxBank"
+		add_child(_sfx_bank)
+		_sfx_bank.build_defaults()
 
-func _add_sfx(sfx_name: String, duration: float, gen: Callable) -> void:
-	var rate := 22050
-	var count := int(duration * rate)
-	var bytes := PackedByteArray()
-	bytes.resize(count * 2)
-	for i in range(count):
-		var t := float(i) / float(rate)
-		var s: float = clampf(gen.call(t), -0.95, 0.95)
-		bytes.encode_s16(i * 2, int(s * 32767.0))
-	var stream := AudioStreamWAV.new()
-	stream.format = AudioStreamWAV.FORMAT_16_BITS
-	stream.mix_rate = rate
-	stream.stereo = false
-	stream.data = bytes
-	var pool: Array[AudioStreamPlayer] = []
-	for _k in range(SFX_POOL_SIZE):
-		var player := AudioStreamPlayer.new()
-		player.stream = stream
-		player.volume_db = -10.0
-		add_child(player)
-		pool.append(player)
-	_audio_pools[sfx_name] = pool
-	_audio_idx[sfx_name] = 0
-
-func play_sfx(sfx_name: String, pitch: float = -1.0) -> void:
-	if not _audio_pools.has(sfx_name):
-		return
-	var pool: Array = _audio_pools[sfx_name]
-	var idx: int = _audio_idx[sfx_name]
-	var p: AudioStreamPlayer = pool[idx]
-	_audio_idx[sfx_name] = (idx + 1) % pool.size()
-	if p:
-		if pitch >= 0.0:
-			p.pitch_scale = pitch
-		else:
-			p.pitch_scale = randf_range(0.96, 1.05) if sfx_name in ["throw", "hit", "pickup", "pass"] else 1.0
-		p.play()
+func play_sfx(sfx_name: String, pitch: float = -1.0, pos = null) -> void:
+	if _sfx_bank != null:
+		_sfx_bank.play(sfx_name, pitch, pos, audio)
 
 # ============================================================
 # captura / testes
@@ -2985,1487 +4041,23 @@ func _filter_persist_read() -> void:
 	print("FILTER_PERSIST ok=%s" % ok)
 	get_tree().quit(0 if ok else 1)
 
+var _debug_tools: RefCounted = null
+
+
+## Ferramentas de debug/teste vivem em scripts/debug/main_debug_tools.gd (carregadas sob demanda).
+func _dbg() -> RefCounted:
+	if _debug_tools == null:
+		_debug_tools = load("res://scripts/debug/main_debug_tools.gd").new(self)
+	return _debug_tools
+
 
 func _handle_cmdline() -> void:
-	var args := OS.get_cmdline_user_args()
-	if args.has("--hud-lab"):
-		await get_tree().create_timer(0.25).timeout
-		_toggle_hud_lab()
-		return
-	if args.has("--capture-menu"):
-		await get_tree().create_timer(1.2).timeout
-		await _capture("menu")
-		await get_tree().create_timer(0.2).timeout
-		get_tree().quit()
-		return
-	if args.has("--capture-player"):
-		start_match()
-		await get_tree().create_timer(0.8).timeout
-		Input.warp_mouse(get_viewport().get_visible_rect().size * Vector2(0.58, 0.52))
-		await get_tree().create_timer(0.4).timeout
-		await _capture("player")
-		await get_tree().create_timer(0.2).timeout
-		get_tree().quit()
-		return
-	if args.has("--capture-game"):
-		_autoplay = true
-		start_match()
-		await get_tree().create_timer(2.5).timeout
-		await _capture("game_1")
-		await get_tree().create_timer(2.4).timeout
-		await _capture("game_2")
-		await get_tree().create_timer(0.2).timeout
-		get_tree().quit()
-		return
-	if args.has("--guardian-demo"):
-		_autoplay = true
-		start_match()
-		await get_tree().create_timer(16.0).timeout
-		get_tree().quit()
-		return
-	if args.has("--capture-mummy"):
-		_autoplay = true
-		start_match()
-		await get_tree().create_timer(0.6).timeout
-		_capture_focus = inner_team[1][0]
-		_snap_camera()
-		await get_tree().create_timer(7.0).timeout
-		get_tree().quit()
-		return
-	if args.has("--capture-mummy-match"):
-		_autoplay = true
-		start_match()
-		await get_tree().create_timer(1.0).timeout
-		_capture_focus = inner_team[1][0]
-		_snap_camera()
-		await get_tree().create_timer(120.0).timeout
-		get_tree().quit()
-		return
-	if args.has("--showcase-dodge"):
-		_autoplay = true
-		start_match()
-		await get_tree().create_timer(1.0).timeout
-		var md = inner_team[1][0]
-		var spawn: Vector3 = inner_spawns[1][0]
-		_capture_focus = md
-		var cam2 := Camera3D.new()
-		cam2.fov = 48.0
-		add_child(cam2)
-		cam2.global_position = spawn + Vector3(0, 3.2, 9.0)
-		cam2.look_at(spawn + Vector3(0, 1.0, 0), Vector3.UP)
-		cam2.current = true
-		var t := 0.0
-		var next_dash := 2.0
-		while t < 60.0:
-			await get_tree().create_timer(0.5).timeout
-			t += 0.5
-			if t >= next_dash:
-				if is_instance_valid(md):
-					md.reset_for_match(spawn)
-					md.force_mummy_dash()
-				next_dash += 9.0
-		get_tree().quit()
-		return
-	if args.has("--showcase-dodge-slow"):
-		_autoplay = true
-		start_match()
-		await get_tree().create_timer(1.0).timeout
-		var md = inner_team[1][0]
-		var dashes := 10
-		var start := Vector3(-8.0, 0.03, 0.0)
-		_capture_focus = md
-		md.global_position = start
-		var box := AABB()
-		var has_box := false
-		for _m in md.find_children("*", "MeshInstance3D", true, false):
-			var _mi := _m as MeshInstance3D
-			if _mi == null or _mi.mesh == null:
-				continue
-			var _b: AABB = _mi.global_transform * _mi.mesh.get_aabb()
-			if not has_box:
-				box = _b
-				has_box = true
-			else:
-				box = box.merge(_b)
-		var focus_pos: Vector3 = md.global_position + Vector3(0, 1.0, 0)
-		if has_box:
-			focus_pos = box.get_center()
-		var cam2 := Camera3D.new()
-		cam2.fov = 42.0
-		add_child(cam2)
-		cam2.global_position = focus_pos + Vector3(0, 2.0, 6.0)
-		cam2.look_at(focus_pos + Vector3(0, 0.1, 0), Vector3.UP)
-		cam2.current = true
-		for i in range(dashes):
-			md.global_position = start
-			md.velocity = Vector3.ZERO
-			await get_tree().create_timer(1.2).timeout
-			Engine.time_scale = 0.18
-			md.force_mummy_dash()
-			await get_tree().create_timer(2.6, true, false, true).timeout
-			Engine.time_scale = 1.0
-			await get_tree().create_timer(1.8).timeout
-		await get_tree().create_timer(1.0).timeout
-		get_tree().quit()
-		return
-	if args.has("--audit-mummy"):
-		_autoplay = true
-		start_match()
-		await get_tree().create_timer(0.9).timeout
-		var m = inner_team[1][0]
-		_capture_focus = m
-		_snap_camera()
-		m.set_physics_process(false)
-		m.collision_layer = 0
-		var layer := CanvasLayer.new()
-		add_child(layer)
-		var bar := ColorRect.new()
-		bar.position = Vector2(0, 168)
-		bar.size = Vector2(get_viewport().get_visible_rect().size.x, 74)
-		bar.color = Color(0.04, 0.07, 0.09, 0.88)
-		layer.add_child(bar)
-		var label := Label.new()
-		label.position = Vector2(0, 168)
-		label.size = Vector2(get_viewport().get_visible_rect().size.x, 74)
-		label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-		label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-		label.add_theme_font_size_override("font_size", 38)
-		label.add_theme_color_override("font_color", YELLOW)
-		label.add_theme_color_override("font_outline_color", INK)
-		label.add_theme_constant_override("outline_size", 8)
-		layer.add_child(label)
-		var states := [
-			["0137_00", "IDLE", 1.4, true, 1.0],
-			["0137_01", "CORRIDA (1.25x)", 1.4, true, 1.25],
-			["0137_11", "ATAQUE / DISPARO", 1.6, false, 1.0],
-			["0137_10", "RECEBER DANO", 1.4, false, 1.0],
-			["0137_32", "PARRY / TAPA", 1.6, false, 1.0],
-			["0137_12", "SEGURAR / BLOQUEAR", 1.6, false, 1.0],
-			["0137_30", "DERROTADO / TIME OUT", 2.6, false, 1.0],
-			["0137_50", "DANÇA DA VITÓRIA", 3.0, true, 1.0],
-		]
-		for s in states:
-			label.text = str(s[0]) + "  —  " + str(s[1])
-			m.mummy_audit_play(str(s[0]), s[3], s[4])
-			await get_tree().create_timer(s[2]).timeout
-		get_tree().quit()
-		return
-	if args.has("--sim"):
-		_autoplay = true
-		start_match()
-		Engine.time_scale = 4.0
-		var deadline := Time.get_ticks_msec() + 80000
-		while match_state == MatchState.PLAYING and Time.get_ticks_msec() < deadline:
-			await get_tree().create_timer(0.35).timeout
-		var a0 := _alive_inner(0)
-		var a1 := _alive_inner(1)
-		var h0 := _team_hp(0)
-		var h1 := _team_hp(1)
-		var title := result_title.text if result_title else ""
-		var ok := match_state == MatchState.RESULT
-		print("SIM_RESULT ok=%s state=%d inner0=%d inner1=%d hp0=%d hp1=%d time=%.1f title=%s" % [ok, match_state, a0, a1, int(h0), int(h1), time_left, title])
-		await get_tree().create_timer(0.7).timeout
-		get_tree().quit(0 if ok else 1)
-		return
-	if args.has("--capture-vfx"):
-		start_match()
-		human.debug_sprint = true
-		await get_tree().create_timer(0.4).timeout
-		_send_key(KEY_A, true)
-		await get_tree().create_timer(0.18).timeout
-		await _capture("vfx_ramps")
-		await get_tree().create_timer(0.8).timeout
-		await _capture("vfx_dash")
-		await get_tree().create_timer(0.6).timeout
-		_send_key(KEY_A, false)
-		human.debug_sprint = false
-		spawn_impact_vfx(human.global_position + Vector3(0.0, 1.0, 1.5), 6.0)
-		await get_tree().create_timer(0.18).timeout
-		await _capture("vfx_impact")
-		if _atmo and _atmo.has_method("burst"):
-			_atmo.burst()
-		await get_tree().create_timer(0.35).timeout
-		await _capture("vfx_wind")
-		await get_tree().create_timer(0.3).timeout
-		get_tree().quit()
-		return
-	if args.has("--capture-trail"):
-		start_match()
-		human.debug_sprint = true
-		await get_tree().create_timer(0.5).timeout
-		_send_key(KEY_A, true)
-		await get_tree().create_timer(1.0).timeout
-		await _capture("trail_1")
-		await get_tree().create_timer(0.8).timeout
-		await _capture("trail_2")
-		await get_tree().create_timer(0.6).timeout
-		_send_key(KEY_A, false)
-		human.debug_sprint = false
-		await get_tree().create_timer(0.5).timeout
-		await _capture("trail_3")
-		await get_tree().create_timer(0.2).timeout
-		get_tree().quit()
-		return
-	if args.has("--input-test"):
-		_test_input.call_deferred()
-		return
-	if args.has("--ko-test"):
-		_test_ko.call_deferred()
-		return
-	if args.has("--capture-ball"):
-		_capture_ball_anim.call_deferred()
-		return
-	if args.has("--capture-ball-fx"):
-		_capture_ball_fx.call_deferred()
-		return
-	if args.has("--camera-test"):
-		_test_camera.call_deferred()
-		return
-	if args.has("--camera-audit"):
-		_camera_audit.call_deferred()
-		return
-	if args.has("--capture-camera"):
-		_capture_camera_ab.call_deferred()
-		return
-	if args.has("--capture-camera-profiles"):
-		_capture_camera_profiles.call_deferred()
-		return
-	if args.has("--capture-options"):
-		_capture_options.call_deferred()
-		return
-	if args.has("--filter-test"):
-		_test_filters.call_deferred()
-		return
-	if args.has("--capture-filter"):
-		_capture_filter_stills.call_deferred()
-		return
-	if args.has("--filter-demo"):
-		_run_filter_demo.call_deferred()
-		return
-	if args.has("--filter-slider-demo"):
-		_run_filter_slider_demo.call_deferred()
-		return
-	if args.has("--filter-reference-source"):
-		_capture_filter_reference_source.call_deferred()
-		return
-	if args.has("--filter-reference"):
-		_capture_filter_reference_outputs.call_deferred()
-		return
-	if args.has("--filter-sweep"):
-		_capture_filter_sweep.call_deferred()
-		return
-	if args.has("--capture-filter-reticle"):
-		_capture_filter_reticle.call_deferred()
-		return
-	if args.has("--filter-resolutions"):
-		_capture_filter_resolutions.call_deferred()
-		return
-	if args.has("--filter-bench"):
-		_run_filter_bench.call_deferred()
-		return
-	if args.has("--filter-bench-ref"):
-		_run_filter_bench_reference.call_deferred()
-		return
-	if args.has("--filter-preview-test"):
-		_test_filter_preview_animation.call_deferred()
-		return
-	if args.has("--filter-layout"):
-		_debug_filter_layout.call_deferred()
-		return
-	if args.has("--filter-persist-write"):
-		_filter_persist_write.call_deferred()
-		return
-	if args.has("--filter-persist-read"):
-		_filter_persist_read.call_deferred()
-		return
-	if args.has("--capture-filter-ab"):
-		_capture_filter_ab.call_deferred()
-		return
-	if args.has("--smear-all"):
-		_test_smear_all.call_deferred()
-		return
-	if args.has("--hit-test"):
-		_test_real_hit.call_deferred()
-		return
-	if args.has("--gameplay-test"):
-		push_warning("--gameplay-test é legado; use scripts/tests/physical_gameplay_test.gd")
-		print("GAMEPLAY_TEST_LEGACY use: godot --headless --path . --script res://scripts/tests/physical_gameplay_test.gd")
-		get_tree().quit(2)
-		return
-	if args.has("--hitstop-test"):
-		_test_hitstop.call_deferred()
-		return
-	if args.has("--parry-test"):
-		_test_parry.call_deferred()
-		return
-	if args.has("--dodge-test"):
-		_test_human_dodge.call_deferred()
-		return
+	await _dbg()._handle_cmdline()
 
-
-func _test_input() -> void:
-	start_match()
-	for p in players:
-		if p != human:
-			p.set_physics_process(false)
-	await get_tree().create_timer(0.5).timeout
-	var start_pos: Vector3 = human.global_position
-	_send_key(KEY_W, true)
-	await get_tree().create_timer(0.45).timeout
-	_send_key(KEY_W, false)
-	await get_tree().create_timer(0.1).timeout
-	var moved: float = human.global_position.distance_to(start_pos)
-
-	# arremesso
-	var b = balls[0]
-	b.capture(human)
-	human.has_ball = true
-	human.held_ball = b
-	human._held_mesh.visible = true
-	aim_point = inner_team[1][0].global_position
-	_send_mouse_click()
-	await get_tree().create_timer(0.35).timeout
-	var thrown: bool = not human.has_ball
-
-	# catch via input (RMB) + carga de especial
-	human.has_ball = false
-	human.held_ball = null
-	human._held_mesh.visible = false
-	human.catch_cd = 0.0
-	human.special_points = 0
-	var catch_ball_obj = balls[1]
-	catch_ball_obj.team = 1
-	var hp_before: float = human.hp
-	_send_mouse_right_click()
-	await get_tree().create_timer(0.1).timeout
-	on_ball_hit(human, catch_ball_obj, human.global_position + Vector3(0, 1, 0))
-	await get_tree().process_frame
-	var caught: bool = human.hp == hp_before and human.has_ball and human.special_points == 1
-
-	# especial
-	var target = inner_team[1][1]
-	var enemy_hp_before: float = target.hp
-	human.special_points = 4
-	var special_ball = balls[2]
-	special_ball.capture(human)
-	human.has_ball = true
-	human.held_ball = special_ball
-	human._held_mesh.visible = true
-	_send_key(KEY_E, true)
-	await get_tree().create_timer(0.1).timeout
-	_send_key(KEY_E, false)
-	await get_tree().create_timer(0.2).timeout
-	var special_ok: bool = target.hp < enemy_hp_before and human.special_points == 0
-
-	# troca de interno
-	var old_human = human
-	_send_key(KEY_TAB, true)
-	await get_tree().create_timer(0.1).timeout
-	_send_key(KEY_TAB, false)
-	var switched: bool = human != old_human
-
-	_send_key(KEY_ESCAPE, true)
-	await get_tree().create_timer(0.1).timeout
-	_send_key(KEY_ESCAPE, false)
-	var paused := match_state == MatchState.PAUSED
-	_send_key(KEY_ESCAPE, true)
-	await get_tree().create_timer(0.1).timeout
-	_send_key(KEY_ESCAPE, false)
-	var resumed := match_state == MatchState.PLAYING
-	var ok := moved > 0.5 and thrown and caught and special_ok and switched and paused and resumed
-	print("INPUT_TEST ok=%s moved=%.2f thrown=%s caught=%s special=%s switched=%s paused=%s resumed=%s" % [
-		ok, moved, thrown, caught, special_ok, switched, paused, resumed
-	])
-	await get_tree().create_timer(0.7).timeout
-	get_tree().quit(0 if ok else 1)
-
-func _test_ko() -> void:
-	_autoplay = false
-	start_match()
-	for p in players:
-		p.set_physics_process(false)
-	await get_tree().create_timer(0.4).timeout
-	var original = human
-	original.take_damage(999.0)
-	await get_tree().process_frame
-	var switched: bool = human != original and human != null and human.alive
-	var still_playing: bool = match_state == MatchState.PLAYING
-	for enemy in inner_team[1]:
-		if is_instance_valid(enemy) and enemy.alive:
-			enemy.take_damage(999.0)
-	await get_tree().create_timer(0.2).timeout
-	var ended: bool = match_state == MatchState.RESULT
-	var title := result_title.text if result_title else ""
-	var ok := switched and still_playing and ended and title == "VITÓRIA!"
-	print("KO_TEST ok=%s switched=%s playing_after_switch=%s ended=%s title=%s" % [ok, switched, still_playing, ended, title])
-	await get_tree().create_timer(0.7).timeout
-	get_tree().quit(0 if ok else 1)
-
-func _capture_ball_anim() -> void:
-	start_match()
-	_autoplay = false
-	camera.current = false
-	var cam := Camera3D.new()
-	cam.projection = Camera3D.PROJECTION_PERSPECTIVE
-	cam.fov = 32.0
-	add_child(cam)
-	cam.current = true
-	for p in players:
-		if p != human:
-			p.set_physics_process(false)
-	var b = balls[0]
-	for i in range(balls.size()):
-		if balls[i] != b:
-			balls[i].visible = false
-			balls[i].set_physics_process(false)
-			balls[i].collision_layer = 0
-	human.global_position = Vector3(3.0, 0.03, 0.0)
-	var target = inner_team[1][0]
-	target.global_position = Vector3(-3.0, 0.03, 0.0)
-	b.capture(human)
-	human.has_ball = true
-	human.held_ball = b
-	human._held_mesh.visible = true
-	human._held_pop = 1.0
-	_lock_aim = true
-	aim_point = target.global_position
-	human.aim_target = target.global_position
-	if hud_root:
-		hud_root.visible = false
-	if reticle:
-		reticle.visible = false
-	await get_tree().process_frame
-	Engine.time_scale = 0.15
-	human.request_throw()
-	for i in range(14):
-		await get_tree().create_timer(0.05).timeout
-		if not human.has_ball and human.is_physics_processing():
-			human.set_physics_process(false)
-			human.set_human(false)
-		var focus: Vector3 = human._held_mesh.global_position if human.has_ball and human._held_mesh else b.global_position
-		cam.global_position = focus + Vector3(0, 0.75, 5.4)
-		cam.look_at(focus, Vector3.UP)
-		await _capture("ballseq_%02d" % i)
-	Engine.time_scale = 1.0
-	get_tree().quit()
-
-# showcase das melhorias da bola na quadra real, com a câmera de gameplay
-func _capture_ball_fx() -> void:
-	_autoplay = false
-	start_match()
-	if human == null or not is_instance_valid(human):
-		Engine.time_scale = 1.0
-		get_tree().quit()
-		return
-	for p in players:
-		if is_instance_valid(p) and p != human:
-			p.set_physics_process(false)
-	human.global_position = Vector3(4.0, 0.03, 0.0)
-	human.velocity = Vector3.ZERO
-	var target = inner_team[1][0]
-	target.global_position = Vector3(-4.0, 0.03, 0.0)
-	target.velocity = Vector3.ZERO
-	target.catch_cd = 999.0
-	target.catch_timer = 0.0
-	target._ai_timer = 999.0
-	target._ai_dir = Vector3.ZERO
-	_snap_camera()
-	if announce_label:
-		announce_label.visible = false
-		_announce_timer = 0.0
-	await get_tree().process_frame
-	var aim_screen: Vector2 = camera.unproject_position(target.global_position + Vector3(0.0, 0.05, 0.0))
-	Input.warp_mouse(aim_screen)
-	var b = balls[0]
-	if b == null or not is_instance_valid(b):
-		Engine.time_scale = 1.0
-		get_tree().quit()
-		return
-
-	Engine.time_scale = 0.45
-	await get_tree().create_timer(0.2).timeout
-
-	# 1) voo: arco alto cruzando a câmera em terceira pessoa
-	b.reset_to_spawn()
-	b.launch(Vector3(4.0, 1.35, -1.5), Vector3(-13.0, 5.6, 5.0), human, 0, 20.0)
-	await get_tree().create_timer(0.35).timeout
-	await _capture("ballfx_flight")
-
-	# 2) quique: mergulha e captura o contato com o piso
-	if is_instance_valid(b) and b.is_flying():
-		b.linear_velocity = Vector3(-2.5, -9.0, 1.5)
-	var bounce_deadline := Time.get_ticks_msec() + 3000
-	while Time.get_ticks_msec() < bounce_deadline:
-		if not is_instance_valid(b):
-			break
-		if b.global_position.y <= 0.5 and b.linear_velocity.y > 0.0:
-			break
-		await get_tree().physics_frame
-	await get_tree().create_timer(0.05).timeout
-	await _capture("ballfx_bounce")
-
-	# 3) arremesso real do humano e impacto no rival (fallback forçado se errar)
-	b.reset_to_spawn()
-	b.capture(human)
-	human.has_ball = true
-	human.held_ball = b
-	human._held_mesh.visible = true
-	human._held_pop = 1.0
-	_lock_aim = true
-	aim_point = target.global_position
-	human.aim_target = target.global_position
-	_snap_camera()
-	human.request_throw()
-	var release_deadline := Time.get_ticks_msec() + 1500
-	while Time.get_ticks_msec() < release_deadline and human.has_ball:
-		await get_tree().physics_frame
-	_lock_aim = false
-	if human.has_ball and is_instance_valid(b):
-		# fallback: lança direto se o arremesso não completar
-		var hand: Vector3 = human._held_mesh.global_position if human._held_mesh else human.global_position + Vector3(0.0, 1.2, 0.0)
-		b.launch(hand, compute_launch_velocity(hand, target.global_position + Vector3(0.0, 1.0, 0.0), 22.0), human, 0, 20.0)
-		human.has_ball = false
-		human.held_ball = null
-		if human._held_mesh:
-			human._held_mesh.visible = false
-	var hit_deadline := Time.get_ticks_msec() + 2500
-	var hp_before: float = target.hp
-	while Time.get_ticks_msec() < hit_deadline and is_instance_valid(b) and b.is_flying():
-		await get_tree().physics_frame
-	if is_instance_valid(b) and target.hp >= hp_before:
-		on_ball_hit(target, b, target.global_position + Vector3(0.0, 1.0, 0.0))
-	await get_tree().create_timer(0.06).timeout
-	await _capture("ballfx_hit")
-
-	# 4) catch do rival com o rebote
-	await get_tree().create_timer(0.15).timeout
-	if is_instance_valid(b) and is_instance_valid(target) and target.has_method("catch_ball"):
-		target.catch_ball(b)
-	await get_tree().create_timer(0.25).timeout
-	await _capture("ballfx_catch")
-
-	Engine.time_scale = 1.0
-	await get_tree().create_timer(0.3).timeout
-	get_tree().quit()
-
-func _capture_options() -> void:
-	if options_menu == null:
-		get_tree().quit(1)
-		return
-	await options_menu.debug_capture()
-	await get_tree().create_timer(0.25).timeout
-	get_tree().quit()
-
-func _capture_camera_profiles() -> void:
-	_autoplay = false
-	start_match()
-	for p in players:
-		if is_instance_valid(p) and p != human:
-			p.set_physics_process(false)
-	if human == null or not is_instance_valid(human):
-		get_tree().quit(1)
-		return
-	if camera_engine != null:
-		camera_engine.set_enabled(true)
-	var target = inner_team[1][0] if inner_team[1].size() > 0 else null
-	var profiles := ["ACTION", "TACTICAL", "CINEMATIC", "KINETIC", "TACTICAL+"]
-	for profile_name in profiles:
-		if camera_engine != null:
-			camera_engine.set_profile(profile_name)
-		human.global_position = Vector3(10.0, 0.03, 0.0)
-		human.velocity = Vector3.ZERO
-		if target != null and is_instance_valid(target):
-			target.global_position = Vector3(-4.0, 0.03, 0.0)
-			target.velocity = Vector3.ZERO
-			target.catch_cd = 999.0
-			target.catch_timer = 0.0
-		if camera_engine != null:
-			camera_engine.snap()
-		await get_tree().create_timer(0.3).timeout
-		await _camera_profile_moves()
-		await get_tree().create_timer(0.4).timeout
-	if camera_engine != null:
-		camera_engine.set_enabled(false)
-	_cam_shake = 0.0
-	_snap_camera_baseline()
-	_send_key(KEY_W, true)
-	await get_tree().create_timer(1.0).timeout
-	_send_key(KEY_W, false)
-	await get_tree().create_timer(0.5).timeout
-	get_tree().quit()
-
-
-func _camera_profile_moves() -> void:
-	# Corrida frontal + sprint.
-	_send_key(KEY_W, true)
-	await get_tree().create_timer(0.7).timeout
-	human.debug_sprint = true
-	await get_tree().create_timer(0.5).timeout
-	human.debug_sprint = false
-	_send_key(KEY_W, false)
-	await get_tree().create_timer(0.15).timeout
-	# Corrida lateral.
-	_send_key(KEY_D, true)
-	await get_tree().create_timer(0.7).timeout
-	_send_key(KEY_D, false)
-	await get_tree().create_timer(0.15).timeout
-	# Recuo.
-	_send_key(KEY_S, true)
-	await get_tree().create_timer(0.6).timeout
-	_send_key(KEY_S, false)
-	await get_tree().create_timer(0.2).timeout
-	# Mudan├ºas consecutivas de dire├º├úo.
-	_send_key(KEY_W, true)
-	await get_tree().create_timer(0.4).timeout
-	_send_key(KEY_A, true)
-	await get_tree().create_timer(0.32).timeout
-	_send_key(KEY_A, false)
-	_send_key(KEY_D, true)
-	await get_tree().create_timer(0.32).timeout
-	_send_key(KEY_D, false)
-	await get_tree().create_timer(0.3).timeout
-	_send_key(KEY_W, false)
-	# Salto.
-	_send_key(KEY_SPACE, true)
-	await get_tree().create_timer(0.08).timeout
-	_send_key(KEY_SPACE, false)
-	await get_tree().create_timer(0.55).timeout
-	# Ataque (arremesso) para leitura do enquadramento.
-	var b = balls[0] if balls.size() > 0 else null
-	if b != null and is_instance_valid(b) and human != null:
-		b.reset_to_spawn()
-		b.capture(human)
-		human.has_ball = true
-		human.held_ball = b
-		if human._held_mesh:
-			human._held_mesh.visible = true
-		_lock_aim = true
-		aim_point = Vector3(-4.0, 0.0, 0.0)
-		human.aim_target = Vector3(-4.0, 1.0, 0.0)
-		human.request_throw()
-		await get_tree().create_timer(0.3).timeout
-		_lock_aim = false
-		human.has_ball = false
-		human.held_ball = null
-		if human._held_mesh:
-			human._held_mesh.visible = false
-	await get_tree().create_timer(0.5).timeout
-
-
-func _capture_camera_ab() -> void:
-	_autoplay = false
-	start_match()
-	for p in players:
-		if is_instance_valid(p) and p != human:
-			p.set_physics_process(false)
-	if human == null or not is_instance_valid(human) or camera_engine == null:
-		get_tree().quit(1)
-		return
-	var target = inner_team[1][0]
-	human.global_position = Vector3(13.0, 0.03, 0.0)
-	human.velocity = Vector3.ZERO
-	camera_engine.set_enabled(true)
-	camera_engine.set_profile("ACTION")
-	_snap_camera()
-	await get_tree().create_timer(0.5).timeout
-	_print_camera_metrics("action_neutral")
-	await _capture("camera_action_neutral")
-
-	_send_key(KEY_W, true)
-	await get_tree().create_timer(0.7).timeout
-	_print_camera_metrics("action_run")
-	await _capture("camera_action_run")
-	human.debug_sprint = true
-	await get_tree().create_timer(0.5).timeout
-	_print_camera_metrics("action_sprint")
-	await _capture("camera_action_sprint")
-	human.debug_sprint = false
-	_send_key(KEY_W, false)
-	await get_tree().create_timer(0.2).timeout
-
-	human.global_position = Vector3(6.0, 0.03, 0.0)
-	_snap_camera()
-	_send_key(KEY_D, true)
-	await get_tree().create_timer(0.7).timeout
-	_print_camera_metrics("action_lateral")
-	await _capture("camera_action_lateral")
-	_send_key(KEY_D, false)
-	await get_tree().create_timer(0.15).timeout
-	_send_key(KEY_S, true)
-	await get_tree().create_timer(0.8).timeout
-	_print_camera_metrics("action_back")
-	await _capture("camera_action_back")
-	_send_key(KEY_S, false)
-
-	human.global_position = Vector3(6.0, 0.03, 0.0)
-	_snap_camera()
-	await get_tree().create_timer(0.2).timeout
-	_send_key(KEY_SPACE, true)
-	await get_tree().create_timer(0.08).timeout
-	_send_key(KEY_SPACE, false)
-	await get_tree().create_timer(0.25).timeout
-	_print_camera_metrics("action_air")
-	await _capture("camera_action_air")
-	await get_tree().create_timer(0.6).timeout
-
-	var b = balls[0]
-	if b != null and is_instance_valid(b):
-		b.reset_to_spawn()
-		b.capture(human)
-		human.has_ball = true
-		human.held_ball = b
-		if human._held_mesh:
-			human._held_mesh.visible = true
-		_lock_aim = true
-		aim_point = target.global_position
-		human.aim_target = target.global_position
-		human.request_throw()
-		await get_tree().create_timer(0.25).timeout
-		_print_camera_metrics("action_throw")
-		await _capture("camera_action_throw")
-		_lock_aim = false
-		await get_tree().create_timer(0.4).timeout
-
-	camera_engine.set_enabled(false)
-	_cam_shake = 0.0
-	_snap_camera_baseline()
-	human.global_position = Vector3(13.0, 0.03, 0.0)
-	human.velocity = Vector3.ZERO
-	await get_tree().create_timer(0.5).timeout
-	_print_camera_metrics("baseline_neutral")
-	await _capture("camera_baseline_neutral")
-	_send_key(KEY_W, true)
-	await get_tree().create_timer(0.7).timeout
-	_print_camera_metrics("baseline_run")
-	await _capture("camera_baseline_run")
-	human.debug_sprint = true
-	await get_tree().create_timer(0.5).timeout
-	_print_camera_metrics("baseline_sprint")
-	await _capture("camera_baseline_sprint")
-	human.debug_sprint = false
-	_send_key(KEY_W, false)
-	await get_tree().create_timer(0.2).timeout
-	human.global_position = Vector3(6.0, 0.03, 0.0)
-	_snap_camera()
-	_send_key(KEY_D, true)
-	await get_tree().create_timer(0.7).timeout
-	_print_camera_metrics("baseline_lateral")
-	await _capture("camera_baseline_lateral")
-	_send_key(KEY_D, false)
-
-	camera_engine.set_enabled(true)
-	camera_engine.set_profile("CINEMATIC")
-	human.global_position = Vector3(13.0, 0.03, 0.0)
-	_snap_camera()
-	await get_tree().create_timer(0.4).timeout
-	_send_key(KEY_W, true)
-	human.debug_sprint = true
-	await get_tree().create_timer(0.5).timeout
-	_print_camera_metrics("cinematic_sprint")
-	await _capture("camera_cinematic_sprint")
-	human.debug_sprint = false
-	_send_key(KEY_W, false)
-
-	camera_engine.set_profile("TACTICAL")
-	human.global_position = Vector3(13.0, 0.03, 0.0)
-	_snap_camera()
-	await get_tree().create_timer(0.4).timeout
-	_send_key(KEY_W, true)
-	await get_tree().create_timer(0.7).timeout
-	_print_camera_metrics("tactical_run")
-	await _capture("camera_tactical_run")
-	_send_key(KEY_W, false)
-	await get_tree().create_timer(0.3).timeout
-	get_tree().quit()
-
-func _court_hit(cam: Camera3D, screen: Vector2) -> Variant:
-	if cam == null or not is_instance_valid(cam):
-		return null
-	var from := cam.project_ray_origin(screen)
-	var dir := cam.project_ray_normal(screen)
-	return Plane(Vector3.UP, 0.0).intersects_ray(from, dir)
-
-
-## Métrica real de mira: usa o raio da câmera de mira (mecânica) e o raio da
-## câmera visível no MESMO ponto de tela; compara com o alvo mecânico.
-func _camera_aim_probe(target_court: Vector3) -> Dictionary:
-	var vis_cam: Camera3D = camera
-	var aim_cam: Camera3D = camera
-	if camera_engine != null and camera_engine.is_enabled():
-		var helper = camera_engine.get_aim_camera()
-		if helper is Camera3D and is_instance_valid(helper):
-			aim_cam = helper
-	if vis_cam == null or aim_cam == null:
-		return {"valid": false}
-	var size := get_viewport().get_visible_rect().size
-	var cursor := aim_cam.unproject_position(target_court)
-	if aim_cam.is_position_behind(target_court):
-		cursor = size * 0.5
-	var aim_hit_v = _court_hit(aim_cam, cursor)
-	var vis_hit_v = _court_hit(vis_cam, cursor)
-	var result := {
-		"valid": aim_hit_v != null and vis_hit_v != null,
-		"cursor": cursor,
-		"screen": Vector2(cursor.x / maxf(size.x, 1.0), cursor.y / maxf(size.y, 1.0)),
-	}
-	if aim_hit_v == null or vis_hit_v == null:
-		return result
-	var aim_hit: Vector3 = aim_hit_v
-	var vis_hit: Vector3 = vis_hit_v
-	var target := Vector3(target_court.x, 0.0, target_court.z)
-	var mechanical_err := Vector2(aim_hit.x - target.x, aim_hit.z - target.z).length()
-	var visual_err := Vector2(vis_hit.x - target.x, vis_hit.z - target.z).length()
-	var reticle_world := Vector3(aim_hit.x, 0.045, aim_hit.z)
-	var reticle_screen := vis_cam.unproject_position(reticle_world)
-	var pixel_err := reticle_screen.distance_to(cursor)
-	result["aim_hit"] = aim_hit
-	result["vis_hit"] = vis_hit
-	result["mechanical_err_m"] = mechanical_err
-	result["visual_err_m"] = visual_err
-	result["pixel_err"] = pixel_err
-	result["reticle_screen"] = reticle_screen
-	return result
-
-
-func _camera_audit() -> void:
-	_autoplay = false
-	start_match()
-	var requested_fps := _audit_requested_fps()
-	if requested_fps > 0:
-		DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED)
-		Engine.max_fps = requested_fps
-	for p in players:
-		if is_instance_valid(p) and p != human:
-			p.set_physics_process(false)
-			p.collision_layer = 0
-			p.collision_mask = 0
-	if human == null or not is_instance_valid(human):
-		get_tree().quit(1)
-		return
-	var target = inner_team[1][0] if inner_team[1].size() > 0 else null
-	if target == null:
-		get_tree().quit(1)
-		return
-	var profiles := ["ACTION", "TACTICAL", "CINEMATIC", "KINETIC", "TACTICAL+"]
-	for profile_name in profiles:
-		if camera_engine != null:
-			camera_engine.set_enabled(true)
-			camera_engine.set_profile(profile_name)
-		await _audit_camera_profile(profile_name, target)
-	if camera_engine != null:
-		camera_engine.set_enabled(false)
-	_cam_shake = 0.0
-	_baseline_noise_time = 0.0
-	_snap_camera_baseline()
-	await _audit_camera_profile("BASELINE", target)
-	get_tree().quit()
-
-
-func _audit_camera_profile(profile_name: String, target: Node) -> void:
-	_lock_aim = true
-	_capture_focus = null
-	_last_aim = Vector3.ZERO
-	_camera_event_last.clear()
-	human.global_position = Vector3(4.0, 0.03, 0.0)
-	human.velocity = Vector3.ZERO
-	if target is Node3D and is_instance_valid(target):
-		target.global_position = Vector3(-6.0, 0.03, 0.0)
-		target.velocity = Vector3.ZERO
-		target.catch_cd = 999.0
-		target.catch_timer = 0.0
-		target.set_physics_process(false)
-	var target_court := Vector3(-6.0, 0.0, 0.0)
-	aim_point = target_court
-	human.aim_target = target_court + Vector3(0.0, 1.0, 0.0)
-	if reticle:
-		reticle.visible = true
-		reticle.global_position = Vector3(target_court.x, 0.045, target_court.z)
-	if camera_engine != null and camera_engine.is_enabled():
-		camera_engine.snap()
-	else:
-		_snap_camera_baseline()
-	await get_tree().create_timer(0.3).timeout
-	var neutral := _camera_aim_probe(target_court)
-
-	# Impulso de shake medido a partir do estado neutro.
-	if camera_engine != null and camera_engine.is_enabled():
-		camera_engine.add_impulse("shake", 1.0)
-	else:
-		add_camera_shake(0.35)
-	var peak_visual := 0.0
-	var peak_pixel := 0.0
-	for _i in range(8):
-		await get_tree().create_timer(0.02).timeout
-		var sample := _camera_aim_probe(target_court)
-		peak_visual = maxf(peak_visual, float(sample.get("visual_err_m", 0.0)))
-		peak_pixel = maxf(peak_pixel, float(sample.get("pixel_err", 0.0)))
-	await get_tree().create_timer(0.15).timeout
-
-	_send_key(KEY_W, true)
-	for _i in range(36):
-		await get_tree().physics_frame
-	var run := _camera_aim_probe(target_court)
-	var run_m: Dictionary = {}
-	if camera_engine != null:
-		run_m = camera_engine.get_metrics()
-	_send_key(KEY_W, false)
-	await get_tree().create_timer(0.15).timeout
-
-	# Sprint limpo em linha lateral (n├úo cruza a linha central).
-	human.global_position = Vector3(4.0, 0.03, 0.0)
-	human.velocity = Vector3.ZERO
-	await get_tree().create_timer(0.1).timeout
-	human.debug_sprint = true
-	_send_key(KEY_D, true)
-	for _i in range(48):
-		await get_tree().physics_frame
-	var sprint_m: Dictionary = {}
-	if camera_engine != null:
-		sprint_m = camera_engine.get_metrics()
-	_send_key(KEY_D, false)
-	human.debug_sprint = false
-	await get_tree().create_timer(0.2).timeout
-	if target is Node3D and is_instance_valid(target):
-		target.global_position = Vector3(-6.0, 0.03, 0.0)
-	human.global_position = Vector3(4.0, 0.03, 0.0)
-	human.velocity = Vector3.ZERO
-	await get_tree().create_timer(0.15).timeout
-
-	# Deslocamento f├¡sico produzido pelo MESMO input (temporizado por rel├│gio).
-	human.global_position = Vector3(4.0, 0.03, 0.0)
-	human.velocity = Vector3.ZERO
-	await get_tree().create_timer(0.1).timeout
-	var start_pos: Vector3 = human.global_position
-	_send_key(KEY_W, true)
-	for _i in range(30):
-		await get_tree().physics_frame
-	_send_key(KEY_W, false)
-	await get_tree().physics_frame
-	var displacement := Vector2(
-		human.global_position.x - start_pos.x,
-		human.global_position.z - start_pos.z
-	).length()
-	_send_key(KEY_W, false)
-	await get_tree().create_timer(0.1).timeout
-
-	# Seguran├ºa: canto com parede atr├ís da c├ómera (volume do near plane).
-	human.set_physics_process(false)
-	var audit_wall := _audit_spawn_wall(Vector3(20.5, 3.0, 9.2), Vector3(2.0, 6.0, 2.0))
-	human.global_position = Vector3(17.8, 0.03, 8.7)
-	human.velocity = Vector3.ZERO
-	await get_tree().create_timer(0.15).timeout
-	if camera_engine != null and camera_engine.is_enabled():
-		camera_engine.snap()
-	else:
-		_snap_camera_baseline()
-	await get_tree().create_timer(0.25).timeout
-	var wall_m: Dictionary = {}
-	if camera_engine != null:
-		wall_m = camera_engine.get_metrics()
-	var wall_cam: Vector3 = camera.global_position if camera != null else Vector3.ZERO
-	var wall_human: Vector3 = human.global_position
-	if audit_wall != null and is_instance_valid(audit_wall):
-		audit_wall.queue_free()
-	human.set_physics_process(true)
-	human.global_position = Vector3(4.0, 0.03, 0.0)
-	human.velocity = Vector3.ZERO
-	await get_tree().create_timer(0.1).timeout
-
-	# Dire├º├úo resultante do lan├ºamento em rela├º├úo ├á mira mec├ónica.
-	var throw_deg := -1.0
-	var b = balls[0] if balls.size() > 0 else null
-	if b != null and is_instance_valid(b):
-		b.reset_to_spawn()
-		b.capture(human)
-		human.has_ball = true
-		human.held_ball = b
-		if human._held_mesh:
-			human._held_mesh.visible = true
-		human.request_throw()
-		await get_tree().create_timer(0.25).timeout
-		if is_instance_valid(b) and b.linear_velocity.length() > 1.0:
-			var v := Vector3(b.linear_velocity.x, 0.0, b.linear_velocity.z)
-			var want := Vector3(aim_point.x - b.global_position.x, 0.0, aim_point.z - b.global_position.z)
-			if v.length() > 0.1 and want.length() > 0.1:
-				throw_deg = rad_to_deg(acos(clampf(v.normalized().dot(want.normalized()), -1.0, 1.0)))
-		human.has_ball = false
-		human.held_ball = null
-		if human._held_mesh:
-			human._held_mesh.visible = false
-
-	# Amea├ºa real: bola inimiga voando na dire├º├úo do foco.
-	var threat_m: Dictionary = {}
-	var tb = balls[0] if balls.size() > 0 else null
-	if tb != null and is_instance_valid(tb) and target is Node3D and is_instance_valid(target):
-		tb.reset_to_spawn()
-		tb.launch(Vector3(4.0, 1.0, -8.0), Vector3(0.0, 0.0, 9.0), target, 1, 20.0)
-		await get_tree().create_timer(0.1).timeout
-		if camera_engine != null:
-			threat_m = camera_engine.get_metrics()
-		tb.consume()
-		await get_tree().create_timer(0.05).timeout
-
-	var m: Dictionary = {}
-	if camera_engine != null:
-		m = camera_engine.get_metrics()
-	var vp := get_viewport().get_visible_rect().size
-	var row := {
-		"profile": profile_name,
-		"fps": Engine.get_frames_per_second(),
-		"requested_fps": _audit_requested_fps(),
-		"physics_tps": Engine.physics_ticks_per_second,
-		"viewport": [vp.x, vp.y],
-		"aspect": snappedf(vp.x / maxf(vp.y, 1.0), 0.001),
-		"mechanical_err_m": snappedf(float(neutral.get("mechanical_err_m", -1.0)), 0.001),
-		"visual_err_m": snappedf(float(neutral.get("visual_err_m", -1.0)), 0.001),
-		"pixel_err": snappedf(float(neutral.get("pixel_err", -1.0)), 0.1),
-		"run_visual_err_m": snappedf(float(run.get("visual_err_m", -1.0)), 0.001),
-		"run_pixel_err": snappedf(float(run.get("pixel_err", -1.0)), 0.1),
-		"run_speed": snappedf(float(run_m.get("speed", 0.0)), 0.01),
-		"sprint_fov": snappedf(float(sprint_m.get("fov", 0.0)), 0.01),
-		"sprint_speed": snappedf(float(sprint_m.get("speed", 0.0)), 0.01),
-		"peak_visual_m": snappedf(peak_visual, 0.001),
-		"peak_pixel": snappedf(peak_pixel, 0.1),
-		"displacement_m": snappedf(displacement, 0.001),
-		"throw_deg": snappedf(throw_deg, 0.01),
-		"speed": snappedf(float(m.get("speed", 0.0)), 0.01),
-		"fov": snappedf(float(m.get("fov", 0.0)), 0.01),
-		"collision": bool(m.get("collision", false)),
-		"final_correction": snappedf(float(m.get("final_correction", 0.0)), 0.001),
-		"threats": int(m.get("threat_count", 0)),
-		"threat_count": int(threat_m.get("threat_count", 0)),
-		"threat_kind": str(threat_m.get("threat_kind", "")),
-		"threat_risk": snappedf(float(threat_m.get("threat_risk", 0.0)), 0.001),
-		"threat_ttc": snappedf(float(threat_m.get("threat_ttc", 999.0)), 0.01),
-		"wall_collision": bool(wall_m.get("collision", false)),
-		"wall_final_blocked": bool(wall_m.get("final_blocked", false)),
-		"wall_final_correction": snappedf(float(wall_m.get("final_correction", 0.0)), 0.001),
-		"wall_cam": [snappedf(wall_cam.x, 0.01), snappedf(wall_cam.y, 0.01), snappedf(wall_cam.z, 0.01)],
-		"wall_human": [snappedf(wall_human.x, 0.01), snappedf(wall_human.y, 0.01), snappedf(wall_human.z, 0.01)],
-	}
-	print("CAMERA_AUDIT " + JSON.stringify(row))
-	_lock_aim = false
-
-
-func _audit_spawn_wall(pos: Vector3, size: Vector3) -> StaticBody3D:
-	var body := StaticBody3D.new()
-	body.name = "CameraAuditWall"
-	body.collision_layer = 1
-	body.collision_mask = 0
-	var cs := CollisionShape3D.new()
-	var box := BoxShape3D.new()
-	box.size = size
-	cs.shape = box
-	body.add_child(cs)
-	add_child(body)
-	body.global_position = pos
-	return body
-
-
-func _audit_requested_fps() -> int:
-	for arg in OS.get_cmdline_user_args():
-		if arg.begins_with("--audit-fps="):
-			return int(arg.trim_prefix("--audit-fps="))
-	return Engine.physics_ticks_per_second
-
-
-func _test_camera() -> void:
-	_autoplay = false
-	start_match()
-	for p in players:
-		if is_instance_valid(p) and p != human:
-			p.set_physics_process(false)
-	if human == null or not is_instance_valid(human):
-		get_tree().quit(1)
-		return
-	var target = inner_team[1][0] if inner_team[1].size() > 0 else null
-	if target != null and is_instance_valid(target):
-		target.global_position = Vector3(-6.0, 0.03, 0.0)
-		target.velocity = Vector3.ZERO
-		if target.has_method("set_physics_process"):
-			target.set_physics_process(false)
-	human.global_position = Vector3(4.0, 0.03, 0.0)
-	human.velocity = Vector3.ZERO
-	_lock_aim = true
-	var target_court := Vector3(-6.0, 0.0, 0.0)
-	aim_point = target_court
-	human.aim_target = target_court + Vector3(0.0, 1.0, 0.0)
-	if reticle:
-		reticle.visible = true
-		reticle.global_position = Vector3(target_court.x, 0.045, target_court.z)
-	if camera_engine != null:
-		camera_engine.set_enabled(true)
-		camera_engine.set_profile("ACTION")
-	_snap_camera()
-	await get_tree().create_timer(0.35).timeout
-	if not _camera_lab_visible:
-		_toggle_camera_lab()
-	_print_camera_metrics("neutral")
-	await _capture("camera_test_neutral")
-
-	# Métrica REAL: raio de mira x alvo mecânico x retículo visível (não a câmera auxiliar).
-	var before := _camera_aim_probe(target_court)
-	var aim0: Transform3D = camera_engine.get_aim_transform()
-	camera_engine.add_impulse("shake", 1.0)
-	var peak_visual := float(before.get("visual_err_m", 0.0))
-	var peak_pixel := float(before.get("pixel_err", 0.0))
-	var after := before
-	for _i in range(5):
-		await get_tree().create_timer(0.025).timeout
-		after = _camera_aim_probe(target_court)
-		peak_visual = maxf(peak_visual, float(after.get("visual_err_m", 0.0)))
-		peak_pixel = maxf(peak_pixel, float(after.get("pixel_err", 0.0)))
-	var aim1: Transform3D = camera_engine.get_aim_transform()
-	print("CAMERA_STABILITY mechanical_err=%.3f->%.3f visual_err=%.3f->%.3f peak_visual=%.3f pixel_err=%.1f->%.1f peak_pixel=%.1f aim_delta=%.6f cursor=%s" % [
-		float(before.get("mechanical_err_m", -1.0)),
-		float(after.get("mechanical_err_m", -1.0)),
-		float(before.get("visual_err_m", -1.0)),
-		float(after.get("visual_err_m", -1.0)),
-		peak_visual,
-		float(before.get("pixel_err", -1.0)),
-		float(after.get("pixel_err", -1.0)),
-		peak_pixel,
-		aim0.origin.distance_to(aim1.origin),
-		str(after.get("cursor", Vector2.ZERO)),
-	])
-	camera_engine.snap()
-	await get_tree().create_timer(0.2).timeout
-
-	_send_key(KEY_W, true)
-	await get_tree().create_timer(0.8).timeout
-	_print_camera_metrics("run")
-	await _capture("camera_test_run")
-	_send_key(KEY_W, false)
-	await get_tree().create_timer(0.4).timeout
-
-	human.global_position = Vector3(17.0, 0.03, 8.0)
-	camera_engine.snap()
-	await get_tree().create_timer(0.5).timeout
-	_print_camera_metrics("wall")
-	await _capture("camera_test_wall")
-	human.global_position = Vector3(8.0, 0.03, 0.0)
-	camera_engine.snap()
-	await get_tree().create_timer(0.3).timeout
-
-	if camera_engine != null:
-		camera_engine.set_enabled(false)
-	_cam_shake = 0.0
-	_snap_camera_baseline()
-	await get_tree().create_timer(0.4).timeout
-	_print_camera_metrics("baseline")
-	await _capture("camera_test_baseline")
-	await get_tree().create_timer(0.2).timeout
-	get_tree().quit()
-
-func _print_camera_metrics(tag: String) -> void:
-	var m: Dictionary = {}
-	if camera_engine != null:
-		m = camera_engine.get_metrics()
-	var cam_pos := camera.global_position if camera != null else Vector3.ZERO
-	var focus_pos: Vector3 = m.get("focus_pos", Vector3.ZERO)
-	print("CAMERA_DIAG %s enabled=%s profile=%s fov=%.2f cam=%s focus=%s screen=%s on=%s collision=%s final=%s push=%.3f speed=%.2f yaw=%.2f roll=%.2f" % [
-		tag,
-		str(m.get("enabled", false)),
-		str(m.get("profile", "?")),
-		float(m.get("fov", 0.0)),
-		str(cam_pos),
-		str(focus_pos),
-		str(m.get("focus_screen", Vector2.ZERO)),
-		str(m.get("focus_on_screen", false)),
-		str(m.get("collision", false)),
-		str(m.get("final_blocked", false)),
-		float(m.get("final_correction", 0.0)),
-		float(m.get("speed", 0.0)),
-		float(m.get("yaw_deg", 0.0)),
-		float(m.get("roll_deg", 0.0)),
-	])
-
-func _test_smear_all() -> void:
-	_autoplay = true
-	start_match()
-	for p in players:
-		if is_instance_valid(p):
-			p.set_physics_process(false)
-	await get_tree().create_timer(0.35).timeout
-	trigger_smear_all()
-	if announce_label:
-		announce_label.visible = false
-	await _capture("smear_all_00")
-	Engine.time_scale = 0.35
-	for i in range(1, 4):
-		await get_tree().create_timer(0.06).timeout
-		await _capture("smear_all_%02d" % i)
-	Engine.time_scale = 1.0
-	await get_tree().create_timer(0.4).timeout
-	get_tree().quit()
 
 func _send_key(code: int, pressed: bool) -> void:
-	var ev := InputEventKey.new()
-	ev.keycode = code
-	ev.physical_keycode = code
-	ev.pressed = pressed
-	Input.parse_input_event(ev)
+	_dbg()._send_key(code, pressed)
+
 
 func _send_mouse_click() -> void:
-	var ev := InputEventMouseButton.new()
-	ev.button_index = MOUSE_BUTTON_LEFT
-	ev.pressed = true
-	ev.position = get_viewport().get_visible_rect().size * 0.5
-	Input.parse_input_event(ev)
-	var ev2 := InputEventMouseButton.new()
-	ev2.button_index = MOUSE_BUTTON_LEFT
-	ev2.pressed = false
-	ev2.position = ev.position
-	Input.parse_input_event(ev2)
-
-func _send_mouse_right_click() -> void:
-	var ev := InputEventMouseButton.new()
-	ev.button_index = MOUSE_BUTTON_RIGHT
-	ev.pressed = true
-	ev.position = get_viewport().get_visible_rect().size * 0.5
-	Input.parse_input_event(ev)
-	var ev2 := InputEventMouseButton.new()
-	ev2.button_index = MOUSE_BUTTON_RIGHT
-	ev2.pressed = false
-	ev2.position = ev.position
-	Input.parse_input_event(ev2)
-
-func _test_hitstop() -> void:
-	_autoplay = false
-	start_match()
-	var b = balls[0]
-	b.freeze = false
-	b.global_position = Vector3(2.0, 1.0, 0.0)
-	b.linear_velocity = Vector3(5.0, 2.0, 0.0)
-	var p = inner_team[1][0]
-	p.global_position = Vector3(-4.0, 0.03, 0.0)
-	p.velocity = Vector3(3.0, 0.0, 0.0)
-	var bpos: Vector3 = b.global_position
-	var ppos: Vector3 = p.global_position
-	var start_frame := Engine.get_physics_frames()
-	_start_hitstop(12)
-	await get_tree().physics_frame
-	await get_tree().physics_frame
-	var frozen: bool = b.global_position.distance_to(bpos) < 0.001 and p.global_position.distance_to(ppos) < 0.001
-	while _hitstop_ticks > 0:
-		await get_tree().physics_frame
-	var elapsed := Engine.get_physics_frames() - start_frame - 1
-	print("HITSTOP_TEST ticks=%d frozen=%s" % [elapsed, frozen])
-	await get_tree().create_timer(0.1).timeout
-	get_tree().quit(0 if elapsed == 12 and frozen else 1)
-
-func _test_human_dodge() -> void:
-	_autoplay = false
-	start_match()
-	var uargs := OS.get_cmdline_user_args()
-	if uargs.has("--dodge-style=echo"):
-		_set_dodge_vfx_style(1)
-	else:
-		_set_dodge_vfx_style(0)
-	for p in players:
-		if is_instance_valid(p) and p != human:
-			p.set_physics_process(false)
-	if human == null or not is_instance_valid(human):
-		get_tree().quit(1)
-		return
-	var target = inner_team[1][0] if inner_team[1].size() > 0 else null
-	if target != null and is_instance_valid(target):
-		target.global_position = Vector3(2.0, 0.03, -4.0)
-		target.velocity = Vector3.ZERO
-		target.catch_cd = 999.0
-		target.catch_timer = 0.0
-		if target.has_method("set_physics_process"):
-			target.set_physics_process(false)
-	for b in balls:
-		if is_instance_valid(b):
-			b.reset_to_spawn()
-			b.freeze = true
-			b.set_physics_process(false)
-			b.collision_layer = 0
-			b.collision_mask = 0
-	human.global_position = Vector3(8.0, 0.03, 0.0)
-	human.velocity = Vector3.ZERO
-	var b = balls[0] if balls.size() > 0 else null
-	var attacker = target if target != null else (inner_team[1][1] if inner_team[1].size() > 1 else null)
-	if b != null and is_instance_valid(b) and attacker != null and is_instance_valid(attacker):
-		b.reset_to_spawn()
-		b.freeze = false
-		b.set_physics_process(true)
-		b.collision_layer = 4
-		b.collision_mask = 5
-		var origin: Vector3 = human.global_position + Vector3(-7.0, 1.2, 0.0)
-		var aim: Vector3 = human.global_position + Vector3(0.0, 1.0, 0.0)
-		b.launch(origin, (aim - origin).normalized() * 20.0, attacker, 1, 20.0)
-	await get_tree().create_timer(0.12).timeout
-	human.request_dodge(get_camera_movement_basis().x)
-	await get_tree().create_timer(0.06).timeout
-	print("DODGE_TEST active=%s pos=%s hp=%.0f" % [
-		str(human.dodge.human_active if human.get("dodge") != null else false), str(human.global_position), human.hp
-	])
-	await get_tree().create_timer(0.15).timeout
-	await _capture("human_dodge_mid")
-	await get_tree().create_timer(0.25).timeout
-	await _capture("human_dodge_end")
-	var mate = inner_team[0][1] if inner_team[0].size() > 1 else null
-	if mate != null and is_instance_valid(mate):
-		mate.global_position = Vector3(5.0, 0.03, -3.0)
-		mate.velocity = Vector3.ZERO
-		mate.set_physics_process(true)
-		if mate.get("dodge") != null:
-			mate.dodge.begin_block(Vector3(-1.0, 0.0, 0.0))
-		await get_tree().create_timer(0.15).timeout
-		await _capture("ai_dodge")
-		await get_tree().create_timer(0.35).timeout
-		mate.set_physics_process(false)
-	if target != null and is_instance_valid(target) and bool(target.get("alive")):
-		target.set_physics_process(true)
-		if target.has_method("force_mummy_dash"):
-			target.force_mummy_dash()
-		await get_tree().create_timer(0.2).timeout
-		await _capture("mummy_dash")
-		await get_tree().create_timer(0.5).timeout
-		target.set_physics_process(false)
-	var moved_ok: bool = human.global_position.distance_to(Vector3(8.0, 0.03, 0.0)) > 1.2
-	var survived_ok: bool = human.hp >= 100.0
-	var dodge_ok: bool = moved_ok and survived_ok
-	print("DODGE_TEST_END ok=%s hp=%.0f moved=%.2f human_pos=%s mummy_pos=%s" % [
-		str(dodge_ok),
-		human.hp,
-		human.global_position.distance_to(Vector3(8.0, 0.03, 0.0)),
-		str(human.global_position),
-		str(target.global_position) if target != null and is_instance_valid(target) else "",
-	])
-	await get_tree().create_timer(0.2).timeout
-	get_tree().quit(0 if dodge_ok else 1)
-
-
-func _test_parry() -> void:
-	_autoplay = false
-	start_match()
-	for p in players:
-		p.set_physics_process(false)
-	var p_human = inner_team[0][0]
-	var attacker = inner_team[1][0]
-	p_human.global_position = Vector3(4.0, 0.03, 0.0)
-	attacker.global_position = Vector3(8.0, 0.03, 0.0)
-	p_human.special_points = 2
-	p_human.parry_cd = 0.0
-	p_human.aim_target = Vector3(-6.0, 0.0, 0.0)
-	var b = balls[0]
-	b.launch(Vector3(1.5, 1.0, 0.0), Vector3(18.0, 0.5, 0.0), attacker, 1, 20.0)
-	var hp_before: float = p_human.hp
-	var opened: bool = p_human.request_parry()
-	on_ball_hit(p_human, b, p_human.global_position + Vector3(0, 1.0, 0))
-	var hitstop := _hitstop_ticks
-	var ok: bool = opened and p_human.hp == hp_before and p_human.special_points == 1 and b.team == 0 and b.linear_velocity.x < -10.0 and hitstop == 12
-	print("PARRY_TEST opened=%s hp=%.1f mp=%d team=%d vx=%.1f hitstop=%d ok=%s" % [
-		opened, p_human.hp, p_human.special_points, b.team, b.linear_velocity.x, hitstop, ok
-	])
-	await get_tree().create_timer(0.3).timeout
-	get_tree().quit(0 if ok else 1)
-
-func _test_real_hit() -> void:
-	_autoplay = false
-	start_match()
-	for p in players:
-		p.set_physics_process(false)
-	var shooter = inner_team[0][0]
-	var victim = inner_team[1][0]
-	shooter.global_position = Vector3(4.0, 0.03, 0.0)
-	victim.global_position = Vector3(-4.0, 0.03, 0.0)
-	victim.set_physics_process(true)
-	# Determina o teste: sem catch da IA e sem movimento de IA, só o knockback.
-	victim.catch_cd = 999.0
-	victim.catch_timer = 0.0
-	victim._ai_timer = 999.0
-	victim._ai_dir = Vector3.ZERO
-	var hp_before: float = victim.hp
-	var pos_before: Vector3 = victim.global_position
-	var b = balls[0]
-	var origin: Vector3 = shooter.global_position + Vector3(-0.7, 1.1, 0.0)
-	var vel := compute_launch_velocity(origin, victim.global_position + Vector3(0.0, 1.0, 0.0), 22.0)
-	b.launch(origin, vel, shooter, shooter.team, 20.0)
-	await get_tree().create_timer(0.8).timeout
-	var damaged: bool = victim.hp < hp_before
-	var bounced: bool = b.linear_velocity.length() > 0.5 or not b.is_flying()
-	var knocked: bool = victim.global_position.distance_to(pos_before) > 0.05
-	var ok := damaged and knocked and bounced
-	print("HIT_TEST damaged=%s hp_after=%.1f knocked=%s bounced=%s" % [damaged, victim.hp, knocked, bounced])
-	await get_tree().create_timer(0.2).timeout
-	get_tree().quit(0 if ok else 1)
-
-## Suíte de regressão rígida (--gameplay-test): valida Ricochete Múltiplo, Parry, Voleio e Invasão Aérea.
-func _test_gameplay_suite() -> void:
-	_autoplay = false
-	start_match()
-	for p in players:
-		p.set_physics_process(false)
-	for b in balls:
-		b.consume()
-
-	# 1) RICOCHETE OFENSIVO MÚLTIPLO
-	var shooter = inner_team[0][0]
-	var v1 = inner_team[1][0]
-	var v2 = inner_team[1][1]
-	shooter.global_position = Vector3(4.0, 0.03, 0.0)
-	v1.global_position = Vector3(-4.0, 0.03, 0.0)
-	v2.global_position = Vector3(-6.2, 0.03, 0.8)
-	v1.set_physics_process(true)
-	v2.set_physics_process(true)
-	var v1_pos0: Vector3 = v1.global_position
-	var b0 = balls[0]
-	var orig0: Vector3 = shooter.global_position + Vector3(-0.7, 1.1, 0.0)
-	b0.launch(orig0, compute_launch_velocity(orig0, v1.global_position + Vector3(0, 1.0, 0), 22.0), shooter, shooter.team, 20.0)
-	await get_tree().create_timer(1.1).timeout
-	var t_ricochet: bool = v1.hp < 100.0 and v1.global_position.distance_to(v1_pos0) > 0.08 and b0.ricochet_count >= 1 and v2.hp < 100.0
-	b0.consume()
-
-	# 2) TAPA / PARRY (custa 1 MP, anula dano, inverte time e direção)
-	var p_human = inner_team[0][0]
-	p_human.global_position = Vector3(4.0, 0.03, 0.0)
-	p_human.hp = 100.0
-	p_human.has_ball = false
-	p_human.special_points = 2
-	p_human.parry_cd = 0.0
-	p_human.aim_target = Vector3(-6.0, 0.0, 0.0)
-	var b1 = balls[1]
-	b1.launch(Vector3(1.5, 1.0, 0.0), Vector3(18.0, 0.5, 0.0), v1, 1, 20.0)
-	var parry_opened: bool = p_human.request_parry()
-	on_ball_hit(p_human, b1, p_human.global_position + Vector3(0, 1.0, 0))
-	var t_parry: bool = parry_opened and p_human.hp == 100.0 and p_human.special_points == 1 and b1.team == 0 and b1.linear_velocity.x < -10.0 and b1.attack_profile == b1.AttackProfile.PARRY
-	b1.consume()
-
-	# 3) VOLEIO RÁPIDO (intercepta passe aliado no ar sem windup)
-	var ally = inner_team[0][1]
-	ally.global_position = Vector3(8.0, 0.03, 0.0)
-	p_human.has_ball = false
-	p_human.throw_cd = 0.0
-	p_human._throw_phase = 0
-	p_human.aim_target = Vector3(-8.0, 0.0, 0.0)
-	var b2 = balls[2]
-	b2.launch(p_human.global_position + Vector3(0.9, 1.1, 0.0), Vector3(-6.0, 1.2, 0.0), ally, 0, 0.0, true, p_human)
-	p_human.request_throw()
-	var t_volley: bool = b2.is_flying() and not b2.is_pass and b2.attack_profile == b2.AttackProfile.VOLLEY and b2.linear_velocity.length() > 22.0 and p_human._throw_phase == 2
-	b2.consume()
-
-	# 4) INVASÃO AÉREA (atravessa linha central no pulo, retorna ao próprio campo no chão)
-	p_human.global_position = Vector3(1.0, 0.03, 0.0)
-	p_human.velocity = Vector3(-9.0, p_human.JUMP_VELOCITY, 0.0)
-	p_human.set_physics_process(true)
-	var crossed_midair := false
-	for _i in range(24):
-		await get_tree().physics_frame
-		if not p_human.is_on_floor() and p_human.global_position.x < 0.0:
-			crossed_midair = true
-	await get_tree().create_timer(0.55).timeout
-	var clamped_on_land: bool = p_human.is_on_floor() and p_human.global_position.x >= 0.69
-	var t_air_invasion: bool = crossed_midair and clamped_on_land
-
-	var all_ok := t_ricochet and t_parry and t_volley and t_air_invasion
-	print("GAMEPLAY_TEST all_ok=%s ricochet=%s parry=%s volley=%s air_invasion=%s (crossed=%s landed_x=%.2f)" % [
-		all_ok, t_ricochet, t_parry, t_volley, t_air_invasion, crossed_midair, p_human.global_position.x
-	])
-	await get_tree().create_timer(0.2).timeout
-	get_tree().quit(0 if all_ok else 1)
-
-
+	_dbg()._send_mouse_click()

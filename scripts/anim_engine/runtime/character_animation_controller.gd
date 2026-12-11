@@ -534,6 +534,12 @@ func _on_active_action_completed() -> void:
 		action_finished.emit(finished_act, finished_exec)
 		return
 
+	if _current_clip_def != null and _current_clip_def.hold_last_frame:
+		# Mantem a pose final e a trava; quem chamou decide quando soltar (cancel_action).
+		anim_player.pause()
+		action_finished.emit(finished_act, finished_exec)
+		return
+
 	_current_is_action_locked = false
 	action_finished.emit(finished_act, finished_exec)
 	_play_locomotion(_locomotion_action)

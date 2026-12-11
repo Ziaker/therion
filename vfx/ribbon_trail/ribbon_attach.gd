@@ -87,7 +87,7 @@ func _process(delta: float) -> void:
 			dust_grains.orient_backward(back_dir)
 		dust_grains.emitting = speed > 2.0
 
-		var trail_anchor := Vector3(cur_pos.x, trail.ground_y, cur_pos.z) + back_dir * trail.head_offset
+		var trail_anchor: Vector3 = Vector3(cur_pos.x, trail.ground_y, cur_pos.z) + back_dir * trail.head_offset
 		if trail.has_method("update_from_actor"):
 			trail.update_from_actor(trail_anchor, move_dir, speed_ratio, true)
 
@@ -111,7 +111,7 @@ func _process(delta: float) -> void:
 
 		run_dust.emitting = false
 		dust_grains.emitting = false
-		var idle_anchor := Vector3(cur_pos.x, trail.ground_y, cur_pos.z) - _last_move_dir * trail.head_offset
+		var idle_anchor: Vector3 = Vector3(cur_pos.x, trail.ground_y, cur_pos.z) - _last_move_dir * trail.head_offset
 		if trail.has_method("update_from_actor"):
 			trail.update_from_actor(idle_anchor, _last_move_dir, 0.0, false)
 		_was_moving = false

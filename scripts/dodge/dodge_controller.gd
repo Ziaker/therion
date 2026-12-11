@@ -1,5 +1,6 @@
 class_name DodgeController
 extends RefCounted
+const AnimOverrides = preload("res://scripts/lab/anim_overrides.gd")
 const Rules = preload("res://scripts/stats/stat_rules.gd")
 ## Sistema de esquiva autocontido do Therion.
 ##
@@ -23,6 +24,8 @@ const AI_REACT_COOLDOWN := 0.38
 
 var player: CharacterBody3D = null
 var style: int = VfxStyle.AFTERIMAGE_BLINK
+## Demonstração/captura: mantém o corpo visível durante o deslocamento da esquiva.
+var preview_keep_visual := false
 
 # --- Humano ---
 var human_active := false
@@ -190,7 +193,7 @@ func reset() -> void:
 	if mummy != null and is_instance_valid(mummy):
 		mummy.visible = true
 		mummy.rotation = Vector3.ZERO
-		mummy.scale = Vector3.ONE
+		mummy.scale = _rest_scale(mummy)
 
 
 func clear() -> void:
@@ -252,9 +255,10 @@ func request_human(dir: Vector3) -> bool:
 		_kill_tween(human_recover_tween)
 		human_recover_tween = null
 		vnode.rotation = Vector3.ZERO
-		vnode.scale = Vector3.ONE
-	_spawn_origin_fx(meshes(), human_dir, 0.48, 1.18)
-	if vnode != null:
+		vnode.scale = _rest_scale(vnode)
+	_spawn_origin_fx(meshes(), human_dir, 0.20, 1.18)
+	_spawn_ground_skirt(human_dir)
+	if vnode != null and not preview_keep_visual:
 		vnode.visible = false
 	if g.has_method("play_sfx"):
 		g.play_sfx("dodge")
@@ -278,9 +282,10 @@ func _request_human_legacy(flat: Vector3) -> bool:
 		_kill_tween(human_recover_tween)
 		human_recover_tween = null
 		vnode.rotation = Vector3.ZERO
-		vnode.scale = Vector3.ONE
-	_spawn_origin_fx(meshes(), human_dir, 0.48, 1.18)
-	if vnode != null:
+		vnode.scale = _rest_scale(vnode)
+	_spawn_origin_fx(meshes(), human_dir, 0.20, 1.18)
+	_spawn_ground_skirt(human_dir)
+	if vnode != null and not preview_keep_visual:
 		vnode.visible = false
 	var g := _game()
 	if g != null and g.has_method("play_sfx"):
@@ -341,7 +346,7 @@ func _update_human_dodge(delta: float) -> void:
 		var local_dir := (Basis(Vector3.UP, -visual_yaw) * human_dir).normalized()
 		vnode.rotation = Vector3(local_dir.z * human_lean, 0.0, -local_dir.x * human_lean)
 		var sq := 0.06 * brake_ratio
-		vnode.scale = Vector3(1.0 + sq * 0.5, 1.0 - sq, 1.0 + sq * 0.5)
+		vnode.scale = _rest_scale(vnode) * Vector3(1.0 + sq * 0.5, 1.0 - sq, 1.0 + sq * 0.5)
 	if human_elapsed >= 0.54 or (human_reappeared and human_speed <= 0.05):
 		_end_human_dodge(false)
 
@@ -357,14 +362,14 @@ func _end_human_dodge(immediate: bool) -> void:
 	vnode.visible = true
 	if immediate:
 		vnode.rotation = Vector3.ZERO
-		vnode.scale = Vector3.ONE
+		vnode.scale = _rest_scale(vnode)
 	elif was_active and player != null:
 		_kill_tween(human_recover_tween)
 		human_recover_tween = player.create_tween()
 		human_recover_tween.bind_node(vnode)
 		human_recover_tween.set_parallel(true)
 		human_recover_tween.tween_property(vnode, "rotation", Vector3.ZERO, 0.12).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
-		human_recover_tween.tween_property(vnode, "scale", Vector3.ONE, 0.12).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
+		human_recover_tween.tween_property(vnode, "scale", _rest_scale(vnode), 0.12).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
 
 
 # ============================================================
@@ -397,9 +402,10 @@ func begin_block(dir: Vector3) -> void:
 			ai_elapsed = 0.0
 			ai_reappeared = false
 			ai_timer = 0.46
-		_spawn_origin_fx(meshes_arr, flat, 0.46, 1.15)
+		_spawn_origin_fx(meshes_arr, flat, 0.20, 1.15)
+		_spawn_ground_skirt(flat)
 		var block = player.get("block_mesh")
-		if block != null and is_instance_valid(block):
+		if block != null and is_instance_valid(block) and not preview_keep_visual:
 			block.visible = false
 
 
@@ -439,6 +445,8 @@ func _update_block_dodge(delta: float) -> void:
 
 
 func reaction_blocked() -> bool:
+	if player != null and is_instance_valid(player) and player.has_method("is_incapacitated") and player.is_incapacitated():
+		return true
 	return react_cd > 0.0 or ai_timer > 0.0 or mummy_active or human_active
 
 
@@ -488,9 +496,11 @@ func start_mummy(preferred: Vector3 = Vector3.ZERO) -> void:
 	var mummy = player.get("_mummy_model")
 	if mummy != null and is_instance_valid(mummy):
 		mummy.rotation = Vector3.ZERO
-		mummy.scale = Vector3.ONE
-		mummy.visible = false
-	_spawn_origin_fx(meshes(), mummy_dir, 0.50, 1.18)
+		mummy.scale = _rest_scale(mummy)
+		if not preview_keep_visual:
+			mummy.visible = false
+	_spawn_origin_fx(meshes(), mummy_dir, 0.20, 1.18)
+	_spawn_ground_skirt(mummy_dir)
 
 
 func _update_mummy_dash(delta: float) -> void:
@@ -541,7 +551,7 @@ func _update_mummy_dash(delta: float) -> void:
 		var local_dir := (Basis(Vector3.UP, -visual_yaw) * mummy_dir).normalized()
 		mummy.rotation = Vector3(local_dir.z * mummy_lean, 0.0, -local_dir.x * mummy_lean)
 		var sq := 0.06 * brake_ratio
-		mummy.scale = Vector3(1.0 + sq * 0.5, 1.0 - sq, 1.0 + sq * 0.5)
+		mummy.scale = _rest_scale(mummy) * Vector3(1.0 + sq * 0.5, 1.0 - sq, 1.0 + sq * 0.5)
 	if mummy_elapsed >= 0.58 or (mummy_speed <= 0.05 and mummy_reappeared):
 		_end_mummy_dash(false)
 
@@ -557,14 +567,14 @@ func _end_mummy_dash(immediate: bool) -> void:
 	mummy.visible = true
 	if immediate:
 		mummy.rotation = Vector3.ZERO
-		mummy.scale = Vector3.ONE
+		mummy.scale = _rest_scale(mummy)
 	elif was_active and player != null:
 		_kill_tween(mummy_recover_tween)
 		mummy_recover_tween = player.create_tween()
 		mummy_recover_tween.bind_node(mummy)
 		mummy_recover_tween.set_parallel(true)
 		mummy_recover_tween.tween_property(mummy, "rotation", Vector3.ZERO, 0.12).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
-		mummy_recover_tween.tween_property(mummy, "scale", Vector3.ONE, 0.12).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
+		mummy_recover_tween.tween_property(mummy, "scale", _rest_scale(mummy), 0.12).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
 
 
 # ============================================================
@@ -590,6 +600,13 @@ func meshes() -> Array:
 	return []
 
 
+## Escala de repouso do modelo (model_scale do personagem); bloco/sem modulo = 1.
+func _rest_scale(node: Node) -> Vector3:
+	if player != null and node == player.get("_mummy_model") and player.has_method("_module_base_scale"):
+		return player.call("_module_base_scale")
+	return Vector3.ONE
+
+
 func visual_node() -> Node3D:
 	if player == null:
 		return null
@@ -603,29 +620,32 @@ func visual_node() -> Node3D:
 
 
 func _spawn_origin_fx(meshes_arr: Array, dir: Vector3, duration: float, strength: float) -> void:
-	var g := _game()
-	if g == null or meshes_arr.is_empty():
+	# Echo de partida: congela a pose na origem e dissolve em fatias (SmearFX).
+	for m in meshes_arr:
+		if m is MeshInstance3D:
+			SmearFX.clear_character_smear(m)
+	if meshes_arr.is_empty() or not AnimOverrides.echo_enabled():
 		return
-	var d := Vector3(dir.x, 0.0, dir.z)
-	d = d.normalized() if d.length_squared() > 0.0001 else Vector3.RIGHT
-	var created: Array[Node] = []
-	var is_mummy := player.get("_mummy_ap") != null
-	if style == VfxStyle.ECHO_PHASE:
-		created = SmearFX.play_dodge_echo_departure(meshes_arr, d, g, duration * 0.80, 1.22, 2, {}, not is_mummy)
-	else:
-		created = SmearFX.play_dodge_afterimage_origin(meshes_arr, d, g, duration, strength, {}, not is_mummy)
-	_track_fx(created)
+	var g := _game()
+	if g == null:
+		return
+	var echo_dur := AnimOverrides.echo_duration(duration)
+	_track_fx(SmearFX.play_dodge_echo_departure(meshes_arr, dir, g, echo_dur, strength))
+
+
+func _spawn_ground_skirt(dir: Vector3) -> void:
+	var g := _game()
+	if g == null or player == null or not is_instance_valid(player):
+		return
+	if g.has_method("spawn_dash_ground_skirt"):
+		g.spawn_dash_ground_skirt(player.global_position, dir)
 
 
 func _play_arrival_fx(meshes_arr: Array, dir: Vector3, duration: float, strength: float) -> void:
-	if meshes_arr.is_empty():
+	# Echo de chegada: rematerializa a malha viva em fatias/espinhos (SmearFX).
+	if meshes_arr.is_empty() or not AnimOverrides.echo_enabled():
 		return
-	var d := Vector3(dir.x, 0.0, dir.z)
-	d = d.normalized() if d.length_squared() > 0.0001 else Vector3.RIGHT
-	if style == VfxStyle.ECHO_PHASE:
-		SmearFX.play_dodge_echo_arrival(meshes_arr, d, duration * 1.15, 1.15)
-	else:
-		SmearFX.play_dodge_arrival_settle(meshes_arr, d, duration, strength)
+	SmearFX.play_dodge_echo_arrival(meshes_arr, dir, AnimOverrides.echo_duration(duration), strength)
 
 
 func _track_fx(nodes: Array[Node]) -> void:

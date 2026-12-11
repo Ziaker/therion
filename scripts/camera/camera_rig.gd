@@ -24,6 +24,7 @@ func setup(p_main: Node, p_camera: Camera3D) -> void:
 	_aim.near = 0.05
 	_aim.far = 160.0
 	_aim.top_level = true
+	_aim.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
 	_aim.current = false
 	p_main.add_child(_aim)
 	_aim.current = false

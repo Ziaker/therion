@@ -8,6 +8,7 @@ const SAVE_PATH := "user://dodgeball_options.cfg"
 const BALL_SCENE: PackedScene = preload("res://assets/models/ball.glb")
 const FilterCatalog = preload("res://scripts/filters/filter_catalog.gd")
 const FilterPreviewScript = preload("res://scripts/filters/filter_preview.gd")
+const InputActionsScript = preload("res://scripts/input/input_actions.gd")
 
 const INK := Color("#0c1216")
 const PANEL := Color("#131b21")
@@ -48,7 +49,7 @@ const BALL_COLORS := [
 	{"key": "capture_flash", "label": "Flash de captura", "group": "impact", "uniform": "color", "default": Color(1.0, 0.99, 0.95), "preview": "capture_flash"},
 	{"key": "sonic_core", "label": "Núcleo sônico", "group": "impact", "uniform": "core_color", "default": Color(1.0, 0.541, 0.239), "preview": "sonic"},
 	{"key": "sonic_edge", "label": "Borda sônica", "group": "impact", "uniform": "edge_color", "default": Color(0.98, 0.98, 0.97), "preview": "sonic_edge"},
-	{"key": "contact_shadow", "label": "Sombra de contato", "group": "impact", "uniform": "color", "default": Color(0.96, 0.97, 0.98), "preview": "shadow"},
+	{"key": "contact_shadow", "label": "Sombra de contato", "group": "impact", "uniform": "color", "default": Color(0.02, 0.03, 0.04), "preview": "shadow"},
 ]
 
 var game: Node = null
@@ -63,6 +64,8 @@ var _title_font: Font
 var _body_font: Font
 var _tab_buttons: Dictionary = {}
 var _tab_bodies: Dictionary = {}
+var _rebind_buttons: Dictionary = {}
+var _awaiting_rebind_action: StringName = &""
 var _ball_group_buttons: Dictionary = {}
 var _ball_group_bodies: Dictionary = {}
 
@@ -73,6 +76,9 @@ var _color_hex_labels: Dictionary = {}
 
 var _master := 1.0
 var _sfx := 1.0
+var _music := 0.55
+var _music_slider: HSlider
+var _music_value: Label
 var _muted := false
 var _fullscreen := false
 var _vsync := true
@@ -84,6 +90,10 @@ var _camera_profile := "ACTION"
 var _shake_scale := 1.0
 var _distant_shake := true
 var _energy_conservation := true
+var _hitstop_enabled := true
+var _aim_assist := true
+var _aim_toggle: Button
+var _hitstop_ticks := 4
 var _hud_theme := "panel"
 
 var _master_slider: HSlider
@@ -100,6 +110,9 @@ var _vsync_toggle: Button
 var _camera_toggle: Button
 var _distant_toggle: Button
 var _energy_toggle: Button
+var _hitstop_toggle: Button
+var _hitstop_slider: HSlider
+var _hitstop_value: Label
 var _resolution_option: OptionButton
 var _fps_option: OptionButton
 var _profile_option: OptionButton
@@ -155,6 +168,7 @@ func setup(p_game: Node) -> void:
 	_apply_audio()
 	_apply_video()
 	_apply_camera()
+	_apply_gameplay()
 	_apply_hud()
 	_apply_filters()
 	_apply_ball_palette()
@@ -248,7 +262,16 @@ func _unhandled_input(event: InputEvent) -> void:
 		return
 	if event is InputEventKey:
 		var k := event as InputEventKey
-		if k.pressed and not k.echo and k.keycode == KEY_ESCAPE:
+		if not k.pressed or k.echo:
+			return
+		if _awaiting_rebind_action != &"":
+			if k.keycode != KEY_ESCAPE:
+				InputActionsScript.rebind_key(_awaiting_rebind_action, k.keycode, true)
+			_awaiting_rebind_action = &""
+			_refresh_rebind_labels()
+			get_viewport().set_input_as_handled()
+			return
+		if k.keycode == KEY_ESCAPE:
 			handle_escape()
 			get_viewport().set_input_as_handled()
 
@@ -332,7 +355,7 @@ func _build_ui() -> void:
 	rail.add_theme_constant_override("separation", 7)
 	body.add_child(rail)
 	rail.add_child(_label("SEÇÕES", 10, MUTED, HORIZONTAL_ALIGNMENT_LEFT, _title_font))
-	for tab_def in [["JOGO", "game"], ["ÁUDIO", "audio"], ["VÍDEO", "video"], ["BOLA", "ball"], ["FILTROS", "filter"]]:
+	for tab_def in [["JOGO", "game"], ["CONTROLES", "controls"], ["ÁUDIO", "audio"], ["VÍDEO", "video"], ["BOLA", "ball"], ["FILTROS", "filter"]]:
 		var b := _tab_button(String(tab_def[0]), String(tab_def[1]))
 		rail.add_child(b)
 	var spacer := Control.new()
@@ -349,7 +372,7 @@ func _build_ui() -> void:
 	var content_host := content_margin.get_child(0) as Control
 	content_host.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	content_host.mouse_filter = Control.MOUSE_FILTER_PASS
-	for tab_def in [["JOGO", "game"], ["ÁUDIO", "audio"], ["VÍDEO", "video"], ["BOLA", "ball"], ["FILTROS", "filter"]]:
+	for tab_def in [["JOGO", "game"], ["CONTROLES", "controls"], ["ÁUDIO", "audio"], ["VÍDEO", "video"], ["BOLA", "ball"], ["FILTROS", "filter"]]:
 		var id := String(tab_def[1])
 		var body_node := _make_scroll()
 		body_node.visible = false
@@ -357,6 +380,7 @@ func _build_ui() -> void:
 		content_host.add_child(body_node)
 		_tab_bodies[id] = body_node
 	_build_game_tab(_tab_bodies["game"])
+	_build_controls_tab(_tab_bodies["controls"])
 	_build_audio_tab(_tab_bodies["audio"])
 	_build_video_tab(_tab_bodies["video"])
 	_build_ball_tab(_tab_bodies["ball"])
@@ -421,6 +445,36 @@ func _build_game_tab(parent: ScrollContainer) -> void:
 	_update_toggle_text(_distant_toggle, _distant_shake)
 	_update_toggle_text(_energy_toggle, _energy_conservation)
 
+	v.add_child(_section("IMPACTO"))
+	_hitstop_toggle = _toggle_row(v, "Hitstop no impacto", _hitstop_enabled)
+	_hitstop_toggle.toggled.connect(func(on: bool) -> void:
+		_hitstop_enabled = on
+		_dirty = true
+		_apply_gameplay()
+		_update_toggle_text(_hitstop_toggle, on)
+	)
+	_hitstop_slider = _slider_row(v, "Duração do hitstop", 0.0, 24.0, 1.0, float(_hitstop_ticks), "ticks", func(value: float) -> void:
+		_hitstop_ticks = int(round(value))
+		if _hitstop_value != null:
+			_hitstop_value.text = "%d ticks" % _hitstop_ticks
+		_dirty = true
+		_apply_gameplay()
+	)
+	_hitstop_value = _slider_value_label(_hitstop_slider.get_parent(), _hitstop_slider.value, "ticks")
+	if _hitstop_value != null:
+		_hitstop_value.text = "%d ticks" % _hitstop_ticks
+	_update_toggle_text(_hitstop_toggle, _hitstop_enabled)
+
+	v.add_child(_section("CONTROLES"))
+	_aim_toggle = _toggle_row(v, "Assistência de mira (puxa para o rival próximo)", _aim_assist)
+	_aim_toggle.toggled.connect(func(on: bool) -> void:
+		_aim_assist = on
+		_dirty = true
+		_apply_gameplay()
+		_update_toggle_text(_aim_toggle, on)
+	)
+	_update_toggle_text(_aim_toggle, _aim_assist)
+
 	v.add_child(_section("HUD"))
 	_hud_option = _option_row(v, "Tema da HUD", ["PANEL BREAK", "PRINT LEAGUE", "HYPER INK"], [_hud_theme_name(_hud_theme)])
 	_hud_option.item_selected.connect(func(idx: int) -> void:
@@ -431,9 +485,71 @@ func _build_game_tab(parent: ScrollContainer) -> void:
 	v.add_child(_note("A troca de HUD também pode ser feita com F5. As opções não alteram a partida nem o balanceamento."))
 
 	v.add_child(_section("ATALHOS"))
-	var help := _label("WASD mover  ·  SHIFT correr  ·  MOUSE mirar  ·  LMB arremessar  ·  RMB pegar\nQ passar  ·  E especial  ·  F tapa/parry  ·  TAB trocar  ·  T smear  ·  ESC pausa\nF1 câmera dinâmica  ·  F2 perfil  ·  F3 lab da câmera  ·  F5 HUD  ·  F6 HUD Lab", 11, TEXT, HORIZONTAL_ALIGNMENT_LEFT, _body_font)
+	var help := _label("WASD mover  ·  SHIFT correr  ·  MOUSE câmera  ·  mira automática  ·  LMB arremessar  ·  RMB pegar\nQ passar  ·  E especial  ·  F tapa/parry  ·  TAB alternar alvo  ·  R trocar interno  ·  T smear  ·  ESC pausa\nF1 câmera dinâmica  ·  F2 perfil  ·  F3 lab da câmera  ·  F5 HUD  ·  F6 HUD Lab", 11, TEXT, HORIZONTAL_ALIGNMENT_LEFT, _body_font)
 	help.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	v.add_child(help)
+
+
+func _build_controls_tab(parent: ScrollContainer) -> void:
+	InputActionsScript.ensure_registered(false)
+	var v := _scroll_body(parent)
+	v.add_child(_section("REMAPEAMENTO DE TECLADO"))
+	var defs := [
+		[&"move_up", "Mover para cima"],
+		[&"move_down", "Mover para baixo"],
+		[&"move_left", "Mover para esquerda"],
+		[&"move_right", "Mover para direita"],
+		[&"jump", "Salto / Sky Counter"],
+		[&"dodge", "Esquiva / Dash"],
+		[&"pass_ball", "Passe"],
+		[&"parry_ball", "Tapa / Parry"],
+		[&"special", "Especial"],
+		[&"switch_char", "Trocar jogador"],
+		[&"cycle_target", "Trocar alvo"],
+	]
+	for d in defs:
+		var act: StringName = d[0]
+		var row := HBoxContainer.new()
+		row.add_theme_constant_override("separation", 10)
+		var lbl := _label(String(d[1]), 13, TEXT, HORIZONTAL_ALIGNMENT_LEFT, _body_font)
+		lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		row.add_child(lbl)
+		var btn := _button(_action_key_label(act), false)
+		btn.custom_minimum_size = Vector2(180, 34)
+		btn.pressed.connect(func() -> void:
+			_awaiting_rebind_action = act
+			_refresh_rebind_labels()
+		)
+		row.add_child(btn)
+		_rebind_buttons[act] = btn
+		v.add_child(row)
+	var reset_btn := _button("RESTAURAR TECLAS PADRÃO", false)
+	reset_btn.custom_minimum_size = Vector2(240, 36)
+	reset_btn.pressed.connect(func() -> void:
+		_awaiting_rebind_action = &""
+		InputActionsScript.reset_to_defaults()
+		_refresh_rebind_labels()
+	)
+	v.add_child(reset_btn)
+	v.add_child(_note("Clique em uma ação e pressione a nova tecla (ESC cancela)."))
+
+
+func _action_key_label(action: StringName) -> String:
+	if _awaiting_rebind_action == action:
+		return "Pressione tecla..."
+	for ev in InputMap.action_get_events(action):
+		if ev is InputEventKey:
+			var k := ev as InputEventKey
+			var code := k.keycode if k.keycode != KEY_NONE else k.physical_keycode
+			return OS.get_keycode_string(code)
+	return "—"
+
+
+func _refresh_rebind_labels() -> void:
+	for act in _rebind_buttons.keys():
+		var btn = _rebind_buttons[act]
+		if is_instance_valid(btn):
+			(btn as Button).text = _action_key_label(act)
 
 
 func _build_audio_tab(parent: ScrollContainer) -> void:
@@ -453,6 +569,13 @@ func _build_audio_tab(parent: ScrollContainer) -> void:
 		_apply_audio()
 	)
 	_sfx_value = _slider_value_label(_sfx_slider.get_parent(), _sfx_slider.value, "%d%%")
+	_music_slider = _slider_row(v, "Volume da música", 0.0, 1.0, 0.01, _music, "%d%%", func(value: float) -> void:
+		_music = value
+		_music_value.text = "%d%%" % int(round(value * 100.0))
+		_dirty = true
+		_apply_audio()
+	)
+	_music_value = _slider_value_label(_music_slider.get_parent(), _music_slider.value, "%d%%")
 	_mute_toggle = _toggle_row(v, "Silenciar tudo", _muted)
 	_mute_toggle.toggled.connect(func(on: bool) -> void:
 		_muted = on
@@ -460,7 +583,7 @@ func _build_audio_tab(parent: ScrollContainer) -> void:
 		_apply_audio()
 		_update_toggle_text(_mute_toggle, on)
 	)
-	v.add_child(_note("O jogo usa áudio sintetizado em Master. Os efeitos são roteados para um bus SFX exclusivo; a música não existe neste protótipo."))
+	v.add_child(_note("Todo o áudio é sintetizado por código. Efeitos, música e torcida têm barramentos próprios (SFX, Music, Ambience)."))
 
 
 func _build_video_tab(parent: ScrollContainer) -> void:
@@ -536,7 +659,7 @@ func _build_ball_tab(parent: ScrollContainer) -> void:
 	var desc := _label("O preview 3D usa o mesmo shader e material da bola em jogo. Cada cor abaixo tem um preview animado do elemento correspondente.", 11, MUTED, HORIZONTAL_ALIGNMENT_LEFT, _body_font)
 	desc.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	info.add_child(desc)
-	info.add_child(_note("As mudanças são aplicadas imediatamente em todas as 6 bolas, na bola carregada e nos efeitos já existentes."))
+	info.add_child(_note("As mudanças são aplicadas imediatamente em todas as bolas, na bola carregada e nos efeitos já existentes."))
 
 	var groups := HBoxContainer.new()
 	groups.add_theme_constant_override("separation", 6)
@@ -1236,6 +1359,26 @@ func _color_hex(c: Color) -> String:
 	return "#" + c.to_html(false).to_upper()
 
 
+## Aplica um estilo de bola: volta tudo ao padrao e sobrescreve as cores do preset.
+func apply_ball_preset(colors: Dictionary) -> void:
+	for def in BALL_COLORS:
+		var k := String(def.key)
+		var c: Color = colors.get(k, def.default)
+		_colors[k] = c
+		if _color_previews.has(k):
+			(_color_previews[k] as ColorPreview).tint = c
+		if _color_hex_labels.has(k):
+			(_color_hex_labels[k] as Label).text = _color_hex(c)
+		if _color_pickers.has(k):
+			var picker: ColorPickerButton = _color_pickers[k]
+			picker.set_block_signals(true)
+			picker.color = c
+			picker.set_block_signals(false)
+	_dirty = true
+	_apply_ball_palette()
+	_save_config()
+
+
 func _set_ball_color(key: String, c: Color) -> void:
 	c.a = 1.0
 	_colors[key] = c
@@ -1272,6 +1415,16 @@ func _update_all_controls() -> void:
 	if _energy_toggle != null:
 		_energy_toggle.set_pressed_no_signal(_energy_conservation)
 		_update_toggle_text(_energy_toggle, _energy_conservation)
+	if _hitstop_toggle != null:
+		_hitstop_toggle.set_pressed_no_signal(_hitstop_enabled)
+		_update_toggle_text(_hitstop_toggle, _hitstop_enabled)
+	if _aim_toggle != null:
+		_aim_toggle.set_pressed_no_signal(_aim_assist)
+		_update_toggle_text(_aim_toggle, _aim_assist)
+	if _hitstop_slider != null:
+		_hitstop_slider.set_value_no_signal(float(_hitstop_ticks))
+	if _hitstop_value != null:
+		_hitstop_value.text = "%d ticks" % _hitstop_ticks
 	if _profile_option != null:
 		for i in range(_profile_option.item_count):
 			if _profile_option.get_item_text(i) == _camera_profile:
@@ -1314,6 +1467,9 @@ func _apply_audio() -> void:
 	var sfx_idx := AudioServer.get_bus_index("SFX")
 	if sfx_idx >= 0:
 		AudioServer.set_bus_volume_db(sfx_idx, linear_to_db(clampf(_sfx, 0.0001, 1.0)))
+	var music_idx := AudioServer.get_bus_index("Music")
+	if music_idx >= 0:
+		AudioServer.set_bus_volume_db(music_idx, linear_to_db(clampf(_music, 0.0001, 1.0)))
 
 
 func _apply_video() -> void:
@@ -1343,6 +1499,14 @@ func _apply_camera() -> void:
 	game.set("camera_shake_scale", _shake_scale)
 	game.set("distant_camera_events", _distant_shake)
 	game.set("knockback_energy_conservation", _energy_conservation)
+
+
+func _apply_gameplay() -> void:
+	if game == null:
+		return
+	game.set("hitstop_enabled", _hitstop_enabled)
+	game.set("hitstop_ticks", _hitstop_ticks)
+	game.set("aim_assist", _aim_assist)
 
 
 func _apply_hud() -> void:
@@ -1402,6 +1566,8 @@ func _apply_ball_palette() -> void:
 		var mat: ShaderMaterial = b.get("_ball_mat")
 		if mat != null:
 			_apply_ball_material(mat)
+			if b.has_method("apply_skin_override"):
+				b.call("apply_skin_override", mat)
 		var trail: ShaderMaterial = b.get("_trail_mat")
 		if trail != null:
 			trail.set_shader_parameter("core_color", _with_alpha(_colors.trail_core, 0.84))
@@ -1409,17 +1575,16 @@ func _apply_ball_palette() -> void:
 		var sparks: ShaderMaterial = b.get("_sparks_mat")
 		if sparks != null:
 			sparks.set_shader_parameter("tint", _with_alpha(_colors.sparks, 0.88))
-		var shadow = b.get("_shadow_node")
-		if shadow != null and shadow is Node:
-			var smat = shadow.get("_mat")
-			if smat is ShaderMaterial:
-				smat.set_shader_parameter("color", _with_alpha(_colors.contact_shadow, 0.32))
+		# Sombra da bola: disco escuro fixo (nao recolorida pelas opcoes).
 	for p in game.get("players"):
 		if not is_instance_valid(p):
 			continue
 		var held: ShaderMaterial = p.get("_held_ball_mat")
 		if held != null:
 			_apply_ball_material(held)
+			var hb = p.get("held_ball")
+			if hb != null and is_instance_valid(hb) and hb.has_method("apply_skin_override"):
+				hb.call("apply_skin_override", held)
 	if _preview_mat != null:
 		_apply_ball_material(_preview_mat)
 	_scan_dynamic_fx()
@@ -1553,6 +1718,7 @@ func _load_config() -> void:
 		return
 	_master = float(cfg.get_value("audio", "master", _master))
 	_sfx = float(cfg.get_value("audio", "sfx", _sfx))
+	_music = float(cfg.get_value("audio", "music", _music))
 	_muted = bool(cfg.get_value("audio", "muted", _muted))
 	_fullscreen = bool(cfg.get_value("video", "fullscreen", _fullscreen))
 	_vsync = bool(cfg.get_value("video", "vsync", _vsync))
@@ -1564,6 +1730,9 @@ func _load_config() -> void:
 	_shake_scale = float(cfg.get_value("camera", "shake_scale", _shake_scale))
 	_distant_shake = bool(cfg.get_value("camera", "distant_shake", _distant_shake))
 	_energy_conservation = bool(cfg.get_value("camera", "energy_conservation", _energy_conservation))
+	_hitstop_enabled = bool(cfg.get_value("gameplay", "hitstop_enabled", _hitstop_enabled))
+	_aim_assist = bool(cfg.get_value("gameplay", "aim_assist", _aim_assist))
+	_hitstop_ticks = clampi(int(cfg.get_value("gameplay", "hitstop_ticks", _hitstop_ticks)), 0, 24)
 	_hud_theme = String(cfg.get_value("hud", "theme", _hud_theme))
 	for def in BALL_COLORS:
 		var key := String(def.key)
@@ -1596,6 +1765,7 @@ func _save_config() -> bool:
 		push_warning("Nao foi possivel ler %s antes de salvar (%s); gravando somente as chaves conhecidas." % [SAVE_PATH, error_string(load_err)])
 	cfg.set_value("audio", "master", _master)
 	cfg.set_value("audio", "sfx", _sfx)
+	cfg.set_value("audio", "music", _music)
 	cfg.set_value("audio", "muted", _muted)
 	cfg.set_value("video", "fullscreen", _fullscreen)
 	cfg.set_value("video", "vsync", _vsync)
@@ -1607,6 +1777,9 @@ func _save_config() -> bool:
 	cfg.set_value("camera", "shake_scale", _shake_scale)
 	cfg.set_value("camera", "distant_shake", _distant_shake)
 	cfg.set_value("camera", "energy_conservation", _energy_conservation)
+	cfg.set_value("gameplay", "hitstop_enabled", _hitstop_enabled)
+	cfg.set_value("gameplay", "aim_assist", _aim_assist)
+	cfg.set_value("gameplay", "hitstop_ticks", _hitstop_ticks)
 	cfg.set_value("hud", "theme", _hud_theme)
 	for def in BALL_COLORS:
 		var key := String(def.key)
@@ -1626,6 +1799,7 @@ func _save_config() -> bool:
 func _reset_defaults() -> void:
 	_master = 0.85
 	_sfx = 0.9
+	_music = 0.55
 	_muted = false
 	_fullscreen = false
 	_vsync = true
@@ -1637,6 +1811,9 @@ func _reset_defaults() -> void:
 	_shake_scale = 1.0
 	_distant_shake = true
 	_energy_conservation = true
+	_hitstop_enabled = true
+	_aim_assist = true
+	_hitstop_ticks = 4
 	_hud_theme = "panel"
 	_filter_active_id = ""
 	_filter_focus_id = FilterCatalog.PRINT
@@ -1658,6 +1835,10 @@ func _reset_defaults() -> void:
 		_master_slider.set_value_no_signal(_master)
 	if _sfx_slider != null:
 		_sfx_slider.set_value_no_signal(_sfx)
+	if _music_slider != null:
+		_music_slider.set_value_no_signal(_music)
+	if _music_value != null:
+		_music_value.text = "%d%%" % int(round(_music * 100.0))
 	if _ui_scale_slider != null:
 		_ui_scale_slider.set_value_no_signal(_ui_scale)
 	if _shake_slider != null:
@@ -1670,9 +1851,14 @@ func _reset_defaults() -> void:
 		_ui_scale_value.text = "%d%%" % int(round(_ui_scale * 100.0))
 	if _shake_value != null:
 		_shake_value.text = "%d%%" % int(round(_shake_scale * 100.0))
+	if _hitstop_slider != null:
+		_hitstop_slider.set_value_no_signal(float(_hitstop_ticks))
+	if _hitstop_value != null:
+		_hitstop_value.text = "%d ticks" % _hitstop_ticks
 	_apply_audio()
 	_apply_video()
 	_apply_camera()
+	_apply_gameplay()
 	_apply_hud()
 	_apply_filters()
 	_apply_ball_palette()

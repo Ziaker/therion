@@ -5,6 +5,11 @@ extends RefCounted
 ## the 1600x900 design coordinate space; the view applies the fit transform.
 
 const DESIGN := Vector2(1600.0, 900.0)
+## Popups de evento (SMACK/PARRY/...) desenhados a 70% do tamanho original.
+const EVENT_SCALE := 0.7
+## Balões de evento removidos a pedido do criador. O estado de announce segue
+## existindo para eventos/testes, mas nao e desenhado no HUD.
+const EVENT_POPUPS_VISIBLE := false
 
 
 static func fit_for(size: Vector2) -> Dictionary:
@@ -68,6 +73,16 @@ static func rotate_matrix(fit: Dictionary, origin: Vector2, center: Vector2, deg
 	var basis := Transform2D(deg_to_rad(degrees), Vector2.ZERO)
 	var design_origin: Vector2 = origin + center - basis * center
 	return Transform2D(basis.x * s, basis.y * s, design_origin * s)
+
+
+## Encolhe o grupo desenhado (poligono + textos) ao redor do centro local do
+## popup (0..w, 0..h), antes da rotacao/fit aplicada pelo matrix do grupo.
+static func scale_matrix_around(matrix: Transform2D, local_center: Vector2, factor: float) -> Transform2D:
+	if is_equal_approx(factor, 1.0):
+		return matrix
+	var scale_local := Transform2D(Vector2(factor, 0.0), Vector2(0.0, factor),
+		local_center * (1.0 - factor))
+	return matrix * scale_local
 
 
 static func rect(ci: CanvasItem, x: float, y: float, w: float, h: float, color: Color) -> void:

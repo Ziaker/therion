@@ -55,7 +55,8 @@ func draw_hud(fit: Dictionary) -> void:
 		profile.color("keys_text", Color("#fff8e9")),
 		profile.color("key_cap", Color("#e8e6d9")),
 		profile.color("key_text", Color("#101716")))
-	_draw_event(fit, top)
+	if HudPaint.EVENT_POPUPS_VISIBLE:
+		_draw_event(fit, top)
 
 
 func _draw_team(fit: Dictionary, team: int, x: float, y: float) -> void:
@@ -70,7 +71,7 @@ func _draw_team(fit: Dictionary, team: int, x: float, y: float) -> void:
 	var hx := x + TEAM_BORDER + TEAM_PAD_X
 	var hy := y + TEAM_BORDER + TEAM_PAD_TOP
 	var hw := TEAM_W - (TEAM_BORDER + TEAM_PAD_X) * 2.0
-	HudPaint.text(self, display_font, "SEU TIME" if team == 0 else "RIVAIS", hx, hy, 13, 13.0,
+	HudPaint.text(self, display_font, "SEU TIME" if team == 0 else String(snapshot().get("rival_name", "RIVAIS")), hx, hy, 13, 13.0,
 		team_color, HORIZONTAL_ALIGNMENT_LEFT, 2.0)
 	HudPaint.text(self, mono_bold_font, "%d / 3" % team_alive(team), hx + hw, hy, 13, 13.0,
 		team_color, HORIZONTAL_ALIGNMENT_RIGHT, 0.0)
@@ -147,7 +148,7 @@ func _draw_clock(fit: Dictionary, top: float) -> void:
 	HudPaint.rect(self, x, y, CLOCK_W, 6.0, profile.color("urgent", Color("#fa796b")) if urgent else accent)
 	HudPaint.text(self, display_font, time_text(), x + CLOCK_W * 0.5, y + 14.43, 56, 50.4,
 		paper, HORIZONTAL_ALIGNMENT_CENTER, -5.0)
-	HudPaint.text(self, mono_bold_font, "TEMPO · %d BOLAS" % int(snapshot().get("ball_count_configured", 6)),
+	HudPaint.text(self, mono_bold_font, ("MORTE SÚBITA" if bool(snapshot().get("sudden_death", false)) else "TEMPO · %d BOLAS" % int(snapshot().get("ball_count_configured", 6))),
 		x + CLOCK_W * 0.5, y + 72.82, 11, 11.0, accent, HORIZONTAL_ALIGNMENT_CENTER, 2.0)
 
 
@@ -179,6 +180,7 @@ func _draw_status(fit: Dictionary, bottom: float) -> void:
 		HORIZONTAL_ALIGNMENT_LEFT, -1.5, [], 0, Color.BLACK, 1.0)
 	HudPaint.text(self, mono_bold_font, status_sub_text(), sx + 16.0, y + 39.0, 10, 13.5, ink,
 		HORIZONTAL_ALIGNMENT_LEFT, 1.0)
+	draw_status_stats(sx + 16.0, y + 50.0, 11, 12.0)
 	var pips := special_count()
 	for i in range(4):
 		var px := sx + 279.0 + i * (31.0 + 3.0)
@@ -188,8 +190,7 @@ func _draw_status(fit: Dictionary, bottom: float) -> void:
 		HudPaint.rect(self, 0.0, 0.0, 31.0, 15.0, ink)
 		HudPaint.rect(self, 2.0, 2.0, 27.0, 11.0, profile.color("pip_on", Color("#29283b")) if i < pips else profile.color("pip_off", Color("#55573e")))
 		HudPaint.begin_base(self, fit)
-	var cap := "ESPECIAL · —/4" if entry.is_empty() else "ESPECIAL · %d/%d" % [pips, special_max()]
-	HudPaint.text(self, mono_bold_font, cap, sx + 279.0, y + 36.0, 11, 13.58, ink,
+	HudPaint.text(self, mono_bold_font, "ESPECIAL", sx + 279.0, y + 36.0, 11, 13.58, ink,
 		HORIZONTAL_ALIGNMENT_LEFT, 0.7)
 
 
@@ -248,6 +249,7 @@ func _draw_event(fit: Dictionary, top: float) -> void:
 	var cy := top + 216.0
 	var m := HudPaint.rotate_matrix(fit, Vector2(cx - w * 0.5, cy - block_h * 0.5),
 		Vector2(w * 0.5, block_h * 0.5), -6.0)
+	m = HudPaint.scale_matrix_around(m, Vector2(w * 0.5, block_h * 0.5), HudPaint.EVENT_SCALE)
 	HudPaint.begin_group(self, fit, m)
 	HudPaint.text(self, display_font, big, 0.0, 0.0, 80, 69.6, _accent(),
 		HORIZONTAL_ALIGNMENT_LEFT, -5.0,

@@ -32,6 +32,9 @@ prototypes/dodge_v3_qa/
 *.webp
 !hud/assets/portraits/*.png
 !hud/assets/portraits/*.png.import
+!vfx/hit_fx/frames3d/*.png
+!vfx/hit_fx/frames3d/*.png.import
+!vfx/hit_fx/source/*.gif
 
 # Character / unit 3D models
 assets/monsters/
@@ -47,3 +50,5 @@ assets/tact_units/
 
 # Local packaging folder
 ZIpes/
+# executavel do Godot (176 MB): nao versionar
+Godot_v*.exe

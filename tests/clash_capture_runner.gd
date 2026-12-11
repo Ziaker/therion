@@ -109,8 +109,18 @@ func _run_duel() -> void:
 	get_tree().quit(0)
 
 
+func _ensure_balls(n: int) -> void:
+	while game.balls.size() < n:
+		var b = game.BallScript.new()
+		b.name = "TestBall%d" % game.balls.size()
+		game.add_child(b)
+		b.setup(game, Vector3(30.0 + float(game.balls.size()), 0.0, 0.0))
+		game.balls.append(b)
+
+
 func _run_third() -> void:
 	_reset_pair()
+	_ensure_balls(3)
 	var a = game.balls[0]
 	var b = game.balls[1]
 	var c = game.balls[2]
@@ -138,6 +148,7 @@ func _run_third() -> void:
 
 
 func _run_triple() -> void:
+	_ensure_balls(3)
 	_reset_all_balls()
 	var a = game.balls[0]
 	var b = game.balls[1]

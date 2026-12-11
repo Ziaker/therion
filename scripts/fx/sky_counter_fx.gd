@@ -35,10 +35,11 @@ static func _kill_node_tweens(node: Node) -> void:
 	node.remove_meta("sky_tw")
 
 
-static func _host_root(host: Node, node_name: String) -> Node3D:
+static func _host_root(host: Node, node_name: String, session: int = 0) -> Node3D:
 	var root := Node3D.new()
 	root.name = node_name
 	root.add_to_group(GROUP)
+	root.set_meta("sky_session", session)
 	host.add_child(root)
 	return root
 
@@ -50,6 +51,20 @@ static func clear_all(host: Node) -> void:
 		if is_instance_valid(n):
 			_kill_node_tweens(n)
 			n.free()
+
+
+## Limpa apenas os VFX de uma execução. Evita apagar a sessão de outro
+## jogador quando duas execuções coexistem (ex.: humano + IA no mesmo round).
+static func clear_session(host: Node, session: int) -> void:
+	if host == null or not is_instance_valid(host):
+		return
+	for n in host.get_tree().get_nodes_in_group(GROUP):
+		if not is_instance_valid(n):
+			continue
+		if int(n.get_meta("sky_session", -1)) != session:
+			continue
+		_kill_node_tweens(n)
+		n.free()
 
 
 static func _unshaded(alpha: float = 1.0, vertex_color: bool = true) -> StandardMaterial3D:
@@ -117,11 +132,32 @@ static func _build_blades(mesh: ImmediateMesh, origin: Vector3, axis: Vector3, c
 		_quad(mesh, base, mid + tangent * w, tip, mid - tangent * w * 0.8, col)
 
 
-static func parry_crown(host: Node, pos: Vector3, up_dir: Vector3 = Vector3.UP) -> void:
+static func _add_contact_flash(host: Node, pos: Vector3, color: Color, reach: float, duration: float, session: int) -> void:
 	if host == null or not is_instance_valid(host):
 		return
-	var root := _host_root(host, "SkyParryCrown")
+	var light := OmniLight3D.new()
+	light.name = "SkyContactFlash"
+	light.light_color = color
+	light.light_energy = 5.5
+	light.omni_range = reach
+	light.shadow_enabled = false
+	light.add_to_group(GROUP)
+	light.set_meta("sky_session", session)
+	host.add_child(light)
+	light.global_position = pos
+	var tw := host.create_tween()
+	tw.bind_node(light)
+	_register_tween(light, tw)
+	tw.tween_property(light, "light_energy", 0.0, duration)
+	tw.tween_callback(light.queue_free)
+
+
+static func parry_crown(host: Node, pos: Vector3, up_dir: Vector3 = Vector3.UP, session: int = 0) -> void:
+	if host == null or not is_instance_valid(host):
+		return
+	var root := _host_root(host, "SkyParryCrown", session)
 	root.global_position = pos
+	_add_contact_flash(host, pos + Vector3(0.0, 0.25, 0.0), Color(1.0, 0.93, 0.78), 3.2, 0.09, session)
 	var mat := _unshaded(1.0)
 	var mesh := ImmediateMesh.new()
 	mesh.surface_begin(Mesh.PRIMITIVE_TRIANGLES)
@@ -163,10 +199,10 @@ static func parry_crown(host: Node, pos: Vector3, up_dir: Vector3 = Vector3.UP) 
 	tw.chain().tween_callback(root.queue_free)
 
 
-static func vertical_departure(host: Node, origin: Vector3, top: Vector3, snapshots: Array, base_color: Color = IVORY) -> void:
+static func vertical_departure(host: Node, origin: Vector3, top: Vector3, snapshots: Array, base_color: Color = IVORY, session: int = 0) -> void:
 	if host == null or not is_instance_valid(host):
 		return
-	var root := _host_root(host, "SkyBlinkDeparture")
+	var root := _host_root(host, "SkyBlinkDeparture", session)
 	root.global_position = origin
 	# ghost da pose capturada, dissipando para cima
 	for snap in snapshots:
@@ -214,13 +250,13 @@ static func vertical_departure(host: Node, origin: Vector3, top: Vector3, snapsh
 	tw.chain().tween_callback(root.queue_free)
 
 
-static func vertical_arrival(host: Node, top: Vector3, meshes: Array) -> void:
+static func vertical_arrival(host: Node, top: Vector3, meshes: Array, session: int = 0) -> void:
 	if host == null or not is_instance_valid(host):
 		return
 	for m in meshes:
 		if m is MeshInstance3D and is_instance_valid(m):
 			SmearFX.apply_arrival_settle(m, Vector3.DOWN, 0.22, 0.95, {})
-	var root := _host_root(host, "SkyBlinkArrival")
+	var root := _host_root(host, "SkyBlinkArrival", session)
 	root.global_position = top
 	var mat := _unshaded(1.0)
 	var mesh := ImmediateMesh.new()
@@ -251,11 +287,12 @@ static func vertical_arrival(host: Node, top: Vector3, meshes: Array) -> void:
 	tw.chain().tween_callback(root.queue_free)
 
 
-static func release_crown(host: Node, pos: Vector3, dir: Vector3) -> void:
+static func release_crown(host: Node, pos: Vector3, dir: Vector3, session: int = 0) -> void:
 	if host == null or not is_instance_valid(host):
 		return
-	var root := _host_root(host, "SkyReleaseCrown")
+	var root := _host_root(host, "SkyReleaseCrown", session)
 	root.global_position = pos
+	_add_contact_flash(host, pos, Color(1.0, 0.62, 0.30), 4.2, 0.10, session)
 	var mat := _unshaded(1.0)
 	var mesh := ImmediateMesh.new()
 	mesh.surface_begin(Mesh.PRIMITIVE_TRIANGLES)
@@ -305,7 +342,7 @@ static func release_crown(host: Node, pos: Vector3, dir: Vector3) -> void:
 	ScreenScratches.spawn(host, pos, 22, 0.19)
 
 
-static func bounce_crown(host: Node, pos: Vector3, exit_dir: Vector3) -> void:
+static func bounce_crown(host: Node, pos: Vector3, exit_dir: Vector3, session: int = 0) -> void:
 	if host == null or not is_instance_valid(host):
 		return
 	var origin := Vector3(pos.x, 0.035, pos.z)
@@ -313,8 +350,9 @@ static func bounce_crown(host: Node, pos: Vector3, exit_dir: Vector3) -> void:
 	if axis.length_squared() < 0.0001:
 		axis = Vector3.RIGHT
 	axis = axis.normalized()
-	var root := _host_root(host, "SkyBounceCrown")
+	var root := _host_root(host, "SkyBounceCrown", session)
 	root.global_position = origin
+	_add_contact_flash(host, origin + Vector3(0.0, 0.18, 0.0), Color(1.0, 0.96, 0.86), 5.0, 0.12, session)
 	var mat := _unshaded(1.0)
 	var crown := ImmediateMesh.new()
 	crown.surface_begin(Mesh.PRIMITIVE_TRIANGLES)
@@ -357,7 +395,7 @@ static func bounce_crown(host: Node, pos: Vector3, exit_dir: Vector3) -> void:
 	ring2_mat.albedo_color = Color(0.84, 0.81, 0.76, 0.45)
 	var rn2 := _mesh_instance(root, ring2, ring2_mat)
 	rn2.position.y = 0.02
-	var floor_ring := _ring_mesh(0.26, 0.34, 64, 0.0, 0.0)
+	var floor_ring := _ring_mesh(0.26, 0.34, 64, 0.10, 0.0)
 	var floor_mat := _unshaded(0.55, false)
 	floor_mat.albedo_color = Color(1.0, 0.95, 0.86, 0.55)
 	var rn3 := _mesh_instance(root, floor_ring, floor_mat)
@@ -385,9 +423,9 @@ static func bounce_crown(host: Node, pos: Vector3, exit_dir: Vector3) -> void:
 		_tri(shards, a - side2, a + side2, b, Color(0.8, 0.77, 0.72))
 	shards.surface_end()
 	_mesh_instance(root, shards, shard_mat)
-	var dust := _build_dust(host, origin, 18)
+	var dust := _build_dust(host, origin, 18, session)
 	# slashBurst oblíquo do quique (0,27 s, escala 0,75)
-	var slash_root := _host_root(host, "SkyBounceSlash")
+	var slash_root := _host_root(host, "SkyBounceSlash", session)
 	slash_root.global_position = origin + Vector3(0.0, 0.03, 0.0)
 	var slash_mat := _unshaded(0.9)
 	var slash := ImmediateMesh.new()
@@ -416,7 +454,7 @@ static func bounce_crown(host: Node, pos: Vector3, exit_dir: Vector3) -> void:
 	tw.tween_property(floor_mat, "albedo_color:a", 0.0, 0.42)
 	tw.tween_property(rn1, "scale", Vector3.ONE * 4.2, 0.42).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
 	tw.tween_property(rn2, "scale", Vector3.ONE * 3.4, 0.42).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
-	tw.tween_property(rn3, "scale", Vector3.ONE * 11.0, 0.42).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
+	tw.tween_property(rn3, "scale", Vector3.ONE * 10.76, 0.42).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
 	tw.tween_property(dust, "scale", Vector3.ONE, 0.65)
 	tw.chain().tween_callback(root.queue_free)
 	# a poeira é filha do host; limpa junto (até 0,65 s)
@@ -426,10 +464,11 @@ static func bounce_crown(host: Node, pos: Vector3, exit_dir: Vector3) -> void:
 	dust_tw.tween_callback(Callable(dust, "queue_free"))
 
 
-static func _build_dust(host: Node, origin: Vector3, amount: int) -> MultiMeshInstance3D:
+static func _build_dust(host: Node, origin: Vector3, amount: int, session: int = 0) -> MultiMeshInstance3D:
 	var mmi := MultiMeshInstance3D.new()
 	mmi.name = "SkyBounceDust"
 	mmi.add_to_group(GROUP)
+	mmi.set_meta("sky_session", session)
 	var mm := MultiMesh.new()
 	mm.transform_format = MultiMesh.TRANSFORM_3D
 	mm.use_custom_data = true

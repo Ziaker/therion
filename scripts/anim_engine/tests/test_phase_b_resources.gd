@@ -7,9 +7,9 @@ extends SceneTree
 func _init() -> void:
 	var failures: Array[String] = []
 
-	# 1) Catálogo de 24 ações universais
-	if AnimActions.all_actions().size() != 24:
-		failures.append("Esperava 24 ações universais, obtive %d" % AnimActions.all_actions().size())
+	# 1) Catálogo de 25 ações universais
+	if AnimActions.all_actions().size() != 25:
+		failures.append("Esperava 25 ações universais, obtive %d" % AnimActions.all_actions().size())
 
 	# 1b) Registro global: nomes do projeto não podem colidir com classes embutidas do motor.
 	if ClassDB.class_exists("AnimSkeletonProfile"):

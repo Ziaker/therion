@@ -1,4 +1,5 @@
 extends RigidBody3D
+const _ST = preload("res://scripts/support_territory.gd")
 
 signal bounced(pos: Vector3, speed: float, is_floor: bool)
 signal hit_player(pos: Vector3, speed: float)
@@ -14,18 +15,23 @@ const SONIC_RING_SHADER: Shader = preload("res://shaders/ball_sonic_ring.gdshade
 const SPARK_DISC_SHADER: Shader = preload("res://vfx/shaders/soft_disc.gdshader")
 const BALL_CONTACT_SHADOW_SCRIPT = preload("res://scripts/ball_contact_shadow.gd")
 const BALL_IMPACT_FX_SCRIPT = preload("res://scripts/ball_impact_fx.gd")
+const FXC = preload("res://scripts/fx/ball_fx_config.gd")
+const LANDING_SHADER: Shader = preload("res://shaders/landing_marker.gdshader")
 
-const RADIUS := 0.28
+## Bola 20% maior (pedido do criador, 2026-12-10): fisica, visual e mao seguem este fator.
+const SIZE_MULT := 1.2
+const RADIUS := 0.28 * SIZE_MULT
 const HIT_LAYER := 2
 const BALL_LAYER := 4
 const ACTIVE_MASK := 1 | BALL_LAYER
 const OUTER_LAYER := 8
 const DEAD_BALL_RECOVERY_TIME := 1.5
+## Fração da velocidade horizontal perdida por segundo com a bola rolando no chão.
 const CLASH_HOLD_SECONDS := 1.0
 
 const TRAIL_LIFETIME := 0.28
 const TRAIL_SAMPLE_DIST := 0.14
-const TRAIL_MAX_POINTS := 48
+const TRAIL_MAX_POINTS := 110
 const MAX_RICOCHETS := 2
 const VICTIM_IMMUNITY_TIME := 0.26
 const RICOCHET_RESTITUTION := 0.45
@@ -43,6 +49,8 @@ const SMEAR_BLACK := Color(0.02, 0.018, 0.016)
 var game: Node = null
 var state: int = BallState.GROUND
 var attack_profile: int = AttackProfile.NORMAL
+var custom_skin := false
+var skin_base := Color.WHITE
 var team := -1
 var thrown_by: Node = null
 var damage := 20.0
@@ -82,6 +90,7 @@ var _impact_frame_timer := 0.0
 var _smear_current := 0.0
 var _ghost_cd := 0.0
 var _idle_seed := 0.0
+var _rng := RandomNumberGenerator.new()
 
 # feedback e robustez
 var _fx = null
@@ -147,14 +156,19 @@ var _sparks: GPUParticles3D
 var _sparks_mat: ShaderMaterial
 var _shadow_node = null
 var _afterimage_nodes: Array[Node] = []
+var _trail_life := TRAIL_LIFETIME
+var _sparks_ppm: ParticleProcessMaterial
+var _landing_node: MeshInstance3D
+var _landing_mat: ShaderMaterial
+var _threat := 0.0
 
 func _ready() -> void:
-	_idle_seed = randf_range(0.0, TAU)
+	_idle_seed = _rng.randf_range(0.0, TAU)
 	process_mode = Node.PROCESS_MODE_PAUSABLE
 	_interp_enabled = bool(ProjectSettings.get_setting("physics/common/physics_interpolation", false))
 	collision_layer = BALL_LAYER
 	collision_mask = ACTIVE_MASK
-	gravity_scale = 0.5
+	gravity_scale = FXC.n("gravity_scale")
 	linear_damp = 0.25
 	angular_damp = 0.6
 	continuous_cd = true
@@ -164,10 +178,11 @@ func _ready() -> void:
 	body_entered.connect(_on_body_entered)
 
 	_hit_sphere = SphereShape3D.new()
-	_hit_sphere.radius = 0.22
+	_hit_sphere.radius = RADIUS
 	_hit_shape_query = PhysicsShapeQueryParameters3D.new()
 	_hit_shape_query.shape = _hit_sphere
 	_hit_shape_query.collision_mask = HIT_LAYER
+	_hit_shape_query.collide_with_areas = true  # area de acerto (hurtbox) dos jogadores
 
 	_ray_query = PhysicsRayQueryParameters3D.new()
 	_ray_query.collision_mask = HIT_LAYER
@@ -183,6 +198,7 @@ func _ready() -> void:
 	_mesh_instance.mesh = MeshUtils.first_mesh(BALL_SCENE)
 	_ball_mat = MeshUtils.ball_mat()
 	_mesh_instance.material_override = _ball_mat
+	_mesh_instance.scale = Vector3.ONE * SIZE_MULT
 	_mesh_instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	visual.add_child(_mesh_instance)
 
@@ -194,12 +210,13 @@ func _ready() -> void:
 
 	var phys := PhysicsMaterial.new()
 	phys.bounce = 0.32
-	phys.friction = 0.75
+	phys.friction = FXC.n("friction")
 	physics_material_override = phys
 
 	_build_trail()
 	_build_sparks()
 	_build_shadow()
+	_build_landing_marker()
 	_visual_pos = global_position
 
 func _build_trail() -> void:
@@ -238,6 +255,7 @@ func _build_sparks() -> void:
 	_sparks.draw_pass_1 = quad
 
 	var ppm := ParticleProcessMaterial.new()
+	_sparks_ppm = ppm
 	ppm.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_SPHERE
 	ppm.emission_sphere_radius = RADIUS * 0.75
 	ppm.direction = Vector3(0.0, 0.2, 0.0)
@@ -274,7 +292,26 @@ func _clear_trail() -> void:
 func setup(p_game: Node, p_spawn: Vector3) -> void:
 	game = p_game
 	spawn_point = p_spawn
+	var gs := 0
+	if p_game != null and p_game.get("_seed_value") != null:
+		gs = int(p_game._seed_value)
+	if gs != 0:
+		_rng.seed = gs * 2000003 + int(get_index()) * 7919 + hash(name)
+	else:
+		_rng.randomize()
+	_idle_seed = _rng.randf_range(0.0, TAU)
 	reset_to_spawn()
+
+## Cor base da superficie. Usada para a bola unica que difere das demais.
+func set_ball_skin(base: Color) -> void:
+	custom_skin = true
+	skin_base = base
+	apply_skin_override(_ball_mat)
+
+## Reaplica a cor propria por cima da paleta global das opcoes.
+func apply_skin_override(mat: ShaderMaterial) -> void:
+	if custom_skin and mat != null:
+		mat.set_shader_parameter("base_color", skin_base)
 
 func reset_to_spawn() -> void:
 	_end_clash_for_operation("reset")
@@ -318,7 +355,11 @@ func reset_to_spawn() -> void:
 	visible = true
 	collision_layer = BALL_LAYER
 	collision_mask = ACTIVE_MASK
-	global_position = spawn_point + Vector3(0, RADIUS + 0.02, 0)
+	var spawn_pos: Vector3 = spawn_point
+	if game != null and game.has_method("find_free_ball_spawn"):
+		spawn_pos = game.find_free_ball_spawn(spawn_point)
+	global_position = spawn_pos + Vector3(0, RADIUS + 0.02, 0)
+	reset_physics_interpolation()
 	global_rotation = Vector3.ZERO
 	linear_velocity = Vector3.ZERO
 	angular_velocity = Vector3.ZERO
@@ -389,8 +430,9 @@ func launch(
 	collision_layer = BALL_LAYER
 	collision_mask = ACTIVE_MASK
 	global_position = origin
+	reset_physics_interpolation()
 	linear_velocity = launch_vel
-	angular_velocity = Vector3(randf_range(-9, 9), randf_range(-9, 9), randf_range(-9, 9))
+	angular_velocity = Vector3(_rng.randf_range(-9, 9), _rng.randf_range(-9, 9), _rng.randf_range(-9, 9))
 	sleeping = false
 	can_sleep = false
 	_last_pos = origin
@@ -413,7 +455,7 @@ func launch(
 	_squash_vel = -1.6 if not as_pass else -0.5
 	_wobble = 0.14 if not as_pass else 0.05
 	_wobble_vel = 0.0
-	_twist = randf_range(0.0, TAU)
+	_twist = _rng.randf_range(0.0, TAU)
 	_pitch_spin = 0.0
 	_squash_axis = launch_vel.normalized() if launch_vel.length_squared() > 0.0001 else Vector3.UP
 	_configure_trail_theme()
@@ -421,7 +463,7 @@ func launch(
 		visual.visible = true
 	_sync_visual()
 
-	if not as_pass and sp > 14.0:
+	if not as_pass and sp > (FXC.n("sonic_speed") if FXC.enabled(9) else 14.0):
 		var dir := launch_vel / sp
 		var ring_edge := _profile_accent_color()
 		var scale_m := 1.2 if attack_profile in [AttackProfile.POWER, AttackProfile.VOLLEY, AttackProfile.PARRY] else 0.85
@@ -429,7 +471,7 @@ func launch(
 		if _mesh_instance and _camera_distance_sq() > 25.0:
 			SmearFX.apply_ball_burst_fx(
 				_mesh_instance, dir, sp,
-				Color(0.95, 0.95, 0.94), ring_edge, get_parent()
+				(SMEAR_ORANGE if FXC.enabled(2) else Color(0.95, 0.95, 0.94)), ring_edge, get_parent()
 			)
 
 ## Tapa / Parry: inverte dono, direção e amplifica velocidade mantendo a bola letal.
@@ -481,7 +523,7 @@ func deflect_parry(parrier: Node, new_vel: Vector3, bonus_damage: float = 8.0) -
 		if _mesh_instance and _camera_distance_sq() > 25.0:
 			SmearFX.apply_ball_burst_fx(
 				_mesh_instance, d, new_vel.length(),
-				Color(0.95, 0.95, 0.94), Color(0.98, 0.98, 0.97), get_parent()
+				(SMEAR_ORANGE if FXC.enabled(2) else Color(0.95, 0.95, 0.94)), Color(0.98, 0.98, 0.97), get_parent()
 			)
 
 ## SKY COUNTER — eleva a MESMA bola, sem possui-la e sem dano de lift.
@@ -643,13 +685,19 @@ func _configure_trail_theme() -> void:
 			_trail_mat.set_shader_parameter("core_color", Color(SMEAR_ORANGE.r, SMEAR_ORANGE.g, SMEAR_ORANGE.b, 0.78))
 			_trail_mat.set_shader_parameter("edge_color", Color(SMEAR_BLACK.r, SMEAR_BLACK.g, SMEAR_BLACK.b, 0.20))
 
+	var spark_tint := accent
+	if FXC.enabled(1) and team >= 0:
+		var tc: Color = FXC.team_color(team)
+		var ec: Color = _trail_mat.get_shader_parameter("edge_color")
+		_trail_mat.set_shader_parameter("edge_color", Color(tc.r, tc.g, tc.b, clampf(ec.a * 2.4, 0.18, 0.6)))
+		spark_tint = accent.lerp(tc, 0.4)
 	if _ball_mat:
 		_ball_mat.set_shader_parameter("smear_accent_color", SMEAR_ORANGE)
 		_ball_mat.set_shader_parameter("charge_color", Color(1.0, 0.98, 0.92))
 		_ball_mat.set_shader_parameter("charge_core_color", Color(1.0, 1.0, 0.98))
 	# accent mantém perfis legíveis sem matiz (apenas intensidade)
 	if _sparks_mat:
-		_sparks_mat.set_shader_parameter("tint", Color(accent.r, accent.g, accent.b, 0.88))
+		_sparks_mat.set_shader_parameter("tint", Color(spark_tint.r, spark_tint.g, spark_tint.b, 0.88))
 
 func _spawn_sonic_ring(pos: Vector3, dir: Vector3, scale_mult: float, edge_col: Color) -> void:
 	var host := get_parent()
@@ -730,6 +778,7 @@ func _enter_held_state(player: Node) -> void:
 	curve_accel = Vector3.ZERO
 	_hit_history.clear()
 	freeze = true
+	reset_physics_interpolation()
 	visible = false
 	linear_velocity = Vector3.ZERO
 	angular_velocity = Vector3.ZERO
@@ -853,7 +902,7 @@ func bounce_off_hit(pos: Vector3, incoming_vel: Vector3, victim: Node = null) ->
 		pickable = false
 		damage = maxf(10.0, damage * 0.72)
 		linear_velocity = reflected
-		angular_velocity = Vector3(randf_range(-12.0, 12.0), randf_range(-12.0, 12.0), randf_range(-12.0, 12.0))
+		angular_velocity = Vector3(_rng.randf_range(-12.0, 12.0), _rng.randf_range(-12.0, 12.0), _rng.randf_range(-12.0, 12.0))
 		_frame_velocity = reflected
 		_configure_trail_theme()
 	else:
@@ -864,7 +913,7 @@ func bounce_off_hit(pos: Vector3, incoming_vel: Vector3, victim: Node = null) ->
 		pickable = false
 		_pickup_delay = 0.25
 		linear_velocity = reflected * 0.45
-		angular_velocity = Vector3(randf_range(-10.0, 10.0), randf_range(-10.0, 10.0), randf_range(-10.0, 10.0))
+		angular_velocity = Vector3(_rng.randf_range(-10.0, 10.0), _rng.randf_range(-10.0, 10.0), _rng.randf_range(-10.0, 10.0))
 		_frame_velocity = linear_velocity
 
 	if visual:
@@ -877,7 +926,7 @@ func bounce_off_hit(pos: Vector3, incoming_vel: Vector3, victim: Node = null) ->
 	if in_speed > 8.0 and _mesh_instance and _camera_distance_sq() > 25.0:
 		SmearFX.apply_ball_burst_fx(
 			_mesh_instance, incoming_vel.normalized(), in_speed,
-			Color(0.95, 0.95, 0.94), Color(0.96, 0.97, 0.98), get_parent()
+			(SMEAR_ORANGE if FXC.enabled(2) else Color(0.95, 0.95, 0.94)), Color(0.96, 0.97, 0.98), get_parent()
 		)
 	bounced.emit(global_position, in_speed, false)
 
@@ -1129,7 +1178,7 @@ func _on_body_entered(body: Node) -> void:
 			var contact_sky_fx := Vector3(contact_sky.x, RADIUS + 0.01, contact_sky.z)
 			_ensure_fx()
 			if _fx != null and is_instance_valid(_fx) and _fx.has_method("sky_bounce"):
-				_fx.call("sky_bounce", contact_sky_fx, normal, speed, Vector3(linear_velocity.x, 0.0, linear_velocity.z))
+				_fx.call("sky_bounce", contact_sky_fx, normal, speed, Vector3(linear_velocity.x, 0.0, linear_velocity.z), sky_bounce_session)
 			bounced.emit(contact_sky_fx, speed, true)
 			return
 	elif state == BallState.FLYING and not is_floor and sky_bounce_authorized and not body.has_method("is_flying"):
@@ -1151,6 +1200,8 @@ func _on_body_entered(body: Node) -> void:
 		return
 	_impact_vfx_cd = 0.12
 	var pwr := clampf(0.08 + speed / 48.0, 0.08, 0.34)
+	if FXC.enabled(10):
+		pwr *= maxf(0.40, pow(FXC.n("bounce_decay"), float(_bounces)))
 	_impact(pwr, normal)
 	_wobble = maxf(_wobble, pwr * 0.45)
 	_bounces += 1
@@ -1159,12 +1210,11 @@ func _on_body_entered(body: Node) -> void:
 	_ensure_fx()
 	if _fx != null and is_instance_valid(_fx) and _camera_distance_sq() > 25.0:
 		if is_floor:
-			# poeira/anel brancos próprios substituem o puff genérico no chão
 			_fx.bounce_floor(contact_pos, normal, speed)
 		else:
 			_fx.bounce_wall(contact_pos, normal, speed)
 	bounced.emit(contact_pos, speed, is_floor)
-	if not is_floor and game != null and game.has_method("spawn_impact_vfx") and _camera_distance_sq() > 25.0:
+	if game != null and game.has_method("spawn_impact_vfx") and _camera_distance_sq() > 25.0:
 		game.spawn_impact_vfx(contact_pos, speed)
 
 func _handle_ball_clash(other: Node) -> void:
@@ -1500,12 +1550,14 @@ func _update_visual(delta: float) -> void:
 			target_smear = minf(target_smear * 1.25, 1.65)
 	_smear_current = lerpf(_smear_current, target_smear, clampf(delta * 20.0, 0.0, 1.0))
 
-	if state == BallState.FLYING and not is_pass and speed > 21.5 and _ghost_cd <= 0.0 and _mesh_instance and _camera_distance_sq() > 25.0:
-		_ghost_cd = 0.085
+	if state == BallState.FLYING and not is_pass and speed > (FXC.n("ghost_speed") if FXC.enabled(3) else 21.5) and _ghost_cd <= 0.0 and _mesh_instance and _camera_distance_sq() > 25.0:
+		_ghost_cd = 0.085 if speed > 21.5 else 0.12
+		var ghost_col := SMEAR_ORANGE if FXC.enabled(2) else Color(0.95, 0.95, 0.94)
+		var ghost_energy := Color(1.0, 0.78, 0.35) if FXC.enabled(2) else Color(0.96, 0.97, 0.98)
 		var ghost = SmearFX.spawn_ball_afterimage(
 			_mesh_instance, -linear_velocity.normalized(),
-			Color(0.95, 0.95, 0.94), 0.18, 0.85,
-			Color(0.96, 0.97, 0.98), get_parent()
+			ghost_col, 0.18, 0.85,
+			ghost_energy, get_parent()
 		)
 		if ghost != null and is_instance_valid(ghost):
 			_afterimage_nodes.append(ghost)
@@ -1529,7 +1581,14 @@ func _update_visual(delta: float) -> void:
 		var charge := clampf((speed - 13.0) / 11.0, 0.0, 0.85) if state == BallState.FLYING and not is_pass else 0.0
 		if attack_profile in [AttackProfile.PARRY, AttackProfile.VOLLEY]:
 			charge = maxf(charge, 0.85)
+		if FXC.enabled(13) and state == BallState.HELD and thrown_by != null and is_instance_valid(thrown_by):
+			if int(thrown_by.get("special_points")) >= 4:
+				charge = maxf(charge, 0.62 + 0.23 * sin(t_idle * 2.6))
+		if _threat > 0.0:
+			charge = maxf(charge, 0.45 * _threat * (0.65 + 0.35 * sin(t_idle * 3.4)))
 		_ball_mat.set_shader_parameter("charge_level", charge)
+
+	_update_landing_marker()
 
 func _camera_distance_sq() -> float:
 	if not is_inside_tree():
@@ -1565,6 +1624,17 @@ func _update_trail() -> void:
 		var spark_ratio := clampf(remap(speed, 10.0, 26.0, 0.0, 1.0), 0.0, 1.0) if active_flight else 0.0
 		_sparks.amount_ratio = spark_ratio * (0.40 if is_pass else 1.0)
 		_sparks.emitting = spark_ratio > 0.08
+		if _sparks_ppm != null:
+			if FXC.enabled(6) and speed > 1.0:
+				_sparks_ppm.direction = -linear_velocity / speed
+				_sparks_ppm.spread = 22.0
+				_sparks_ppm.initial_velocity_min = 1.8
+				_sparks_ppm.initial_velocity_max = 4.6
+			else:
+				_sparks_ppm.direction = Vector3(0.0, 0.2, 0.0)
+				_sparks_ppm.spread = 45.0
+				_sparks_ppm.initial_velocity_min = 0.8
+				_sparks_ppm.initial_velocity_max = 2.4
 
 	if active_flight:
 		var cur := _visual_pos
@@ -1584,9 +1654,19 @@ func _update_trail() -> void:
 				while _trail_points.size() > TRAIL_MAX_POINTS:
 					_trail_points.pop_front()
 
+	if active_flight:
+		_trail_life = TRAIL_LIFETIME
+		if FXC.enabled(4) and not is_pass:
+			var ch := clampf((speed - 13.0) / 11.0, 0.0, 1.0)
+			var prof := 0.35 if attack_profile in [AttackProfile.POWER, AttackProfile.PARRY, AttackProfile.VOLLEY] else 0.0
+			_trail_life = TRAIL_LIFETIME * (1.0 + FXC.n("trail_gain") * ch + prof)
+	var new_threat := _compute_threat()
+	if _threat > 0.0 and new_threat <= 0.0:
+		_configure_trail_theme()
+	_threat = new_threat
 	var had_points := not _trail_points.is_empty()
 	while not _trail_points.is_empty():
-		if _trail_time - float(_trail_points[0]["time"]) > TRAIL_LIFETIME:
+		if _trail_time - float(_trail_points[0]["time"]) > _trail_life:
 			_trail_points.pop_front()
 		else:
 			break
@@ -1611,6 +1691,14 @@ func _rebuild_trail_mesh(speed: float) -> void:
 	if _trail_mat:
 		_trail_mat.set_shader_parameter("intensity", clampf(remap(speed, 6.0, 24.0, 0.45, 1.25), 0.45, 1.25) * (0.80 if is_pass else 1.0))
 
+	if _threat > 0.0 and _trail_mat:
+		_trail_mat.set_shader_parameter("edge_color", Color(FXC.c("threat").r, FXC.c("threat").g, FXC.c("threat").b, clampf(0.35 + 0.55 * _threat, 0.0, 0.9)))
+		_trail_mat.set_shader_parameter("core_color", Color(1.0, 0.30, 0.16, 0.95))
+		var pulse := 1.0 + 0.30 * _threat * sin(_trail_time * 18.0)
+		_trail_mat.set_shader_parameter("intensity", clampf(remap(speed, 6.0, 24.0, 0.45, 1.25), 0.45, 1.25) * pulse)
+	var curve_mag := 0.0
+	if FXC.enabled(5) and not is_pass:
+		curve_mag = clampf(curve_accel.length() * 0.08, 0.0, 1.2) / 1.2 * clampf(1.0 - _life * 0.65, 0.25, 1.0)
 	var cam: Camera3D = get_viewport().get_camera_3d() if is_inside_tree() else null
 	var cam_pos := cam.global_position if cam != null else Vector3(0.0, 8.0, 20.0)
 
@@ -1635,8 +1723,8 @@ func _rebuild_trail_mesh(speed: float) -> void:
 
 		var u0 := float(i) / float(n - 1)
 		var u1 := float(i + 1) / float(n - 1)
-		var age0 := 1.0 - clampf((_trail_time - float(_trail_points[i]["time"])) / TRAIL_LIFETIME, 0.0, 1.0)
-		var age1 := 1.0 - clampf((_trail_time - float(_trail_points[i + 1]["time"])) / TRAIL_LIFETIME, 0.0, 1.0)
+		var age0 := 1.0 - clampf((_trail_time - float(_trail_points[i]["time"])) / _trail_life, 0.0, 1.0)
+		var age1 := 1.0 - clampf((_trail_time - float(_trail_points[i + 1]["time"])) / _trail_life, 0.0, 1.0)
 		var w0 := base_half_w * (0.15 + 0.85 * u0) * age0
 		var w1 := base_half_w * (0.15 + 0.85 * u1) * age1
 		var d0 := float(_trail_points[i]["dist"])
@@ -1646,10 +1734,15 @@ func _rebuild_trail_mesh(speed: float) -> void:
 		var c0 := Color(1.0, 1.0, 1.0, age0 * alpha_mul)
 		var c1 := Color(1.0, 1.0, 1.0, age1 * alpha_mul)
 
-		var a0 := p0 - side * w0
-		var b0 := p0 + side * w0
-		var a1 := p1 - side * w1
-		var b1 := p1 + side * w1
+		var p0w := p0
+		var p1w := p1
+		if curve_mag > 0.0:
+			p0w += side * (sin(d0 * 7.0 - _trail_time * 26.0) * FXC.n("curve_wave") * curve_mag * u0)
+			p1w += side * (sin(d1 * 7.0 - _trail_time * 26.0) * FXC.n("curve_wave") * curve_mag * u1)
+		var a0 := p0w - side * w0
+		var b0 := p0w + side * w0
+		var a1 := p1w - side * w1
+		var b1 := p1w + side * w1
 
 		_trail_mesh.surface_set_normal(norm)
 		_trail_mesh.surface_set_color(c0)
@@ -1719,7 +1812,7 @@ func _physics_process(delta: float) -> void:
 			_hit_history.erase(k)
 
 	var p := global_position
-	if absf(p.x) > 24.0 or absf(p.z) > 14.5 or p.y < -2.0:
+	if absf(p.x) > _ST.FLOOR_HX + 2.0 or absf(p.z) > _ST.FLOOR_HZ + 1.8 or p.y < -2.0:
 		reset_to_spawn()
 		return
 
@@ -1749,6 +1842,12 @@ func _physics_process(delta: float) -> void:
 			ricochet_count = 0
 			curve_accel = Vector3.ZERO
 			pickable = true
+	if physics_material_override != null:
+		var bnc := 0.32
+		if FXC.enabled(11):
+			bnc = clampf(remap(absf(linear_velocity.y), 1.5, 12.0, 0.14, FXC.n("bounce_base")), 0.14, maxf(0.14, FXC.n("bounce_base"))) * maxf(0.55, pow(0.9, float(_bounces)))
+		physics_material_override.bounce = bnc
+		physics_material_override.friction = FXC.n("friction")
 	_update_ground_motion(delta)
 	can_sleep = state == BallState.GROUND and _is_settled()
 	_last_pos = global_position
@@ -1761,6 +1860,12 @@ func _update_ground_motion(delta: float) -> void:
 	if not grounded:
 		return
 	var hv := Vector3(linear_velocity.x, 0.0, linear_velocity.z)
+	# Atrito de quadra: a velocidade horizontal cai 75% a cada segundo rolando no chão.
+	hv *= pow(1.0 - FXC.n("ground_decel"), delta)
+	if hv.length() < 0.25:
+		hv = Vector3.ZERO
+	linear_velocity.x = hv.x
+	linear_velocity.z = hv.z
 	var hs := hv.length()
 	if hs > 0.45:
 		# rolagem sem escorregamento: omega = (up x v) / raio
@@ -1832,6 +1937,8 @@ func _check_hits() -> void:
 func _handle_player_hit(collider, pos: Vector3) -> bool:
 	if _clash_active or _clash_pending:
 		return false
+	if collider is Area3D and is_instance_valid(collider):
+		collider = collider.get_parent()
 	if collider == null or not is_instance_valid(collider):
 		return false
 	if not collider.has_method("is_inner"):
@@ -1940,3 +2047,65 @@ func _exit_tree() -> void:
 		_fx = null
 
 
+## Item 15: bola inimiga voando na direcao do jogador controlado.
+func _compute_threat() -> float:
+	if not FXC.enabled(15) or state != BallState.FLYING or is_pass or game == null:
+		return 0.0
+	var h = game.get("human")
+	if h == null or not is_instance_valid(h) or int(h.get("team")) == team:
+		return 0.0
+	var sp := linear_velocity.length()
+	if sp < 6.0:
+		return 0.0
+	var dir := linear_velocity / sp
+	var to: Vector3 = (h as Node3D).global_position + Vector3(0.0, 0.9, 0.0) - global_position
+	var along := to.dot(dir)
+	if along < 0.5 or along > FXC.n("threat_range"):
+		return 0.0
+	var perp := (to - dir * along).length()
+	if perp > 1.3:
+		return 0.0
+	return clampf(1.0 - perp / 1.3, 0.0, 1.0) * clampf(1.0 - along / FXC.n("threat_range") * 0.6, 0.0, 1.0)
+
+## Item 12: anel no ponto de queda previsto (lobs e Sky Counter).
+func _build_landing_marker() -> void:
+	_landing_mat = ShaderMaterial.new()
+	_landing_mat.shader = LANDING_SHADER
+	_landing_mat.set_shader_parameter("color", Color(FXC.c("landing").r, FXC.c("landing").g, FXC.c("landing").b, 0.0))
+	_landing_node = MeshInstance3D.new()
+	_landing_node.name = "BallLandingMarker"
+	_landing_node.top_level = true
+	var pm := PlaneMesh.new()
+	pm.size = Vector2(1.0, 1.0)
+	pm.orientation = PlaneMesh.FACE_Y
+	_landing_node.mesh = pm
+	_landing_node.material_override = _landing_mat
+	_landing_node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_landing_node.extra_cull_margin = 4.0
+	_landing_node.visible = false
+	add_child(_landing_node)
+
+func _update_landing_marker() -> void:
+	if _landing_node == null:
+		return
+	var shown := false
+	if FXC.enabled(12) and not is_pass and state != BallState.HELD and visible:
+		var g := float(ProjectSettings.get_setting("physics/3d/default_gravity", 9.8)) * gravity_scale
+		var h := global_position.y - RADIUS
+		var sp := linear_velocity.length()
+		var lob := sp < 16.0 or sky_prep_active or sky_second_floor or sky_bounce_authorized
+		if g > 0.1 and h > 1.2 and lob:
+			var vy := linear_velocity.y
+			var tfall := (vy + sqrt(vy * vy + 2.0 * g * h)) / g
+			if tfall > 0.3:
+				var d := maxf(linear_damp, 0.01)
+				var k := (1.0 - exp(-d * tfall)) / d
+				var land := global_position + Vector3(linear_velocity.x, 0.0, linear_velocity.z) * k
+				land.x = clampf(land.x, -_ST.FLOOR_HX, _ST.FLOOR_HX)
+				land.z = clampf(land.z, -_ST.FLOOR_HZ, _ST.FLOOR_HZ)
+				_landing_node.global_position = Vector3(land.x, 0.052, land.z)
+				var near := clampf(tfall / 1.6, 0.0, 1.0)
+				_landing_node.scale = Vector3.ONE * (0.75 + 0.9 * near)
+				_landing_mat.set_shader_parameter("color", Color(FXC.c("landing").r, FXC.c("landing").g, FXC.c("landing").b, 0.35 + 0.5 * (1.0 - near)))
+				shown = true
+	_landing_node.visible = shown

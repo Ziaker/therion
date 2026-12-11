@@ -505,6 +505,8 @@ func _scenario_ownership() -> void:
 
 func _scenario_hitstop() -> void:
 	_prepare()
+	game.hitstop_enabled = true
+	game.hitstop_ticks = 4
 	var a = game.balls[0]
 	var b = game.balls[1]
 	_launch(a, Vector3(-0.9, 1.05, 0.0), Vector3(9.0, 0.0, 0.0))
@@ -516,8 +518,8 @@ func _scenario_hitstop() -> void:
 	var s = director.sessions[0]
 	await _wait_physics(15)
 	var time_before := float(s.time)
-	game._start_hitstop(12)
-	await _wait_physics(12)
+	game._start_hitstop(game.hitstop_ticks)
+	await _wait_physics(2)
 	var time_during := float(s.time)
 	await _wait_true(func() -> bool: return int(game._hitstop_ticks) <= 0, 30)
 	var time_after := float(s.time)
@@ -814,8 +816,18 @@ func _scenario_removal() -> void:
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+## O jogo agora nasce com 2 bolas; estes cenarios de clash precisam de ate 4 em voo.
+func _ensure_balls(n: int) -> void:
+	while game.balls.size() < n:
+		var b = game.BallScript.new()
+		b.name = "TestBall%d" % game.balls.size()
+		game.add_child(b)
+		b.setup(game, Vector3(30.0 + float(game.balls.size()), 0.0, 0.0))
+		game.balls.append(b)
+
 func _prepare() -> void:
 	game.start_match()
+	_ensure_balls(4)
 	game._autoplay = false
 	for entry in _players_home:
 		var p = entry["p"]

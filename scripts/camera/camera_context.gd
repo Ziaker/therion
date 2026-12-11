@@ -37,6 +37,14 @@ var threat_ttc := 999.0
 var threat_kind := ""
 
 
+## Posicao como o render a ve: com physics interpolation ligada, global_position so muda a cada
+## tick de fisica e a camera seguia em degraus enquanto os corpos eram desenhados suaves (snap/judder).
+static func _render_pos(n: Node3D) -> Vector3:
+	if n != null and n.is_inside_tree() and bool(ProjectSettings.get_setting("physics/common/physics_interpolation", false)):
+		return n.get_global_transform_interpolated().origin
+	return n.global_position
+
+
 func capture(p_main: Node) -> void:
 	has_main = p_main != null and is_instance_valid(p_main)
 	playing = false
@@ -93,7 +101,7 @@ func capture(p_main: Node) -> void:
 		focus = selected
 		focus_id = selected.get_instance_id()
 		var body := selected as Node3D
-		focus_pos = body.global_position
+		focus_pos = _render_pos(body)
 		if focus_pos.is_finite():
 			has_focus = true
 			pivot = focus_pos + Vector3(0.0, FOCUS_HEIGHT, 0.0)
@@ -169,7 +177,7 @@ func _capture_threats(p_main: Node) -> void:
 		var vel: Vector3 = vel_v
 		if not vel.is_finite() or vel.length_squared() < THREAT_MIN_SPEED_SQ:
 			continue
-		var to_focus := pivot - ball.global_position
+		var to_focus := pivot - _render_pos(ball)
 		var distance := to_focus.length()
 		if distance < 0.001 or distance * distance > radius_sq:
 			continue
@@ -196,7 +204,7 @@ func _capture_threats(p_main: Node) -> void:
 
 		threat_count += 1
 		var entry := {
-			"position": ball.global_position,
+			"position": _render_pos(ball),
 			"velocity": vel,
 			"team": ball_team,
 			"kind": kind,
@@ -206,6 +214,6 @@ func _capture_threats(p_main: Node) -> void:
 		threats.append(entry)
 		if risk > threat_risk:
 			threat_risk = risk
-			threat_pos = ball.global_position
+			threat_pos = _render_pos(ball)
 			threat_ttc = ttc
 			threat_kind = kind

@@ -1,0 +1,99 @@
+[gd_resource type="Resource" script_class="CharacterDefinition" format=3]
+
+[ext_resource type="Script" path="res://scripts/anim_engine/resources/action_clip_def.gd" id="1_x1afe"]
+[ext_resource type="Script" path="res://scripts/anim_engine/resources/anim_event_def.gd" id="2_x0x3d"]
+[ext_resource type="Script" path="res://scripts/anim_engine/resources/animation_profile.gd" id="3_oyq6g"]
+[ext_resource type="Script" path="res://scripts/anim_engine/resources/character_definition.gd" id="4_hav0k"]
+[ext_resource type="Script" path="res://scripts/anim_engine/resources/skeleton_profile.gd" id="5_qhcwq"]
+[ext_resource type="Script" path="res://scripts/anim_engine/resources/socket_def.gd" id="6_0aanv"]
+
+[sub_resource type="Resource" id="Resource_mrkjk"]
+script = ExtResource("1_x1afe")
+clip_name = "Armature|Armature|cm_00_0295_00"
+loop_policy = 2
+
+[sub_resource type="Resource" id="Resource_3f8v5"]
+script = ExtResource("1_x1afe")
+action = 3
+clip_name = "Armature|Armature|cm_00_0295_01"
+loop_policy = 2
+playback_speed = 1.25
+
+[sub_resource type="Resource" id="Resource_totn7"]
+script = ExtResource("1_x1afe")
+action = 7
+clip_name = "Armature|Armature|cm_00_0295_11"
+loop_policy = 1
+
+[sub_resource type="Resource" id="Resource_vappa"]
+script = ExtResource("1_x1afe")
+action = 8
+clip_name = "Armature|Armature|cm_00_0295_12"
+loop_policy = 1
+
+[sub_resource type="Resource" id="Resource_faye1"]
+script = ExtResource("1_x1afe")
+action = 24
+clip_name = "Armature|Armature|cm_00_0295_02"
+loop_policy = 1
+hold_last_frame = true
+
+[sub_resource type="Resource" id="Resource_xhi2x"]
+script = ExtResource("1_x1afe")
+action = 19
+clip_name = "Armature|Armature|cm_00_0295_10"
+loop_policy = 1
+
+[sub_resource type="Resource" id="Resource_ktuxq"]
+script = ExtResource("1_x1afe")
+action = 13
+clip_name = "Armature|Armature|cm_00_0295_32"
+loop_policy = 1
+
+[sub_resource type="Resource" id="Resource_250di"]
+script = ExtResource("1_x1afe")
+action = 11
+clip_name = "Armature|Armature|cm_00_0295_03"
+loop_policy = 1
+
+[sub_resource type="Resource" id="Resource_qx0ai"]
+script = ExtResource("1_x1afe")
+action = 15
+clip_name = "Armature|Armature|cm_00_0295_03"
+loop_policy = 1
+hold_last_frame = true
+
+[sub_resource type="Resource" id="Resource_wuix8"]
+script = ExtResource("1_x1afe")
+action = 22
+clip_name = "Armature|Armature|cm_00_0295_30"
+loop_policy = 1
+
+[sub_resource type="Resource" id="Resource_ol5dk"]
+script = ExtResource("1_x1afe")
+action = 23
+clip_name = "Armature|Armature|cm_00_0295_50"
+loop_policy = 1
+hold_last_frame = true
+
+[sub_resource type="Resource" id="Resource_tvhjd"]
+script = ExtResource("3_oyq6g")
+family_id = "tact_0295"
+actions = Array[ExtResource("1_x1afe")]([SubResource("Resource_mrkjk"), SubResource("Resource_3f8v5"), SubResource("Resource_totn7"), SubResource("Resource_vappa"), SubResource("Resource_faye1"), SubResource("Resource_xhi2x"), SubResource("Resource_ktuxq"), SubResource("Resource_250di"), SubResource("Resource_qx0ai"), SubResource("Resource_wuix8"), SubResource("Resource_ol5dk")])
+
+[sub_resource type="Resource" id="Resource_aujgx"]
+script = ExtResource("5_qhcwq")
+family_id = "tact_0295"
+root_bone = "n_root"
+hips_bone = "n_hara"
+head_bone = "j_head"
+
+[resource]
+script = ExtResource("4_hav0k")
+id = "ronin"
+display_name = "Ronin Raccoon"
+model_scene_path = "res://assets/dq_tact_units/glb/RoninRaccoon.glb"
+family_id = "tact_0295"
+model_scale = 2.01
+skeleton_profile = SubResource("Resource_aujgx")
+animation_profile = SubResource("Resource_tvhjd")

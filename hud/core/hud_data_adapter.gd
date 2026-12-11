@@ -96,6 +96,8 @@ func build_snapshot() -> Dictionary:
 		"parry_ready": parry_ready,
 		"ball_count_configured": configured_balls,
 		"paused": state_name == "PAUSED",
+		"rival_name": _rival_name(),
+		"sudden_death": (game.get("sudden_death") == true) if is_available() else false,
 	}
 	snapshot["state_key"] = _state_key(snapshot)
 	return snapshot
@@ -166,6 +168,7 @@ func _player_entry(p: Node, team: int, role: int, index: int) -> Dictionary:
 	var max_hp := INNER_MAX_HP
 	var modifiers: Array = []
 	var dodge_state := {}
+	var attrs := {}
 	var rt = null
 	var stats_system = game.get("character_stats") if is_available() else null
 	if stats_system != null:
@@ -174,6 +177,8 @@ func _player_entry(p: Node, team: int, role: int, index: int) -> Dictionary:
 		max_hp = float(rt.max_hp())
 		modifiers = rt.modifiers.snapshot()
 		dodge_state = rt.dodge.snapshot()
+		var ev: Vector4i = rt.effective_values()
+		attrs = {"str": ev.x, "def": ev.y, "agi": ev.z, "sag": ev.w}
 	var alive := bool(p.alive) and (hp > 0.0 or not is_inner)
 	return {
 		"present": true,
@@ -199,6 +204,7 @@ func _player_entry(p: Node, team: int, role: int, index: int) -> Dictionary:
 		"throw_cd": maxf(0.0, float(p.throw_cd)),
 		"modifiers": modifiers,
 		"dodge": dodge_state,
+		"attrs": attrs,
 	}
 
 
@@ -230,8 +236,16 @@ func _missing_entry(team: int, role: int, index: int) -> Dictionary:
 	}
 
 
+func _rival_name() -> String:
+	if is_available() and game.has_method("rival_name"):
+		return String(game.rival_name())
+	return "RIVAIS"
+
+
 func _display_name(team: int, role: int, index: int) -> String:
 	if role == 0:
+		if team == 1 and is_available() and game.has_method("rival_label"):
+			return "%s %02d" % [String(game.rival_label()), index + 1]
 		return ("INTERNO %02d" if team == 0 else "RIVAL %02d") % (index + 1)
 	return ("APOIO %02d" if team == 0 else "APOIO %02d") % (index + 1)
 

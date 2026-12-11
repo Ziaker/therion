@@ -314,6 +314,9 @@ func _process(delta: float) -> void:
 			_has_last = true
 			_points.append({"pos": pos, "time": _time, "dist": _cum_dist})
 			_spawn_ramps(cur_pos, move_dir)
+			var game = _player.get("game")
+			if game != null and game.has_method("spawn_dash_ground_skirt"):
+				game.spawn_dash_ground_skirt(cur_pos, move_dir)
 
 		if is_sprinting:
 			if not _has_last:

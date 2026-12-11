@@ -96,6 +96,7 @@ func _run() -> void:
 	await _scenario_ko_blast()
 	await _scenario_airborne_knockback()
 	await _scenario_run_momentum()
+	await _scenario_mummy_reset_anim()
 
 	var all_ok := true
 	var failed: Array = []
@@ -706,6 +707,8 @@ func _scenario_air_invasion() -> void:
 func _scenario_hitstop() -> void:
 	var scenario := "hitstop"
 	await _reset_to_playing()
+	main.hitstop_enabled = true
+	main.hitstop_ticks = 4
 	var shooter = main.human
 	var victim = main.inner_team[1][2]
 	shooter.global_position = Vector3(4.0, 0.03, 0.0)
@@ -773,10 +776,10 @@ func _scenario_hitstop() -> void:
 		"hitstop_detected": detected,
 		"physical_hit_before_hitstop": physical_hit_before_hitstop,
 		"frozen_while_hitstop": frozen,
-		"start_ticks_12": start_ticks == 12,
-		"reached_zero_in_12": frames_to_zero == 12 and reaches_zero,
+		"start_ticks_4": start_ticks == 4,
+		"reached_zero_in_4": frames_to_zero == 4 and reaches_zero,
 	}
-	var ok: bool = detected and physical_hit_before_hitstop and frozen and start_ticks == 12 and frames_to_zero == 12 and reaches_zero
+	var ok: bool = detected and physical_hit_before_hitstop and frozen and start_ticks == 4 and frames_to_zero == 4 and reaches_zero
 	_record(scenario, ok, checks, {
 		"measured_ticks": frames_to_zero,
 		"frozen": frozen,
@@ -901,7 +904,7 @@ func _scenario_outer_pass(rear: bool = false) -> void:
 	var passer = main.human
 	var outer = main.outer_team[0][1 if rear else 0]
 	passer.global_position = Vector3(4.0, 0.03, 0.0)
-	outer.global_position = Vector3(-19.5, 0.03, 0.0) if rear else Vector3(-6.0, 0.03, 10.5)
+	outer.global_position = Vector3(-19.5, 0.03, 0.0) if rear else Vector3(-6.0, 0.03, SupportTerritory.OUTER_Z)
 	passer.set_physics_process(false)
 	if rear:
 		for p in main.inner_team[1]:
@@ -1026,10 +1029,11 @@ func _scenario_player_collision() -> void:
 	var moved2: float = p2.global_position.distance_to(start2)
 	var checks := {
 		"both_moved": moved1 > 0.5 and moved2 > 0.5,
-		"no_overlap_min_dist_ge_0_7": min_dist >= 0.7,
-		"player_masks_include_both_layers": int(p1.collision_mask) == 11 and int(p2.collision_mask) == 11,
+		# Regra do criador: jogadores NAO colidem entre si, exceto durante o knockback.
+		"walk_through_each_other_min_dist_lt_0_7": min_dist < 0.7,
+		"mask_world_only_when_not_knocked": int(p1.collision_mask) == 1 and int(p2.collision_mask) == 1,
 	}
-	var ok: bool = moved1 > 0.5 and moved2 > 0.5 and min_dist >= 0.7 and int(p1.collision_mask) == 11 and int(p2.collision_mask) == 11
+	var ok: bool = moved1 > 0.5 and moved2 > 0.5 and min_dist < 0.7 and int(p1.collision_mask) == 1 and int(p2.collision_mask) == 1
 	print("PHYS_EVENT scenario=%s event=summary min_dist=%.3f final_dist=%.3f moved1=%.2f moved2=%.2f min_tick=%d" % [
 		scenario, min_dist, final_dist, moved1, moved2, min_tick
 	])
@@ -1056,12 +1060,12 @@ func _scenario_dead_ball_recovery() -> void:
 	var scenario := "dead_ball_recovery"
 	await _reset_to_playing()
 	var positions := [
-		Vector3(21.35, 0.28, 12.35),
-		Vector3(0.0, 0.28, 12.4),
-		Vector3(-21.35, 0.28, -12.35),
+		Vector3(21.35, 0.28, SupportTerritory.FLOOR_HZ - 0.65),
+		Vector3(0.0, 0.28, SupportTerritory.FLOOR_HZ - 0.6),
+		Vector3(-21.35, 0.28, -SupportTerritory.FLOOR_HZ + 0.65),
 	]
 	var tracked: Array = []
-	for i in range(3):
+	for i in range(main.balls.size()):
 		var b = main.balls[i]
 		b.drop_at(positions[i])
 		tracked.append(b)
@@ -1077,9 +1081,9 @@ func _scenario_dead_ball_recovery() -> void:
 	for _i in range(300):
 		await physics_frame
 		waited += 1
-		for i in range(3):
+		for i in range(main.balls.size()):
 			var b = tracked[i]
-			if dead_start_tick[i] < 0 and b.state == BALL_GROUND and b.global_position.y <= 0.31 and b.linear_velocity.length_squared() < 1.0 and b._is_in_dead_zone(b.global_position):
+			if dead_start_tick[i] < 0 and b.state == BALL_GROUND and b.global_position.y <= b.RADIUS + 0.03 and b.linear_velocity.length_squared() < 1.0 and b._is_in_dead_zone(b.global_position):
 				dead_start_tick[i] = waited
 			if reset_tick[i] < 0 and _is_at_any_spawn(b):
 				reset_tick[i] = waited
@@ -1090,7 +1094,7 @@ func _scenario_dead_ball_recovery() -> void:
 	var metrics := {}
 	var result_parts := PackedStringArray()
 	var ok := true
-	for i in range(3):
+	for i in range(main.balls.size()):
 		var b = tracked[i]
 		var reset: bool = _is_at_any_spawn(b)
 		var info: Dictionary = _reach_info(b)
@@ -1245,7 +1249,7 @@ func _scenario_air_invasion_snap() -> void:
 # ============================================================
 func _scenario_outer_formation() -> void:
 	await _reset_to_playing()
-	var expected := [[Vector3(-18.7, 0.03, 10.5), Vector3(-19.5, 0.03, 0), Vector3(-18.7, 0.03, -10.5)], [Vector3(18.7, 0.03, -10.5), Vector3(19.5, 0.03, 0), Vector3(18.7, 0.03, 10.5)]]
+	var expected := [[Vector3(-18.7, 0.03, SupportTerritory.OUTER_Z), Vector3(-19.5, 0.03, 0), Vector3(-18.7, 0.03, -SupportTerritory.OUTER_Z)], [Vector3(18.7, 0.03, -SupportTerritory.OUTER_Z), Vector3(19.5, 0.03, 0), Vector3(18.7, 0.03, SupportTerritory.OUTER_Z)]]
 	var ok := true
 	var checks := {}
 	for team in range(2):
@@ -1269,11 +1273,11 @@ func _scenario_outer_lane() -> void:
 			if ally != o:
 				ally.global_position = Vector3(0, 0.03, 0)
 		var side := -1.0 if team == 0 else 1.0
-		o.global_position = Vector3(side * 14, 0.03, 10.5)
+		o.global_position = Vector3(side * 14, 0.03, SupportTerritory.OUTER_Z)
 		o.velocity = Vector3.ZERO
 		o._ai_timer = 999.0
 		o.set_physics_process(true)
-		var target := Vector3(side * 12, 0.03, -10.5)
+		var target := Vector3(side * 12, 0.03, -SupportTerritory.OUTER_Z)
 		var stayed_legal := true
 		var max_step := 0.0
 		var passed_back := false
@@ -1283,7 +1287,7 @@ func _scenario_outer_lane() -> void:
 			await physics_frame
 			var after: Vector3 = o.global_position
 			var x := after.x * side
-			stayed_legal = stayed_legal and x >= 0.65 and x <= 20.25 and absf(after.z) <= 11.25 and (x >= 18.65 or absf(after.z) >= 9.65)
+			stayed_legal = stayed_legal and x >= 0.65 and x <= 20.25 and absf(after.z) <= SupportTerritory.OUTER_Z + 0.75 and (x >= 18.65 or absf(after.z) >= SupportTerritory.COURT_HZ + 0.65)
 			max_step = maxf(max_step, Vector2(after.x - before.x, after.z - before.z).length())
 			passed_back = passed_back or (x > 18.7 and absf(after.z) < 2.0)
 			if after.distance_to(target) < 0.3:
@@ -1322,8 +1326,8 @@ func _scenario_outer_collision() -> void:
 	await _reset_to_playing()
 	var a = main.outer_team[0][0]
 	var b = main.outer_team[0][1]
-	a.global_position = Vector3(-14.0, 0.03, 9.9)
-	b.global_position = Vector3(-10.0, 0.03, 9.9)
+	a.global_position = Vector3(-14.0, 0.03, SupportTerritory.COURT_HZ + 0.9)
+	b.global_position = Vector3(-10.0, 0.03, SupportTerritory.COURT_HZ + 0.9)
 	a.velocity = Vector3.ZERO
 	b.velocity = Vector3.ZERO
 	a._ai_timer = 999.0
@@ -1346,9 +1350,9 @@ func _scenario_outer_collision() -> void:
 
 	var checks := {
 		"both_moved": moved_a > 0.40 and moved_b > 0.40,
-		"no_overlap_min_dist_ge_0_55": min_dist >= 0.55,
+		"walk_through_each_other_min_dist_lt_0_55": min_dist < 0.55,
 	}
-	var ok: bool = moved_a > 0.40 and moved_b > 0.40 and min_dist >= 0.55
+	var ok: bool = moved_a > 0.40 and moved_b > 0.40 and min_dist < 0.55
 	_record(scenario, ok, checks, {
 		"min_center_dist": min_dist,
 		"moved_a": moved_a,
@@ -2018,8 +2022,20 @@ func _scenario_ai_defense_decision() -> void:
 	var scenario := "ai_defense_decision"
 	# catch: bola no peito, aproximando, t ~0.28
 	var s1 = await _ai_threat_setup(Vector3(-2.0, 1.0, 3.2), Vector3(0.0, 0.0, -10.0), 0, 0.0)
-	s1["ai"]._try_catch_scan_ai()
-	var catch_opened: bool = float(s1["ai"].catch_timer) > 0.0
+	# A decisao da IA sorteia (randf < chance): sem semente nem repeticao o resultado era intermitente.
+	# Vale "abre a captura em algum momento", como no cenario do parry.
+	seed(4242)
+	var catch_opened := false
+	for _i in range(40):
+		var ai1 = s1["ai"]
+		ai1.catch_cd = 0.0
+		if ai1.get("dodge") != null:
+			ai1.dodge.react_cd = 0.0
+			ai1.dodge.ai_timer = 0.0
+		ai1._try_catch_scan_ai()
+		if float(ai1.catch_timer) > 0.0:
+			catch_opened = true
+			break
 	# bola se afastando nao pode abrir captura
 	var s2 = await _ai_threat_setup(Vector3(-2.0, 1.0, 1.0), Vector3(0.0, 0.0, 10.0), 0, 0.0)
 	s2["ai"]._try_catch_scan_ai()
@@ -2402,6 +2418,57 @@ func _scenario_run_momentum() -> void:
 # ============================================================
 # Helpers de resultado / telemetria
 # ============================================================
+func _scenario_mummy_reset_anim() -> void:
+	var scenario := "mummy_reset_anim"
+	await _reset_to_playing()
+	var m = main.inner_team[1][0]
+	if m == null or m._mummy_ap == null:
+		_record(scenario, false, {"mummy_ap": false}, {})
+		return
+	var ap = m._mummy_ap
+	m.set_physics_process(true)
+	_neutralize_inner(m)
+
+	# Derrota: a rodada anterior deixa o clipe dead (LOOP_NONE) e final_played.
+	m.on_match_result(0)
+	m._mummy_update_anim(0.0)
+	var dead_started: bool = String(m._mummy_anim) == String(m._mummy_dead)
+	var final_before: bool = bool(m._mummy_final_played)
+
+	m.reset_for_match(m._spawn_pos)
+	m.set_physics_process(false)
+	await _wait_phys(2)
+	var checks := {
+		"dead_started": dead_started,
+		"final_played_before": final_before,
+		"result_cleared": String(m._mummy_result) == "",
+		"final_flag_cleared": not bool(m._mummy_final_played),
+		"idle_selected": String(m._mummy_anim) == String(m._mummy_idle),
+		"playing_idle": ap.is_playing() and String(ap.current_animation) == String(m._mummy_idle),
+		"alive": bool(m.alive),
+	}
+
+	# Vitoria: loop de vitoria e depois reset para idle.
+	m.on_match_result(1)
+	m._mummy_update_anim(0.0)
+	var victory_started: bool = String(m._mummy_anim) == String(m._mummy_victory)
+	m.reset_for_match(m._spawn_pos)
+	m.set_physics_process(false)
+	await _wait_phys(2)
+	checks["victory_started"] = victory_started
+	checks["victory_reset_idle"] = String(m._mummy_anim) == String(m._mummy_idle) and ap.is_playing()
+
+	m.set_physics_process(true)
+	_neutralize_inner(m)
+	var ok: bool = checks.values().all(func(v): return v == true)
+	_record(scenario, ok, checks, {
+		"dead": m._mummy_dead,
+		"idle": m._mummy_idle,
+		"anim": m._mummy_anim,
+		"speed": ap.speed_scale,
+	})
+
+
 func _record(scenario: String, ok: bool, checks: Dictionary, metrics: Dictionary) -> void:
 	results.append({"name": scenario, "ok": ok})
 	var check_parts := PackedStringArray()

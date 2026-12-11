@@ -10,7 +10,37 @@ enum Role { INNER, OUTER }
 
 const BLOCK_SCENE: PackedScene = preload("res://assets/models/player_block.glb")
 const BALL_SCENE: PackedScene = preload("res://assets/models/ball.glb")
+const BlobShadowScript = preload("res://scripts/blob_shadow.gd")
+## Raio da sombra circular no chao por personagem.
+const SHADOW_RADIUS := {"block": 0.6, "mummy": 0.7, "badboon": 1.0, "ronin": 0.9}
+const AnimOverrides = preload("res://scripts/lab/anim_overrides.gd")
 const MUMMY_SCENE: PackedScene = preload("res://assets/tact_units/glb/Tact_Mummy.glb")
+## Personagens que usam o modulo de animacao (CharacterDefinition + CharacterAnimationController).
+## Escala, perfil de animacao e clipes vem do .tres (gerado por anim_engine/tools/build_roster_definitions.gd).
+const CHARACTER_DEF_PATHS := {
+	"badboon": "res://data/characters/badboon.tres",
+	"ronin": "res://data/characters/ronin.tres",
+}
+const CHARACTER_GLB_PATHS := {
+	"badboon": "res://assets/dq_tact_units/glb/Badboon.glb",
+	"ronin": "res://assets/dq_tact_units/glb/RoninRaccoon.glb",
+}
+const CHARACTER_ANIM_CODES := {
+	"mummy": {"idle": "0137_00", "run": "0137_01", "throw": "0137_11", "throw_b": "",
+		"hit": "0137_10", "parry": "0137_32", "parry_b": "", "block": "0137_12",
+		"dead": "0137_30", "victory": "0137_50", "dodge": "", "special": ""},
+	"badboon": {"idle": "0319_00", "run": "0319_01", "throw": "0319_11", "throw_b": "0319_12",
+		"hit": "0319_10", "parry": "0319_32", "parry_b": "", "block": "0319_03", "charge": "0319_02",
+		"dead": "0319_30", "victory": "0319_50", "dodge": "0319_03", "special": "0319_32"},
+	"ronin": {"idle": "0295_00", "run": "0295_01", "throw": "0295_11", "throw_b": "0295_12",
+		"hit": "0295_10", "parry": "0295_32", "parry_b": "", "block": "0295_03", "charge": "0295_02",
+		"dead": "0295_30", "victory": "0295_50", "dodge": "0295_03", "special": ""},
+}
+const CHARACTER_ANIM_SPEEDS := {
+	"mummy": {"throw": 5.0, "hit": 2.0, "parry": 5.0, "block": 4.0},
+	"badboon": {"throw": 1.0, "hit": 1.0, "parry": 1.25, "block": 1.0},
+	"ronin": {"throw": 1.0, "hit": 1.0, "parry": 1.0, "block": 1.0},
+}
 
 const INNER_LAYER := 2   # Bit 2 (colisão de hit com bola)
 const OUTER_LAYER := 8   # Bit 4 (não colide com piso=1, inner=2 nem ball=4)
@@ -22,6 +52,11 @@ const OUTER_SPEED := 4.8
 const ACCEL := 38.0
 const GRAVITY := 26.0
 const JUMP_VELOCITY := 9.2
+const HITSTUN_TIME := 0.5
+## Esquiva perfeita (criador, 2026-12-10: "desviar da bola na hora certa da um ponto de especial", janela "0,35 s antes"):
+## esquiva iniciada ate 0,35 s antes da bola chegar e a bola passa sem acertar = +1 especial (so humano).
+const PERFECT_DODGE_WINDOW := 0.35
+const PERFECT_DODGE_HIT_RADIUS := 1.0
 const KNOCKBACK_MAX := 24.0
 const KNOCKBACK_DECEL := 14.0
 const KNOCKBACK_CHAIN_TRANSFER := 0.65
@@ -65,6 +100,8 @@ var game: Node
 var team := 0
 var role: int = Role.INNER
 var index := 0
+var body_radius := 0.45
+var body_height := 1.6
 var is_human := false
 var alive := true
 
@@ -81,6 +118,9 @@ var _catch_pending := false
 var parry_timer := 0.0
 var parry_cd := 0.0
 var throw_cd := 0.0
+## Buffer de entrada: comandos apertados um instante antes do fim do cooldown disparam sozinhos.
+var _buf_throw_until := 0.0
+var _buf_catch_until := 0.0
 var air_invading := false
 var ai_parry_count := 0
 var ai_volley_count := 0
@@ -114,6 +154,7 @@ var _camera_last_vy := 0.0
 var _ko_tween: Tween = null
 var _parry_ray_query: PhysicsRayQueryParameters3D = null
 var _marker_top: MeshInstance3D
+var _blob_shadow: Node3D = null
 var _marker_floor: MeshInstance3D
 
 var _mummy_ap: AnimationPlayer = null
@@ -127,11 +168,38 @@ var _mummy_dead := ""
 var _mummy_victory := ""
 var _mummy_anim := ""
 var _mummy_hit_timer := 0.0
+var _hitstun_timer := 0.0
+var hitstun_time := HITSTUN_TIME ## ajustavel pelo lab; padrao = decisao do criador (0,5 s)
+var _pd_ball: Node = null
+var _pd_hp := 0.0
+var _pd_deadline := 0.0
 var _mummy_result := ""
 var _mummy_final_played := false
-var _mummy_audit := false
+var _mummy_audit := false:
+	set(value):
+		_mummy_audit = value
+		_module_audit_changed()
+var _anim_ctrl: CharacterAnimationController = null
+var _module_hold_action := -1
 var _mummy_model: Node3D = null
 var _mummy_meshes: Array = []
+var _character_id := ""
+## Overrides do LAB para personagens sem modulo (clipe nome -> {speed,start,end}).
+var _legacy_ov := {}
+var _fx_last_key := ""
+var _character_root: Node3D = null
+var _mummy_throw_base := ""
+var _mummy_throw_b := ""
+var _mummy_parry_base := ""
+var _mummy_parry_b := ""
+var _mummy_special := ""
+var _mummy_special_timer := 0.0
+var _mummy_dodge := ""
+var _mummy_charge := ""
+var _mummy_throw_speed := 1.0
+var _mummy_hit_speed := 1.0
+var _mummy_parry_speed := 1.0
+var _mummy_block_speed := 1.0
 var dodge: DodgeController = null
 ## Runtime individual de atributos. Pertence ao personagem, nao ao controle.
 var stats_runtime = null
@@ -145,10 +213,19 @@ var _throw_hold_time := 0.0
 var _ai_dmg_override := 0.0
 
 var _ai_timer := 0.0
+var _ai_time := 0.0
 var _ai_dir := Vector3.ZERO
 var _ai_target: Node = null
 var _ai_throw_cd := 1.0
 var _ai_strafe := 1.0
+var _stuck_check_pos := Vector3.ZERO
+var _stuck_timer := 0.0
+var _unstick_until := 0.0
+var _unstick_dir := Vector3.ZERO
+var _ai_range_state := "mid"
+var _pass_lock_until := 0.0
+var _pass_incoming_until := 0.0
+var _pass_incoming_ball: Node = null
 ## Preparacao ofensiva: corre para o alvo durante o windup para herdar
 ## momentum, em vez de frear para 25%.
 var _ai_sprint_throw := false
@@ -162,9 +239,17 @@ var _ai_invade := false
 var _ai_invade_dir := Vector3.ZERO
 var _ai_invade_airborne := false
 var _catch_skill := 0.55
+## Habilidade da IA (dificuldade): 1.0 = normal. Escala mira, reflexo, defesa e cadencia.
+var ai_skill := 1.0
+var ai_difficulty: Resource = null  # AiDifficulty (.tres) opcional; fallback para ai_skill
 var _outer_pass_cd := 0.8
 var sprinting := false
 var debug_sprint := false
+## Captura de VFX: mantem o personagem parado (sem decisoes de IA) entre tomadas.
+var capture_idle := false
+## Captura de VFX: esconde o marcador do jogador controlado.
+var capture_hide_marker := false
+
 var sky_counter = null
 ## Experimental: o checkout não possui atributo STR. 10 é o valor do HTML,
 ## exposto para decisão do criador — não é um atributo definitivo do personagem.
@@ -203,15 +288,62 @@ func configure(p_game: Node, p_team: int, p_role: int, p_index: int, spawn_pos: 
 		sky_counter.setup(self)
 	reset_for_match(spawn_pos)
 
+var _col_shape: CapsuleShape3D
+var _col_node: CollisionShape3D
+## Casco convexo do corpo inteiro (derivado do mesh de cada personagem). Quando ativo,
+## substitui a capsula para movimento e para acertos da bola, e gira com o visual.
+var use_hull := true
+var _hull_node: CollisionShape3D
+var _hurtbox: Area3D
+var _pickup_area: Area3D
+var _pickup_node: CollisionShape3D
+var _pickup_poly := PackedVector2Array()
+var _body_center := Vector2.ZERO
+const PICKUP_REACH_HUMAN := 1.10
+const PICKUP_REACH_AI := 0.90
+var _hull_active := false
+var _hull_poly := PackedVector2Array()
+var hull_margin := 0.03
+static var _hull_cache := {}
+var _hull_gen := 0
+
 func _build_collision() -> void:
-	var shape := BoxShape3D.new()
+	safe_margin = 0.02
+	var shape := CapsuleShape3D.new()
 	var col := CollisionShape3D.new()
+	_col_shape = shape
+	_col_node = col
+	# Area de acerto da bola (corpo inteiro, derivada do mesh): nao bloqueia movimento.
+	_hurtbox = Area3D.new()
+	_hurtbox.name = "Hurtbox"
+	_hurtbox.collision_layer = INNER_LAYER if role == Role.INNER else OUTER_LAYER
+	_hurtbox.collision_mask = 0
+	_hurtbox.monitoring = false
+	_hurtbox.monitorable = true
+	add_child(_hurtbox)
+	_hull_node = CollisionShape3D.new()
+	_hull_node.disabled = true
+	_hurtbox.add_child(_hull_node)
+	# Area de catch automatico (bola no chao) ao redor do corpo.
+	_pickup_area = Area3D.new()
+	_pickup_area.name = "PickupArea"
+	_pickup_area.collision_layer = 0
+	_pickup_area.collision_mask = 4
+	_pickup_area.monitoring = true
+	_pickup_area.monitorable = false
+	add_child(_pickup_area)
+	_pickup_node = CollisionShape3D.new()
+	_pickup_node.disabled = true
+	_pickup_area.add_child(_pickup_node)
 	if role == Role.INNER:
-		shape.size = Vector3(0.9, 1.6, 0.9)
-		col.position.y = 0.8
+		body_radius = 0.45
+		body_height = 1.6
 	else:
-		shape.size = Vector3(0.65, 1.15, 0.65)
-		col.position.y = 0.575
+		body_radius = 0.325
+		body_height = 1.15
+	shape.radius = body_radius
+	shape.height = body_height
+	col.position.y = body_height * 0.5
 	col.shape = shape
 	add_child(col)
 
@@ -219,53 +351,20 @@ func _build_visual() -> void:
 	visual = Node3D.new()
 	visual.scale = Vector3.ONE if role == Role.INNER else Vector3(0.72, 0.72, 0.72)
 	add_child(visual)
+	_blob_shadow = BlobShadowScript.new()
+	_blob_shadow.name = "BlobShadow"
+	_blob_shadow.target = self
+	add_child(_blob_shadow)
+	_character_root = Node3D.new()
+	_character_root.name = "CharacterModel"
+	visual.add_child(_character_root)
 
 	_base_color = TEAM_TEAL if team == 0 else TEAM_TERRA
 	if role == Role.OUTER:
 		_base_color = _base_color.lerp(Color("#8a9aa3"), 0.42)
 
-	# RIVAL 1 (time 1, interno 0): Mummy real, com o mapa de clipes do criador.
-	var use_mummy := team == 1 and role == Role.INNER and index == 0
-	if use_mummy:
-		print("MUMMY_BUILD team=", team, " role=", role, " index=", index)
-		var mummy := MUMMY_SCENE.instantiate()
-		_mummy_model = mummy
-		visual.add_child(mummy)
-		for node in mummy.find_children("*", "MeshInstance3D", true, false):
-			var mi := node as MeshInstance3D
-			if mi == null or mi.mesh == null:
-				continue
-			for s in range(mi.mesh.get_surface_count()):
-				var mat := mi.get_active_material(s)
-				if mat is BaseMaterial3D:
-					var m2 := (mat as BaseMaterial3D).duplicate() as BaseMaterial3D
-					m2.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-					mi.set_surface_override_material(s, m2)
-			_mummy_meshes.append(mi)
-		print("MUMMY_CHILD children=", mummy.get_child_count())
-		var aps := mummy.find_children("*", "AnimationPlayer", true, false)
-		var ap: AnimationPlayer = aps[0] if aps.size() > 0 else null
-		print("MUMMY_AP ", ap, " anims=", ap.get_animation_list() if ap else [])
-		if ap:
-			_mummy_ap = ap
-			_mummy_idle = _mummy_find(ap, "0137_00")      # idle
-			_mummy_run = _mummy_find(ap, "0137_01")       # caminhar/corrida
-			_mummy_throw = _mummy_find(ap, "0137_11")     # attack / disparo
-			_mummy_hit = _mummy_find(ap, "0137_10")       # receber dano
-			_mummy_parry = _mummy_find(ap, "0137_32")     # parry / tapa
-			_mummy_block = _mummy_find(ap, "0137_12")     # segurar, bloquear
-			_mummy_dead = _mummy_find(ap, "0137_30")      # derrotado / time out
-			_mummy_victory = _mummy_find(ap, "0137_50")   # dança da vitória
-			print("MUMMY_MAP idle=", _mummy_idle, " run=", _mummy_run, " throw=", _mummy_throw, " hit=", _mummy_hit, " parry=", _mummy_parry, " block=", _mummy_block, " dead=", _mummy_dead, " victory=", _mummy_victory)
-			_mummy_play(_mummy_idle, 1.0, true)
-	else:
-		# jogador = um bloco puro
-		block_mesh = MeshInstance3D.new()
-		block_mesh.mesh = MeshUtils.first_mesh(BLOCK_SCENE)
-		_block_mat = MeshUtils.mat(_base_color, {"unshaded": true})
-		block_mesh.material_override = _block_mat
-		block_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		visual.add_child(block_mesh)
+	var initial_model := "mummy" if team == 1 and role == Role.INNER and index == 0 else "block"
+	_build_character_model(initial_model)
 
 	# bola carregada (esfera) flutuando na frente do bloco
 	_held_mesh = Node3D.new()
@@ -275,6 +374,7 @@ func _build_visual() -> void:
 	held.mesh = MeshUtils.first_mesh(BALL_SCENE)
 	_held_ball_mat = MeshUtils.ball_mat()
 	held.material_override = _held_ball_mat
+	held.scale = Vector3.ONE * preload("res://scripts/ball.gd").SIZE_MULT
 	held.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	_held_mesh.add_child(held)
 	_held_mesh.visible = false
@@ -299,6 +399,398 @@ func _build_visual() -> void:
 		_marker_floor.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		visual.add_child(_marker_floor)
 		_set_marker_visible(false)
+
+func set_character_visual(character_id: String) -> void:
+	if character_id == "":
+		character_id = "block"
+	if character_id == _character_id and _character_root != null and _character_root.get_child_count() > 0:
+		if _mummy_ap != null:
+			_mummy_anim = ""
+			_mummy_play(_mummy_idle, 1.0, true)
+		return
+	_build_character_model(character_id)
+	_apply_body_collision()
+	_hull_refresh()
+
+
+## Colisao do corpo por personagem: CharacterDefinition.inner_collision_size (x/z = largura,
+## y = altura), com override do lab (F7 > PERS.). Sem definicao: padrao 0,45 x 1,6.
+## Os reservas/externos usam outer_scale_multiplier (0,72).
+func apply_body_shape(radius: float, height: float) -> void:
+	if _col_shape == null or _col_node == null:
+		return
+	var r := maxf(radius, 0.15)
+	var h := maxf(height, r * 2.0 + 0.05)
+	body_radius = r
+	body_height = h
+	_col_shape.radius = r
+	_col_shape.height = h
+	_col_node.position.y = h * 0.5
+
+
+func _hull_key() -> String:
+	return "%s_%d" % [_character_id, int(role)]
+
+
+## Aplica (ou agenda a geracao de) o casco do personagem atual.
+func _hull_refresh() -> void:
+	_hull_gen += 1
+	_hull_set_active(false)
+	if not use_hull or _mummy_model == null or _character_id == "":
+		return
+	var key := _hull_key()
+	if _hull_cache.has(key) and hull_margin == 0.03:
+		_hull_apply(_hull_cache[key])
+		return
+	var gen := _hull_gen
+	await get_tree().create_timer(0.45).timeout
+	if gen != _hull_gen or not is_inside_tree():
+		return
+	hull_rebuild()
+
+
+## Mede o mesh agora (pose atual) e aplica o casco. Usado pelo atraso apos trocar de modelo e pelo lab.
+func hull_rebuild() -> bool:
+	if _mummy_model == null or not is_instance_valid(_mummy_model):
+		return false
+	var d: Dictionary = load("res://scripts/body_measure.gd").footprint(self, _mummy_model, hull_margin)
+	if d.is_empty() or (d["poly"] as PackedVector2Array).size() < 3:
+		return false
+	if hull_margin == 0.03:
+		_hull_cache[_hull_key()] = d
+	_hull_apply(d)
+	return true
+
+
+func _hull_apply(d: Dictionary) -> void:
+	_hull_poly = d["poly"]
+	var h: float = maxf(float(d["height"]), 0.6)
+	var pts := PackedVector3Array()
+	var c := Vector2.ZERO
+	for v in _hull_poly:
+		c += v
+	c /= float(_hull_poly.size())
+	for v in _hull_poly:
+		# base chanfrada (evita agarrar em juntas do piso), corpo cheio, topo reto
+		var inner: Vector2 = c + (v - c) * 0.85
+		pts.append(Vector3(inner.x, 0.0, inner.y))
+		pts.append(Vector3(v.x, 0.12, v.y))
+		pts.append(Vector3(v.x, h, v.y))
+	var shape := ConvexPolygonShape3D.new()
+	shape.points = pts
+	_hull_node.shape = shape
+	# area de catch automatico: pegada do corpo expandida pelo alcance (so bola no chao)
+	var grown := Geometry2D.offset_polygon(_hull_poly, PICKUP_REACH_HUMAN, Geometry2D.JOIN_ROUND)
+	if grown.size() > 0:
+		_pickup_poly = grown[0]
+		var pp := PackedVector3Array()
+		for v in _pickup_poly:
+			pp.append(Vector3(v.x, 0.0, v.y))
+			pp.append(Vector3(v.x, 1.0, v.y))
+		var ps := ConvexPolygonShape3D.new()
+		ps.points = pp
+		_pickup_node.shape = ps
+	_body_center = c
+	# movimento: capsula no tronco (nao agarra em braco/cauda/cajado), centrada no corpo
+	apply_body_shape(clampf(float(d.get("core_radius", 0.45)), 0.3, 0.75), h)
+	_hull_set_active(true)
+	_update_body_collision()  # alinha ja com a direcao atual (no lab a fisica fica congelada)
+
+
+func _hull_set_active(on: bool) -> void:
+	_hull_active = on
+	if _hull_node != null:
+		_hull_node.set_deferred("disabled", not on)
+	if _pickup_node != null:
+		_pickup_node.set_deferred("disabled", not on)
+	if not on:
+		_hull_poly = PackedVector2Array()
+		_pickup_poly = PackedVector2Array()
+		_body_center = Vector2.ZERO
+		if _col_node != null:
+			_col_node.position.x = 0.0
+			_col_node.position.z = 0.0
+
+
+## Distancia do ponto (mundo, plano XZ) ate a borda do corpo; 0 se estiver dentro.
+func body_distance(p: Vector3) -> float:
+	var flat := Vector2(p.x - global_position.x, p.z - global_position.z)
+	if not _hull_active or _hull_poly.size() < 3:
+		return maxf(flat.length() - body_radius, 0.0)
+	var yaw := _hurtbox.rotation.y
+	var local := flat.rotated(yaw)  # mundo -> referencial do visual
+	if Geometry2D.is_point_in_polygon(local, _hull_poly):
+		return 0.0
+	var best := INF
+	for i in range(_hull_poly.size()):
+		var a: Vector2 = _hull_poly[i]
+		var b: Vector2 = _hull_poly[(i + 1) % _hull_poly.size()]
+		best = minf(best, local.distance_to(Geometry2D.get_closest_point_to_segment(local, a, b)))
+	return best
+
+
+## Gira o casco com o visual e libera colisao entre jogadores so durante o knockback.
+func _update_body_collision() -> void:
+	if _hull_active and visual != null:
+		var yaw := visual.rotation.y
+		_hurtbox.rotation.y = yaw
+		_pickup_area.rotation.y = yaw
+		# capsula de movimento acompanha o centro do corpo (referencial do visual -> mundo)
+		var off := Vector3(_body_center.x, 0.0, _body_center.y).rotated(Vector3.UP, yaw)
+		_col_node.position.x = off.x
+		_col_node.position.z = off.z
+	if alive and collision_layer != 0:
+		collision_mask = (1 | INNER_LAYER | OUTER_LAYER) if is_knocked() else 1
+
+
+func _apply_body_collision() -> void:
+	var r := 0.45
+	var h := 1.6
+	var mult := 0.72
+	if _anim_ctrl != null and _anim_ctrl.character_def != null:
+		var d = _anim_ctrl.character_def
+		r = maxf(d.inner_collision_size.x, d.inner_collision_size.z) * 0.5
+		h = d.inner_collision_size.y
+		mult = d.outer_scale_multiplier
+	var ov := AnimOverrides.get_body(_character_id)
+	if not ov.is_empty():
+		r = float(ov.get("radius", r))
+		h = float(ov.get("height", h))
+	if role != Role.INNER:
+		r *= mult
+		h *= mult
+	apply_body_shape(r, h)
+
+
+func _build_character_model(character_id: String) -> void:
+	if _character_root == null:
+		return
+	for child in _character_root.get_children():
+		child.queue_free()
+	_mummy_model = null
+	_mummy_ap = null
+	_anim_ctrl = null
+	_module_hold_action = -1
+	_mummy_meshes.clear()
+	block_mesh = null
+	_block_mat = null
+	_character_id = character_id
+	_legacy_ov = {}
+	_fx_last_key = ""
+	_mummy_anim = ""
+	_mummy_idle = ""
+	_mummy_run = ""
+	_mummy_throw = ""
+	_mummy_throw_base = ""
+	_mummy_throw_b = ""
+	_mummy_hit = ""
+	_mummy_parry = ""
+	_mummy_parry_base = ""
+	_mummy_parry_b = ""
+	_mummy_block = ""
+	_mummy_dead = ""
+	_mummy_victory = ""
+	_mummy_dodge = ""
+	_mummy_charge = ""
+	_mummy_special = ""
+	_mummy_special_timer = 0.0
+	_mummy_hit_timer = 0.0
+	_mummy_result = ""
+	_mummy_final_played = false
+	_mummy_audit = false
+
+	if character_id == "block":
+		block_mesh = MeshInstance3D.new()
+		block_mesh.mesh = MeshUtils.first_mesh(BLOCK_SCENE)
+		_block_mat = MeshUtils.mat(_base_color, {"unshaded": true})
+		block_mesh.material_override = _block_mat
+		block_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		_character_root.add_child(block_mesh)
+		return
+
+	var scene: PackedScene = null
+	if character_id == "mummy":
+		scene = MUMMY_SCENE
+	elif CHARACTER_GLB_PATHS.has(character_id):
+		scene = load(String(CHARACTER_GLB_PATHS[character_id])) as PackedScene
+	if scene == null:
+		return
+	var model := scene.instantiate()
+	_mummy_model = model
+	_character_root.add_child(model)
+	var char_def: CharacterDefinition = null
+	if CHARACTER_DEF_PATHS.has(character_id):
+		char_def = load(String(CHARACTER_DEF_PATHS[character_id])) as CharacterDefinition
+		if char_def != null:
+			# O modulo e dono de escala/rotacao do modelo (camada procedural reaplica a cada passo).
+			model.scale = Vector3.ONE * char_def.model_scale
+			model.position = char_def.visual_offset
+	for node in model.find_children("*", "MeshInstance3D", true, false):
+		var mi := node as MeshInstance3D
+		if mi == null or mi.mesh == null:
+			continue
+		for s in range(mi.mesh.get_surface_count()):
+			var mat := mi.get_active_material(s)
+			if mat is BaseMaterial3D:
+				var m2 := (mat as BaseMaterial3D).duplicate() as BaseMaterial3D
+				m2.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+				mi.set_surface_override_material(s, m2)
+		_mummy_meshes.append(mi)
+
+	var aps := model.find_children("*", "AnimationPlayer", true, false)
+	var ap: AnimationPlayer = aps[0] if aps.size() > 0 else null
+	if ap == null:
+		return
+	_mummy_ap = ap
+	if char_def != null and _bind_anim_module(char_def, model, ap):
+		return
+	var codes: Dictionary = CHARACTER_ANIM_CODES.get(character_id, {})
+	_mummy_idle = _mummy_find(ap, String(codes.get("idle", "")))
+	_mummy_run = _mummy_find(ap, String(codes.get("run", "")))
+	_mummy_throw_base = _mummy_find(ap, String(codes.get("throw", "")))
+	_mummy_throw_b = _mummy_find(ap, String(codes.get("throw_b", "")))
+	_mummy_throw = _mummy_throw_base
+	_mummy_hit = _mummy_find(ap, String(codes.get("hit", "")))
+	_mummy_parry_base = _mummy_find(ap, String(codes.get("parry", "")))
+	_mummy_parry_b = _mummy_find(ap, String(codes.get("parry_b", "")))
+	_mummy_parry = _mummy_parry_base
+	_mummy_block = _mummy_find(ap, String(codes.get("block", "")))
+	_mummy_dead = _mummy_find(ap, String(codes.get("dead", "")))
+	_mummy_victory = _mummy_find(ap, String(codes.get("victory", "")))
+	_mummy_dodge = _mummy_find(ap, String(codes.get("dodge", "")))
+	_mummy_charge = _mummy_find(ap, String(codes.get("charge", "")))
+	_mummy_special = _mummy_find(ap, String(codes.get("special", "")))
+	var speeds: Dictionary = CHARACTER_ANIM_SPEEDS.get(character_id, {})
+	_mummy_throw_speed = float(speeds.get("throw", 1.0))
+	_mummy_hit_speed = float(speeds.get("hit", 1.0))
+	_mummy_parry_speed = float(speeds.get("parry", 1.0))
+	_mummy_block_speed = float(speeds.get("block", 1.0))
+	_apply_legacy_overrides(ap)
+	_mummy_play(_mummy_idle, 1.0, true)
+
+
+## Liga o CharacterAnimationController ao modelo. Os "nomes de clipe" _mummy_* passam a ser
+## nomes de acao universal (AnimActions); _mummy_play traduz para request_action.
+func _bind_anim_module(char_def: CharacterDefinition, model: Node3D, ap: AnimationPlayer) -> bool:
+	_apply_module_overrides(char_def)
+	var ctrl := CharacterAnimationController.new()
+	ctrl.name = "AnimController"
+	ctrl.auto_process = false
+	_character_root.add_child(ctrl)
+	if not ctrl.bind_character(char_def, model, ap):
+		ctrl.queue_free()
+		return false
+	_anim_ctrl = ctrl
+	var prof := char_def.animation_profile
+	var pick := func(action_id: int) -> String:
+		var direct := prof.find_direct_action(action_id)
+		return AnimActions.action_name(action_id) if direct != null and direct.clip_name != "" else ""
+	_mummy_idle = pick.call(AnimActions.Action.IDLE)
+	_mummy_run = pick.call(AnimActions.Action.RUN)
+	_mummy_throw_base = pick.call(AnimActions.Action.THROW)
+	_mummy_throw_b = pick.call(AnimActions.Action.POWER_THROW)
+	_mummy_throw = _mummy_throw_base
+	_mummy_hit = pick.call(AnimActions.Action.HIT_LIGHT)
+	_mummy_parry_base = pick.call(AnimActions.Action.PARRY)
+	_mummy_parry = _mummy_parry_base
+	_mummy_block = pick.call(AnimActions.Action.CATCH)
+	_mummy_dead = pick.call(AnimActions.Action.KO)
+	_mummy_victory = pick.call(AnimActions.Action.VICTORY)
+	_mummy_dodge = pick.call(AnimActions.Action.DODGE)
+	_mummy_charge = pick.call(AnimActions.Action.CHARGE)
+	_mummy_special = ""
+	_mummy_throw_speed = 1.0
+	_mummy_hit_speed = 1.0
+	_mummy_parry_speed = 1.0
+	_mummy_block_speed = 1.0
+	return true
+
+
+## Escala base do modelo: a do CharacterDefinition quando o personagem usa o modulo, senao 1.
+func shadow_radius() -> float:
+	var r := float(SHADOW_RADIUS.get(_character_id, 0.7))
+	return r if role == Role.INNER else r * 0.72
+
+
+func _module_base_scale() -> Vector3:
+	if _anim_ctrl != null and _anim_ctrl.character_def != null:
+		return Vector3.ONE * _anim_ctrl.character_def.model_scale
+	return Vector3.ONE
+
+
+func _action_id_from_name(action_name: String) -> int:
+	for k in AnimActions.NAMES:
+		if String(AnimActions.NAMES[k]) == action_name:
+			return int(k)
+	return -1
+
+
+func _module_audit_changed() -> void:
+	# Auditoria/lab toca clipes direto no AnimationPlayer: devolve o avanço a ele.
+	if _anim_ctrl == null or not is_instance_valid(_anim_ctrl) or _mummy_ap == null:
+		return
+	if _mummy_audit:
+		_mummy_ap.callback_mode_process = AnimationPlayer.ANIMATION_CALLBACK_MODE_PROCESS_IDLE
+	else:
+		_mummy_ap.callback_mode_process = AnimationPlayer.ANIMATION_CALLBACK_MODE_PROCESS_MANUAL
+		_anim_ctrl.reset_controller()
+		_module_hold_action = -1
+
+
+## AABB (em coordenadas de mundo) que envolve todas as malhas do modelo.
+## Retorna AABB vazio quando o modelo nao tem malha.
+func _model_world_aabb(model: Node3D) -> AABB:
+	var bounds := AABB()
+	var has_bounds := false
+	for node in model.find_children("*", "MeshInstance3D", true, false):
+		var mi := node as MeshInstance3D
+		if mi == null or mi.mesh == null:
+			continue
+		var box: AABB = mi.global_transform * mi.get_aabb()
+		if not has_bounds:
+			bounds = box
+			has_bounds = true
+		else:
+			bounds = bounds.merge(box)
+	return bounds
+
+
+## Altura (espaco do modelo, com escala do esqueleto) de um osso na pose de repouso.
+func _model_bone_height(model: Node3D, bone_name: String) -> float:
+	for node in model.find_children("*", "Skeleton3D", true, false):
+		var sk := node as Skeleton3D
+		var idx := sk.find_bone(bone_name)
+		if idx < 0:
+			continue
+		var rest_global := sk.get_bone_global_rest(idx)
+		var sk_xf := Transform3D.IDENTITY
+		var n: Node = sk
+		while n != null and n != model:
+			if n is Node3D:
+				sk_xf = (n as Node3D).transform * sk_xf
+			n = n.get_parent()
+		return (sk_xf * rest_global.origin).y
+	return 0.0
+
+
+func _model_max_dimension(model: Node3D) -> float:
+	var bounds: AABB = _model_world_aabb(model)
+	return maxf(bounds.size.x, maxf(bounds.size.y, bounds.size.z))
+
+
+func _pick_throw_variant() -> void:
+	if _mummy_throw_b != "" and randf() < 0.5:
+		_mummy_throw = _mummy_throw_b
+	else:
+		_mummy_throw = _mummy_throw_base
+
+
+func _pick_parry_variant() -> void:
+	if _mummy_parry_b != "" and randf() < 0.5:
+		_mummy_parry = _mummy_parry_b
+	else:
+		_mummy_parry = _mummy_parry_base
+
 
 func is_inner() -> bool:
 	return role == Role.INNER
@@ -386,6 +878,7 @@ func reset_for_match(spawn: Vector3) -> void:
 	_spawn_pos = spawn
 	_spawn_z = spawn.z
 	global_position = spawn
+	reset_physics_interpolation()
 	velocity = Vector3.ZERO
 	alive = true
 	hp = stat_max_hp() if role == Role.INNER else 0.0
@@ -406,9 +899,14 @@ func reset_for_match(spawn: Vector3) -> void:
 	_ai_sprint_throw = false
 	_throw_lead_velocity = Vector3.ZERO
 	_ai_timer = 0.0
+	_ai_time = 0.0
 	_ai_dir = Vector3.ZERO
 	_ai_target = null
 	_ai_throw_cd = randf_range(0.6, 2.0)
+	_ai_range_state = "mid"
+	_pass_lock_until = 0.0
+	_pass_incoming_until = 0.0
+	_pass_incoming_ball = null
 	if dodge != null:
 		dodge.reset()
 	if sky_counter != null:
@@ -418,12 +916,28 @@ func reset_for_match(spawn: Vector3) -> void:
 	if _mummy_model:
 		_mummy_model.visible = true
 		_mummy_model.rotation = Vector3.ZERO
-		_mummy_model.scale = Vector3.ONE
+		_mummy_model.scale = _module_base_scale()
+	# A rodada anterior pode ter deixado o mummy no clipe de vitoria (loop),
+	# de derrota (parado no ultimo quadro) ou com timer de hit. Zera tudo e
+	# volta ao idle para o novo round nao herdar a animacao.
+	_mummy_result = ""
+	_mummy_anim = ""
+	_mummy_final_played = false
+	_mummy_hit_timer = 0.0
+	_mummy_special_timer = 0.0
+	_mummy_audit = false
+	if _anim_ctrl != null:
+		_anim_ctrl.reset_controller()
+		_module_hold_action = -1
+	elif _mummy_ap != null:
+		_mummy_ap.speed_scale = 1.0
+		_mummy_play(_mummy_idle, 1.0, true)
 	_outer_pass_cd = randf_range(0.6, 1.6)
 	sprinting = false
 	debug_sprint = false
 	_hit_flash_timer = 0.0
 	_catch_pulse = 0.0
+	_hitstun_timer = 0.0
 	_knockback_vel = Vector3.ZERO
 	_knockback_chain = {}
 	_ko_flight_left = 0.0
@@ -479,16 +993,22 @@ func _cancel_throw_charge() -> void:
 	_throw_phase = 0
 	_throw_timer = 0.0
 
-func _set_marker_visible(value: bool) -> void:
+func _set_marker_visible(_value: bool) -> void:
+	# Marcadores amarelos (barra sobre a cabeca e placa no chao) atrapalhavam a visao: sempre ocultos.
 	if _marker_top:
-		_marker_top.visible = value
+		_marker_top.visible = false
 	if _marker_floor:
-		_marker_floor.visible = value
+		_marker_floor.visible = false
 
 func _physics_process(delta: float) -> void:
 	if not alive:
 		_step_ko_flight(delta)
 		return
+	_update_body_collision()
+	# _ai_time so avancava em _ai_update (IA). Humano alvo de passe ficava com
+	# _pass_lock_until no futuro para sempre e nunca mais conseguia pegar bola.
+	if is_human:
+		_ai_time += delta
 	if catch_timer > 0.0:
 		var was_open := catch_timer > 0.0
 		catch_timer = maxf(0.0, catch_timer - delta)
@@ -504,6 +1024,7 @@ func _physics_process(delta: float) -> void:
 		parry_cd = maxf(0.0, parry_cd - delta)
 	if throw_cd > 0.0:
 		throw_cd = maxf(0.0, throw_cd - delta)
+	_consume_input_buffers()
 	if _ai_throw_cd > 0.0:
 		_ai_throw_cd = maxf(0.0, _ai_throw_cd - delta)
 	if dodge != null:
@@ -514,6 +1035,11 @@ func _physics_process(delta: float) -> void:
 		_hit_flash_timer = maxf(0.0, _hit_flash_timer - delta)
 	if _mummy_hit_timer > 0.0:
 		_mummy_hit_timer = maxf(0.0, _mummy_hit_timer - delta)
+	_tick_perfect_dodge()
+	if _hitstun_timer > 0.0 and not is_knocked():
+		_hitstun_timer = maxf(0.0, _hitstun_timer - delta)
+	if _mummy_special_timer > 0.0:
+		_mummy_special_timer = maxf(0.0, _mummy_special_timer - delta)
 	if _catch_pulse > 0.0:
 		_catch_pulse = maxf(0.0, _catch_pulse - delta * 3.6)
 
@@ -527,7 +1053,7 @@ func _physics_process(delta: float) -> void:
 			_ai_jump_cd = maxf(0.0, _ai_jump_cd - delta)
 		if _ai_volley_cd > 0.0:
 			_ai_volley_cd = maxf(0.0, _ai_volley_cd - delta)
-		if _ai_jump_want and is_on_floor() and _ai_jump_cd <= 0.0 and not is_knocked():
+		if _ai_jump_want and is_on_floor() and _ai_jump_cd <= 0.0 and not is_incapacitated():
 			velocity.y = stat_jump_velocity()
 			_ai_jump_want = false
 			_ai_jump_cd = 2.6
@@ -552,11 +1078,13 @@ func _physics_process(delta: float) -> void:
 		_throw_timer -= delta
 		if is_human and game:
 			var aim: Vector3 = game.aim_point
-			_throw_target = Vector3(aim.x, 1.0, aim.z)
+			_throw_target = _assist_aim(Vector3(aim.x, 1.0, aim.z))
 			if _throw_timer <= 0.0:
 				if _throw_hold_active and Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT) and _throw_hold_time < CHARGE_MAX_HOLD:
 					_throw_hold_time += delta
 					_throw_charge = clampf(_throw_hold_time / CHARGE_HOLD_DURATION, 0.0, 1.0)
+					if game.get("audio") != null:
+						game.audio.charge_riser(_throw_charge)
 				else:
 					_release_throw()
 		elif _throw_timer <= 0.0:
@@ -574,7 +1102,7 @@ func _physics_process(delta: float) -> void:
 		if is_human:
 			move_dir = _human_input_dir()
 			aim_target = game.aim_point
-			if move_dir.length_squared() > 0.01 and (Input.is_key_pressed(KEY_SHIFT) or debug_sprint):
+			if move_dir.length_squared() > 0.01 and (Input.is_key_pressed(KEY_SHIFT) or Input.is_joy_button_pressed(0, JOY_BUTTON_LEFT_STICK) or Input.get_joy_axis(0, JOY_AXIS_TRIGGER_LEFT) > 0.5 or debug_sprint):
 				speed = stat_sprint_speed()
 				sprinting = true
 			if dodge != null:
@@ -639,7 +1167,7 @@ func _physics_process(delta: float) -> void:
 		_run_momentum = maxf(0.0, _run_momentum - delta / MOMENTUM_DECAY_TIME)
 	# Pulo e combate aéreo para o jogador humano interno
 	if is_human and role == Role.INNER and game != null and game.is_playing():
-		if is_on_floor() and not is_knocked() and Input.is_key_pressed(KEY_SPACE) and (sky_counter == null or not sky_counter.suppresses_jump()):
+		if is_on_floor() and not is_incapacitated() and Input.is_key_pressed(KEY_SPACE) and (sky_counter == null or not sky_counter.suppresses_jump()):
 			velocity.y = stat_jump_velocity()
 			if game.has_method("on_camera_event"):
 				game.on_camera_event("jump", 0.6)
@@ -656,6 +1184,9 @@ func _physics_process(delta: float) -> void:
 		_update_marker()
 		return
 
+	if _hitstun_timer > 0.0:
+		move_dir = Vector3.ZERO
+		sprinting = false
 	var tx := move_dir.x * speed
 	var tz := move_dir.z * speed
 	if _knockback_vel.length_squared() > 0.01:
@@ -691,7 +1222,8 @@ func _physics_process(delta: float) -> void:
 
 	var fall_speed := absf(velocity.y)
 	_constrain_velocity(delta)
-	move_and_slide()
+	if is_inside_tree() and get_world_3d() != null and PhysicsServer3D.body_get_space(get_rid()).is_valid():
+		move_and_slide()
 	if stats_runtime != null and stats_runtime.is_valid() and stats_runtime.dodge.is_active():
 		var interrupted := not is_on_floor()
 		if not interrupted:
@@ -714,6 +1246,12 @@ func _physics_process(delta: float) -> void:
 	var grounded_now := is_on_floor()
 	if is_human and _camera_airborne and grounded_now and game != null and game.has_method("on_camera_event"):
 		game.on_camera_event("land", clampf(fall_speed / 9.2, 0.35, 1.2), {"position": global_position})
+	if is_human and game != null and game.get("audio") != null:
+		var flat_speed := Vector2(velocity.x, velocity.z).length()
+		if grounded_now and not _camera_airborne and flat_speed > 1.5 and alive:
+			game.audio.step(global_position, flat_speed)
+		elif grounded_now and _camera_airborne and fall_speed > 4.0:
+			game.audio.play("land", 1.0, global_position, -4.0)
 	_camera_airborne = not grounded_now
 
 	# orientação
@@ -737,10 +1275,18 @@ func _physics_process(delta: float) -> void:
 
 func _human_input_dir() -> Vector3:
 	var input := Vector2.ZERO
-	if Input.is_key_pressed(KEY_W) or Input.is_key_pressed(KEY_UP): input.y -= 1
-	if Input.is_key_pressed(KEY_S) or Input.is_key_pressed(KEY_DOWN): input.y += 1
-	if Input.is_key_pressed(KEY_A) or Input.is_key_pressed(KEY_LEFT): input.x -= 1
-	if Input.is_key_pressed(KEY_D) or Input.is_key_pressed(KEY_RIGHT): input.x += 1
+	if InputMap.has_action(&"move_left"):
+		input = Input.get_vector(&"move_left", &"move_right", &"move_up", &"move_down")
+	else:
+		if Input.is_key_pressed(KEY_W) or Input.is_key_pressed(KEY_UP): input.y -= 1
+		if Input.is_key_pressed(KEY_S) or Input.is_key_pressed(KEY_DOWN): input.y += 1
+		if Input.is_key_pressed(KEY_A) or Input.is_key_pressed(KEY_LEFT): input.x -= 1
+		if Input.is_key_pressed(KEY_D) or Input.is_key_pressed(KEY_RIGHT): input.x += 1
+	# Controle: analogico esquerdo (zona morta 0,22) quando o teclado esta parado.
+	if input.length_squared() < 0.01:
+		var stick := Vector2(Input.get_joy_axis(0, JOY_AXIS_LEFT_X), Input.get_joy_axis(0, JOY_AXIS_LEFT_Y))
+		if stick.length() > 0.22:
+			input = stick
 	if input.length_squared() < 0.01:
 		return Vector3.ZERO
 	input = input.normalized()
@@ -949,6 +1495,8 @@ func _animate(delta: float, speed: float) -> void:
 	_mummy_update_anim(Vector2(velocity.x, velocity.z).length())
 
 func _mummy_find(ap: AnimationPlayer, code: String) -> String:
+	if code == "":
+		return ""
 	for n in ap.get_animation_list():
 		if code in n:
 			return n
@@ -957,18 +1505,265 @@ func _mummy_find(ap: AnimationPlayer, code: String) -> String:
 func _mummy_play(name: String, spd: float, loop: bool) -> void:
 	if _mummy_ap == null or name == "":
 		return
+	if _anim_ctrl != null:
+		_module_play(name)
+		return
+	_fx_on_enter(_loco_fx_key(_legacy_key_for_clip(name)))
 	if _mummy_anim == name and _mummy_ap.is_playing():
 		return
 	_mummy_anim = name
 	var a := _mummy_ap.get_animation(name)
 	if a:
 		a.loop_mode = Animation.LOOP_LINEAR if loop else Animation.LOOP_NONE
+	var ov: Dictionary = _legacy_ov.get(name, {})
+	if not ov.is_empty():
+		spd = float(ov.get("speed", spd))
 	_mummy_ap.speed_scale = spd
 	_mummy_ap.play(name)
+	if not ov.is_empty() and float(ov.get("start", 0.0)) > 0.0:
+		_mummy_ap.seek(float(ov["start"]), true)
+
+## Pede a acao ao modulo (uma vez por entrada de estado; one-shots nao reiniciam).
+func _module_play(action_name: String) -> void:
+	var id := _action_id_from_name(action_name)
+	if id < 0:
+		return
+	if _mummy_anim == action_name:
+		return
+	_mummy_anim = action_name
+	if _anim_ctrl.request_action(id, id == AnimActions.Action.KO) > 0:
+		var def := _anim_ctrl.character_def.animation_profile.find_direct_action(id)
+		_module_hold_action = id if def != null and def.hold_last_frame else -1
+
+
+func _module_step() -> void:
+	if _anim_ctrl == null or _mummy_audit or not is_instance_valid(_anim_ctrl):
+		return
+	var dt := get_physics_process_delta_time() if Engine.is_in_physics_frame() else get_process_delta_time()
+	_anim_ctrl.step(dt)
+	_fx_on_enter(_module_key_for_action(_anim_ctrl.get_current_action()))
+	if _anim_ctrl.is_ko_locked() and _mummy_model != null:
+		# A camada procedural fica desligada em KO; o dodge/KO podem ter zerado a escala.
+		_mummy_model.scale = _module_base_scale()
+
+
+## Corte do fim do clipe (so personagens sem modulo; o modulo usa slice_end).
+func _legacy_trim_tick() -> void:
+	if _anim_ctrl != null or _mummy_ap == null or _mummy_audit or _legacy_ov.is_empty():
+		return
+	var ov: Dictionary = _legacy_ov.get(_mummy_anim, {})
+	if ov.is_empty() or float(ov.get("end", -1.0)) <= 0.0:
+		return
+	if _mummy_ap.current_animation != _mummy_anim:
+		return
+	if _mummy_ap.current_animation_position >= float(ov["end"]):
+		var a := _mummy_ap.get_animation(_mummy_anim)
+		if a != null and a.loop_mode == Animation.LOOP_LINEAR:
+			_mummy_ap.seek(float(ov.get("start", 0.0)), true)
+		elif _mummy_ap.is_playing():
+			_mummy_ap.pause()
+
+
+## Acao do lab -> AnimActions.Action (so as que o modulo tem; special nao tem).
+func _module_action_for(key: String) -> int:
+	match key:
+		"idle": return AnimActions.Action.IDLE
+		"walk": return AnimActions.Action.WALK
+		"run": return AnimActions.Action.RUN
+		"sprint": return AnimActions.Action.SPRINT
+		"throw": return AnimActions.Action.THROW
+		"throw_b": return AnimActions.Action.POWER_THROW
+		"hit": return AnimActions.Action.HIT_LIGHT
+		"parry": return AnimActions.Action.PARRY
+		"block": return AnimActions.Action.CATCH
+		"dead": return AnimActions.Action.KO
+		"victory": return AnimActions.Action.VICTORY
+		"dodge": return AnimActions.Action.DODGE
+		"charge": return AnimActions.Action.CHARGE
+	return -1
+
+
+func _apply_module_overrides(char_def: CharacterDefinition) -> void:
+	var prof := char_def.animation_profile
+	if prof == null:
+		return
+	for key in AnimOverrides.ACTIONS:
+		var id := _module_action_for(key)
+		if id < 0:
+			continue
+		var def := prof.find_direct_action(id)
+		if def != null and not def.has_meta("lab_orig"):
+			def.set_meta("lab_orig", {"clip": def.clip_name, "speed": def.playback_speed,
+				"start": def.slice_start, "end": def.slice_end, "dur": def.target_mechanical_duration})
+		var ov := AnimOverrides.get_override(_character_id, key)
+		if ov.is_empty():
+			if def != null and def.has_meta("lab_orig"):
+				var o: Dictionary = def.get_meta("lab_orig")
+				def.clip_name = String(o["clip"])
+				def.playback_speed = float(o["speed"])
+				def.slice_start = float(o["start"])
+				def.slice_end = float(o["end"])
+				def.target_mechanical_duration = float(o["dur"])
+			continue
+		if def == null:
+			def = ActionClipDef.new()
+			def.action = id
+			def.loop_policy = ActionClipDef.LoopPolicy.FORCE_LINEAR if key in ["idle", "walk", "run", "sprint"] else ActionClipDef.LoopPolicy.FORCE_NONE
+			def.set_meta("lab_orig", {"clip": "", "speed": 1.0, "start": 0.0, "end": -1.0, "dur": 0.0})
+			prof.actions.append(def)
+		def.clip_name = String(ov.get("clip", def.clip_name))
+		def.playback_speed = clampf(float(ov.get("speed", 1.0)), 0.05, 6.0)
+		def.slice_start = float(ov.get("start", 0.0))
+		def.slice_end = float(ov.get("end", -1.0))
+		def.target_mechanical_duration = 0.0
+
+
+## Chave de acao do lab a partir do clipe (personagens sem modulo).
+func _legacy_key_for_clip(clip: String) -> String:
+	for key in AnimOverrides.ACTIONS:
+		if _legacy_clip_ref(key) == clip:
+			return key
+	return ""
+
+
+func _module_key_for_action(id: int) -> String:
+	for key in AnimOverrides.ACTIONS:
+		if _module_action_for(key) == id and id >= 0:
+			return key
+	return ""
+
+
+## Personagens sem modulo tocam o mesmo clipe de corrida em qualquer velocidade:
+## separa caminhada / corrida / sprint pela velocidade real e pelo Shift.
+func _loco_fx_key(base: String) -> String:
+	if base != "run":
+		return base
+	if sprinting:
+		return "sprint"
+	if Vector2(velocity.x, velocity.z).length() < 3.0:
+		return "walk"
+	return "run"
+
+
+## Dispara os efeitos visuais configurados no LAB quando a acao comeca.
+func _fx_on_enter(key: String) -> void:
+	if key == _fx_last_key:
+		return
+	_fx_last_key = key
+	if key == "" or _mummy_audit:
+		return
+	var fx := AnimOverrides.get_fx(_character_id, key)
+	if AnimOverrides.fx_any_on(fx):
+		play_action_fx(fx)
+
+
+## Echo de partida / echo de chegada com os valores de `fx` (ver AnimOverrides.FX_DEFAULT).
+## O smear listrado do corpo fica desligado (nunca aprovado).
+func play_action_fx(fx: Dictionary) -> void:
+	if dodge == null or visual == null:
+		return
+	var meshes: Array = dodge.meshes()
+	if meshes.is_empty():
+		return
+	var y := visual.rotation.y
+	var d := Vector3(sin(y), 0.0, cos(y))
+	match int(fx.get("dir", 0)):
+		1: d = -d
+		2: d = Vector3(d.z, 0.0, -d.x)
+	if bool(fx.get("echo_out_on", false)):
+		SmearFX.play_dodge_echo_departure(meshes, d, game, float(fx["echo_out_dur"]), float(fx["echo_out_str"]))
+	if bool(fx.get("echo_in_on", false)):
+		SmearFX.play_dodge_echo_arrival(meshes, d, float(fx["echo_in_dur"]), float(fx["echo_in_str"]))
+
+func _legacy_clip_ref(key: String) -> String:
+	match key:
+		"idle": return _mummy_idle
+		"run": return _mummy_run
+		"throw": return _mummy_throw_base
+		"throw_b": return _mummy_throw_b
+		"hit": return _mummy_hit
+		"parry": return _mummy_parry_base
+		"block": return _mummy_block
+		"dead": return _mummy_dead
+		"victory": return _mummy_victory
+		"dodge": return _mummy_dodge
+		"charge": return _mummy_charge
+		"special": return _mummy_special
+	return ""
+
+
+func _legacy_set_clip(key: String, clip: String) -> void:
+	match key:
+		"idle": _mummy_idle = clip
+		"run": _mummy_run = clip
+		"throw":
+			_mummy_throw_base = clip
+			_mummy_throw = clip
+		"throw_b": _mummy_throw_b = clip
+		"hit": _mummy_hit = clip
+		"parry":
+			_mummy_parry_base = clip
+			_mummy_parry = clip
+		"block": _mummy_block = clip
+		"dead": _mummy_dead = clip
+		"victory": _mummy_victory = clip
+		"dodge": _mummy_dodge = clip
+		"charge": _mummy_charge = clip
+		"special": _mummy_special = clip
+
+
+func _apply_legacy_overrides(ap: AnimationPlayer) -> void:
+	for key in AnimOverrides.ACTIONS:
+		var ov := AnimOverrides.get_override(_character_id, key)
+		if ov.is_empty():
+			continue
+		var clip := String(ov.get("clip", ""))
+		if clip == "" or not ap.has_animation(clip):
+			clip = _legacy_clip_ref(key)
+		if clip == "":
+			continue
+		_legacy_set_clip(key, clip)
+		_legacy_ov[clip] = {"speed": float(ov.get("speed", 1.0)), "start": float(ov.get("start", 0.0)), "end": float(ov.get("end", -1.0))}
+
+
+## Config atual de uma acao (clipe, velocidade, corte) para o LAB. {} se o personagem nao tem a acao.
+func get_anim_binding(key: String) -> Dictionary:
+	if _mummy_ap == null:
+		return {}
+	if _anim_ctrl != null and _anim_ctrl.character_def != null:
+		var id := _module_action_for(key)
+		if id < 0:
+			return {}
+		var def := _anim_ctrl.character_def.animation_profile.find_direct_action(id)
+		if def == null:
+			return {"clip": "", "speed": 1.0, "start": 0.0, "end": -1.0}
+		return {"clip": def.clip_name, "speed": def.playback_speed, "start": def.slice_start, "end": def.slice_end}
+	var clip := _legacy_clip_ref(key)
+	var ov: Dictionary = _legacy_ov.get(clip, {})
+	var spd := 1.0
+	match key:
+		"run": spd = 1.25
+		"throw": spd = _mummy_throw_speed
+		"hit": spd = _mummy_hit_speed
+		"parry": spd = _mummy_parry_speed
+		"block": spd = _mummy_block_speed
+	if not ov.is_empty():
+		return {"clip": clip, "speed": float(ov["speed"]), "start": float(ov["start"]), "end": float(ov["end"])}
+	return {"clip": clip, "speed": spd, "start": 0.0, "end": -1.0}
+
+
+## Recarrega o visual do personagem (reaplica overrides do LAB sem reiniciar a partida).
+func reload_character_visual() -> void:
+	var id := _character_id
+	_character_id = ""
+	set_character_visual(id)
+
 
 func _mummy_update_anim(speed: float) -> void:
 	if _mummy_ap == null:
 		return
+	_module_step()
+	_legacy_trim_tick()
 	if _mummy_audit:
 		return
 	# morto: o clipe de derrota já foi disparado e segura o último quadro
@@ -982,24 +1777,40 @@ func _mummy_update_anim(speed: float) -> void:
 			_mummy_final_played = true
 			_mummy_play(_mummy_dead, 1.0, false)
 		return
+	if _mummy_special_timer > 0.0 and _mummy_special != "":
+		_mummy_play(_mummy_special, 1.0, false)
+		return
 	if _mummy_hit_timer > 0.0:
-		_mummy_play(_mummy_hit, 2.0, false)
+		_mummy_play(_mummy_hit, _mummy_hit_speed, false)
 		return
 	if parry_timer > 0.0 and _mummy_parry != "":
-		_mummy_play(_mummy_parry, 5.0, false)
+		_mummy_play(_mummy_parry, _mummy_parry_speed, false)
 		return
 	if catch_timer > 0.0 and _mummy_block != "":
-		_mummy_play(_mummy_block, 4.0, false)
+		_mummy_play(_mummy_block, _mummy_block_speed, false)
 		return
 	if dodge != null and dodge.mummy_active:
-		_mummy_play(_mummy_idle, 1.0, true)
+		_mummy_play(_mummy_dodge if _mummy_dodge != "" else _mummy_idle, 1.0, true)
 		return
 	# Esquiva não tem clipe próprio: fica no idle; o deslocamento/efeito visual faz a esquiva.
 	if dodge != null and dodge.ai_timer > 0.0:
-		_mummy_play(_mummy_idle, 1.0, true)
+		_mummy_play(_mummy_dodge if _mummy_dodge != "" else _mummy_idle, 1.0, true)
+		return
+	# Carregando a forca: clipe 02 (so personagens que tem); segura o ultimo quadro.
+	if _throw_phase == 1 and _mummy_charge != "":
+		if _anim_ctrl != null or _mummy_anim != _mummy_charge or _mummy_ap.is_playing():
+			_mummy_play(_mummy_charge, 1.0, false)
 		return
 	if _throw_phase != 0:
-		_mummy_play(_mummy_throw, 5.0, false)
+		_mummy_play(_mummy_throw, _mummy_throw_speed, false)
+		return
+	if _anim_ctrl != null:
+		# Neutro: solta poses seguradas (carga/esquiva) e deixa o modulo cuidar da locomocao.
+		if _module_hold_action >= 0 and _anim_ctrl.get_current_action() == _module_hold_action:
+			_anim_ctrl.cancel_action("state_ended")
+		_module_hold_action = -1
+		_mummy_anim = ""
+		_anim_ctrl.update_locomotion(velocity, is_on_floor(), sprinting, has_ball, visual.rotation.y)
 		return
 	if speed > 0.25:
 		_mummy_play(_mummy_run, 1.25, true)
@@ -1035,7 +1846,7 @@ func mummy_audit_play(code: String, loop := false, spd := 1.0) -> void:
 	_mummy_ap.speed_scale = spd
 	_mummy_ap.play(n)
 func _try_pickup() -> void:
-	if is_knocked():
+	if capture_idle or is_incapacitated() or _ai_time < _pass_lock_until:
 		return
 	if game == null or not game.is_playing():
 		return
@@ -1044,7 +1855,22 @@ func _try_pickup() -> void:
 	var ball = game.get_nearest_pickable_ball(global_position, self)
 	if ball == null:
 		return
-	if global_position.distance_to(ball.global_position) > 1.35:
+	# alcance = distancia ate a borda do corpo (casco do mesh) + folga (1,10 humano / 0,90 IA)
+	# catch automatico: a bola precisa estar dentro da area ao redor do corpo
+	if role == Role.OUTER:
+		# Jogador de apoio: o alcance e o do territorio (SupportTerritory.can_reach_ball, ja
+		# aplicado em get_nearest_pickable_ball). Exigir tambem o alcance do corpo travava o
+		# apoio parado na borda do territorio a ~0,95 m, perto demais para andar e longe
+		# demais para pegar.
+		pass
+	elif _hull_active:
+		if not _pickup_area.overlaps_body(ball):
+			return
+		if not is_human and body_distance(ball.global_position) > PICKUP_REACH_AI:
+			return
+	elif body_distance(ball.global_position) > (PICKUP_REACH_HUMAN if is_human else PICKUP_REACH_AI):
+		return
+	if not _has_los_to_point(ball.global_position + Vector3(0, 0.1, 0)):
 		return
 	if ball.pick_up(self):
 		has_ball = true
@@ -1052,10 +1878,19 @@ func _try_pickup() -> void:
 		catch_timer = 0.0
 		parry_timer = 0.0
 		_held_mesh.visible = true
+		_sync_held_ball_skin()
 		_held_pop = 1.0
-		game.play_sfx("pickup")
+		game.play_sfx("pickup", -1.0, global_position)
 		if game.has_method("on_player_ball_changed"):
 			game.on_player_ball_changed(self)
+
+## Mantem a bola na mao com a mesma cor da bola real (ex.: a bola teal).
+func _sync_held_ball_skin() -> void:
+	if _held_ball_mat == null or held_ball == null or not is_instance_valid(held_ball):
+		return
+	var src: ShaderMaterial = held_ball.get("_ball_mat")
+	if src != null:
+		_held_ball_mat.set_shader_parameter("base_color", src.get_shader_parameter("base_color"))
 
 func _begin_dodge_visual(p_dir: Vector3, _p_duration: float) -> void:
 	if dodge != null:
@@ -1063,7 +1898,7 @@ func _begin_dodge_visual(p_dir: Vector3, _p_duration: float) -> void:
 
 
 func request_dodge(p_dir: Vector3 = Vector3.ZERO) -> bool:
-	if is_knocked():
+	if is_incapacitated():
 		return false
 	if dodge == null or not is_human or not alive or game == null or not game.is_playing():
 		return false
@@ -1077,7 +1912,49 @@ func request_dodge(p_dir: Vector3 = Vector3.ZERO) -> bool:
 		flat = Vector3(sin(visual.rotation.y), 0.0, cos(visual.rotation.y))
 	if flat.length_squared() < 0.01:
 		return false
-	return dodge.request_human(flat.normalized())
+	var dodge_ok: bool = dodge.request_human(flat.normalized())
+	if dodge_ok:
+		_arm_perfect_dodge()
+	return dodge_ok
+
+
+## Procura a bola inimiga que acertaria este jogador em ate PERFECT_DODGE_WINDOW e a marca.
+func _arm_perfect_dodge() -> void:
+	_pd_ball = null
+	if game == null:
+		return
+	var chest := global_position + Vector3(0.0, 1.0, 0.0)
+	var best_t := PERFECT_DODGE_WINDOW + 0.001
+	for b in game.balls:
+		if not is_instance_valid(b) or int(b.state) != 1 or int(b.team) == team or b.thrown_by == self:
+			continue
+		var v: Vector3 = b.linear_velocity
+		var s2 := v.length_squared()
+		if s2 < 1.0:
+			continue
+		var tt: float = (chest - b.global_position).dot(v) / s2
+		if tt < 0.0 or tt > PERFECT_DODGE_WINDOW:
+			continue
+		var closest: float = (b.global_position + v * tt).distance_to(chest)
+		if closest <= PERFECT_DODGE_HIT_RADIUS and tt < best_t:
+			best_t = tt
+			_pd_ball = b
+	if _pd_ball != null:
+		_pd_hp = hp
+		_pd_deadline = _now_s() + best_t + 0.15
+
+
+func _tick_perfect_dodge() -> void:
+	if _pd_ball == null:
+		return
+	if not is_instance_valid(_pd_ball) or hp < _pd_hp or is_hitstunned() or not alive:
+		_pd_ball = null
+		return
+	if _now_s() >= _pd_deadline:
+		_pd_ball = null
+		special_points = mini(special_points + 1, SPECIAL_MAX)
+		if game != null:
+			game.play_sfx("catch", -1.0, global_position)
 
 
 func is_invulnerable() -> bool:
@@ -1088,7 +1965,7 @@ func is_invulnerable() -> bool:
 
 ## Reação da IA quando um inimigo executa uma Finta perto dela (pode morder a isca).
 func on_enemy_feint(feinter: Node) -> void:
-	if is_human or not alive or role != Role.INNER or is_knocked() or has_ball or feinter == null or feinter.team == team:
+	if is_human or not alive or role != Role.INNER or is_incapacitated() or has_ball or feinter == null or feinter.team == team:
 		return
 	if catch_cd > 0.0 or dodge == null or dodge.reaction_blocked():
 		return
@@ -1122,22 +1999,69 @@ func get_dodge_vfx_style() -> int:
 	return dodge.get_style() if dodge != null else 0
 
 
+func _now_s() -> float:
+	return float(Time.get_ticks_msec()) * 0.001
+
+
+## Dispara comandos bufferizados (arremesso/catch) assim que o cooldown acaba.
+func _consume_input_buffers() -> void:
+	if not is_human:
+		return
+	if _buf_throw_until > 0.0:
+		if _now_s() > _buf_throw_until:
+			_buf_throw_until = 0.0
+		elif throw_cd <= 0.0 and _throw_phase == 0 and has_ball:
+			_buf_throw_until = 0.0
+			request_throw()
+			if not Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT):
+				_throw_hold_active = false
+	if _buf_catch_until > 0.0:
+		if _now_s() > _buf_catch_until:
+			_buf_catch_until = 0.0
+		elif catch_cd <= 0.0 and not has_ball:
+			_buf_catch_until = 0.0
+			request_catch()
+
+
+## Assistencia de mira: puxa suavemente o alvo para o rival interno mais proximo do ponto mirado.
+func _assist_aim(aim: Vector3) -> Vector3:
+	if not is_human or game == null or not bool(game.get("aim_assist")):
+		return aim
+	var best: Node = null
+	var best_d := 2.2
+	for e in game.inner_team[1 - team]:
+		if not is_instance_valid(e) or not e.alive:
+			continue
+		var d := Vector2(e.global_position.x - aim.x, e.global_position.z - aim.z).length()
+		if d < best_d:
+			best_d = d
+			best = e
+	if best == null:
+		return aim
+	var pull := 1.0 - best_d / 2.2
+	var tgt: Vector3 = best.global_position
+	return Vector3(lerpf(aim.x, tgt.x, 0.62 * pull + 0.1), aim.y, lerpf(aim.z, tgt.z, 0.62 * pull + 0.1))
+
+
 func request_throw() -> void:
-	if is_knocked() or stat_dodge_active():
+	if is_incapacitated() or stat_dodge_active():
 		return
 	if not is_human or not alive or not game or not game.is_playing():
 		return
 	if throw_cd > 0.0 or _throw_phase != 0:
+		if _throw_phase == 0 and has_ball:
+			_buf_throw_until = _now_s() + 0.18
 		return
 	if not has_ball:
 		_try_volley()
 		return
+	_pick_throw_variant()
 	_throw_phase = 1
 	_throw_timer = 0.2
 	_throw_hold_active = true
 	_throw_charge = 0.0
 	_throw_hold_time = 0.0
-	_throw_target = Vector3(aim_target.x, 1.0, aim_target.z)
+	_throw_target = _assist_aim(Vector3(aim_target.x, 1.0, aim_target.z))
 	_throw_lead_velocity = Vector3.ZERO
 	var bus := _hud_bus()
 	if bus: bus.throw_prepared(self, held_ball)
@@ -1146,12 +2070,12 @@ func release_throw_input() -> void:
 	_throw_hold_active = false
 	if is_human and alive and game != null and game.is_playing() and _throw_phase == 1 and _throw_timer <= 0.0:
 		var aim: Vector3 = game.aim_point
-		_throw_target = Vector3(aim.x, 1.0, aim.z)
+		_throw_target = _assist_aim(Vector3(aim.x, 1.0, aim.z))
 		_release_throw()
 
 ## Finta / Pump Fake: cancela a preparação/carga do arremesso com RMB para enganar a IA inimiga.
 func request_feint() -> bool:
-	if is_knocked():
+	if is_incapacitated():
 		return false
 	if not is_human or not alive or not has_ball or _throw_phase != 1 or game == null or not game.is_playing():
 		return false
@@ -1163,7 +2087,7 @@ func request_feint() -> bool:
 	throw_cd = 0.14
 	_held_pop = 1.0
 	_catch_pulse = 0.85
-	game.play_sfx("feint")
+	game.play_sfx("feint", -1.0, global_position)
 	if game.has_method("on_player_feint"):
 		game.on_player_feint(self)
 	return true
@@ -1229,7 +2153,7 @@ func get_throw_solution(target: Vector3, charge: float) -> Dictionary:
 		"damage": float(payload.get("damage", base_damage)), "attack": attack}
 
 func _try_volley() -> bool:
-	if is_knocked() or stat_dodge_active():
+	if is_incapacitated() or stat_dodge_active():
 		return false
 	if role != Role.INNER or not alive or has_ball or game == null:
 		return false
@@ -1271,26 +2195,26 @@ func _try_volley() -> bool:
 	_throw_timer = 0.16
 	throw_cd = 0.30
 	_catch_pulse = 1.0
-	game.play_sfx("volley")
+	game.play_sfx("volley", -1.0, global_position)
 	if game.has_method("on_volley_executed"):
 		game.on_volley_executed(self, best_ball)
 	return true
 
 func request_sky_jump() -> bool:
-	if sky_counter == null or is_knocked() or stat_dodge_active():
+	if sky_counter == null or is_incapacitated() or stat_dodge_active():
 		return false
 	return bool(sky_counter.request_jump())
 
 
 func request_sky_strike() -> bool:
-	if sky_counter == null or is_knocked() or stat_dodge_active():
+	if sky_counter == null or is_incapacitated() or stat_dodge_active():
 		return false
 	return bool(sky_counter.request_strike())
 
 
 ## Tapa / Parry (custa 1 carga de especial): inicia o Sky Counter e eleva a bola.
 func request_parry() -> bool:
-	if is_knocked() or stat_dodge_active():
+	if is_incapacitated() or stat_dodge_active():
 		return false
 	if not alive or role != Role.INNER or not game or not game.is_playing():
 		return false
@@ -1311,6 +2235,7 @@ func request_parry() -> bool:
 	special_points -= PARRY_COST
 	if not is_human:
 		ai_parry_count += 1
+	_pick_parry_variant()
 	parry_timer = PARRY_WINDOW
 	parry_cd = PARRY_COOLDOWN
 	_catch_pulse = 1.0
@@ -1323,7 +2248,7 @@ func request_parry() -> bool:
 	return true
 
 func execute_parry(ball: Node) -> void:
-	if is_knocked() or stat_dodge_active():
+	if is_incapacitated() or stat_dodge_active():
 		return
 	if not alive or role != Role.INNER or ball == null or not is_instance_valid(ball):
 		return
@@ -1335,11 +2260,17 @@ func execute_parry(ball: Node) -> void:
 	var in_speed: float = ball.linear_velocity.length()
 	if sky_counter == null or not sky_counter.begin_lift(ball, in_speed):
 		return
-	game.play_sfx("parry")
-	var bus := _hud_bus()
-	if bus: bus.parry_contact(self, ball, ball.damage)
-	if is_human and game.has_method("on_camera_event"):
-		game.on_camera_event("parry", 1.0, {"position": ball.global_position})
+	# Feedback único do aparo (SFX, HUD, câmera e hitstop) para os caminhos
+	# por alcance e por colisão. Não duplicar no chamador.
+	if game.has_method("on_sky_parry_success"):
+		game.call("on_sky_parry_success", self, ball)
+	else:
+		game.play_sfx("parry", -1.0, global_position)
+		var bus_fb := _hud_bus()
+		if bus_fb: bus_fb.parry_contact(self, ball, ball.damage)
+		if is_human and game.has_method("on_camera_event"):
+			game.on_camera_event("parry", 1.0, {"position": ball.global_position})
+		game.call("_announce", "PARRY!", 0.65)
 
 ## Tapa por alcance: procura bola inimiga dentro de PARRY_RANGE, no arco frontal,
 ## com linha de visão livre, e rebate antes do contato com o corpo.
@@ -1392,11 +2323,14 @@ func _try_parry_scan() -> void:
 		execute_parry(best)
 
 func request_catch() -> void:
-	if is_knocked() or stat_dodge_active():
+	if is_incapacitated() or stat_dodge_active():
 		return
 	if not is_human or not alive or role != Role.INNER or not game or not game.is_playing():
 		return
-	if has_ball or catch_cd > 0.0:
+	if has_ball:
+		return
+	if catch_cd > 0.0:
+		_buf_catch_until = _now_s() + 0.14
 		return
 	catch_timer = CATCH_WINDOW
 	catch_cd = CATCH_COOLDOWN
@@ -1408,24 +2342,63 @@ func request_catch() -> void:
 func catch_attempt_feedback() -> void:
 	_catch_pulse = 1.0
 
+## Passe do humano: prefere o companheiro livre mais alinhado com a mira (ate ~55 graus);
+## sem alinhamento, cai no mais proximo.
+func _pick_pass_target() -> Node:
+	var nearest = game.get_nearest_teammate(self)
+	if not is_human or game == null:
+		return nearest
+	var aim: Vector3 = game.aim_point
+	var to_aim := Vector3(aim.x - global_position.x, 0.0, aim.z - global_position.z)
+	if to_aim.length_squared() < 1.0:
+		return nearest
+	to_aim = to_aim.normalized()
+	var best: Node = null
+	var best_score := -INF
+	for group in [game.inner_team[team], game.outer_team[team]]:
+		for p in group:
+			if p == self or not is_instance_valid(p) or not p.alive:
+				continue
+			if p.has_ball or (p.held_ball != null and is_instance_valid(p.held_ball)):
+				continue
+			var to_p: Vector3 = p.global_position - global_position
+			to_p.y = 0.0
+			var dist := to_p.length()
+			if dist < 0.5 or dist > 26.0:
+				continue
+			var align := to_p.normalized().dot(to_aim)
+			if align < 0.57:
+				continue
+			var score := align * 2.0 - dist * 0.03
+			if score > best_score:
+				best_score = score
+				best = p
+	return best if best != null else nearest
+
+
 func request_pass() -> void:
-	if is_knocked() or stat_dodge_active():
+	if is_incapacitated() or stat_dodge_active():
 		return
 	if not is_human or not alive or not has_ball or not game or not game.is_playing():
 		return
 	if _throw_phase != 0:
 		return
-	var target = game.get_nearest_teammate(self)
+	var target = _pick_pass_target()
 	if target == null:
 		return
 	_launch_pass(target)
 
 func request_special() -> void:
-	if is_knocked() or stat_dodge_active():
+	if is_incapacitated() or stat_dodge_active():
 		return
 	if not is_human or not alive or role != Role.INNER or not game or not game.is_playing():
 		return
 	if special_points >= SPECIAL_MAX and has_ball:
+		if _mummy_ap != null and _mummy_special != "":
+			var special_anim := _mummy_ap.get_animation(_mummy_special)
+			if special_anim != null:
+				_mummy_special_timer = maxf(0.4, special_anim.length)
+				_mummy_play(_mummy_special, 1.0, false)
 		game.try_special(self)
 
 func _find_volley_ball() -> Node:
@@ -1446,19 +2419,61 @@ func _find_volley_ball() -> Node:
 	return best
 
 func _ai_update(delta: float) -> void:
+	_ai_time += delta
+	if capture_idle:
+		_ai_dir = Vector3.ZERO
+		_ai_timer = 0.0
+		return
+	_track_ai_stuck(delta)
 	_ai_timer -= delta
 	if _ai_timer > 0.0:
+		if _ai_time < _unstick_until:
+			_ai_dir = _unstick_dir
 		return
-	_ai_timer = randf_range(0.09, 0.16)
+	var base_delay := float(ai_difficulty.get("reaction_delay")) if ai_difficulty != null else 0.12
+	_ai_timer = randf_range(base_delay * 0.75, base_delay * 1.35) / maxf(ai_skill, 0.5)
 	if role == Role.INNER:
 		_ai_inner_think()
 	else:
 		_ai_outer_think()
+	if _ai_time < _unstick_until:
+		_ai_dir = _unstick_dir
+
+
+## Anti-impasse: dois jogadores travados cara a cara (repulsao igual e oposta) saem
+## do lugar com um passo lateral aleatorio em vez de ficarem parados.
+func _track_ai_stuck(delta: float) -> void:
+	if not alive or is_incapacitated() or _throw_phase != 0 or game == null or not game.is_playing():
+		_stuck_timer = 0.0
+		return
+	if global_position.distance_to(_stuck_check_pos) > 0.35:
+		_stuck_check_pos = global_position
+		_stuck_timer = 0.0
+		return
+	_stuck_timer += delta
+	if _stuck_timer < 1.2:
+		return
+	_stuck_timer = 0.0
+	var other = game.get_nearest_enemy(self)
+	var fwd := Vector3.RIGHT if team == 0 else Vector3.LEFT
+	if other != null and is_instance_valid(other):
+		fwd = other.global_position - global_position
+		fwd.y = 0.0
+		fwd = fwd.normalized() if fwd.length_squared() > 0.01 else Vector3.RIGHT
+	var side := Vector3(-fwd.z, 0.0, fwd.x)
+	_unstick_dir = (side * (1.0 if randf() < 0.5 else -1.0) - fwd * 0.35).normalized()
+	_unstick_until = _ai_time + 0.8
 
 func _ai_inner_think() -> void:
 	if not alive or not game:
 		_ai_dir = Vector3.ZERO
 		return
+	if not has_ball and _pass_incoming_until > _ai_time:
+		var incoming := _incoming_pass_dir()
+		if incoming.length_squared() > 0.001:
+			_ai_dir = incoming
+			_ai_target = game.get_nearest_enemy(self)
+			return
 	if has_ball:
 		var enemy = _pick_throw_target()
 		_ai_target = enemy
@@ -1468,13 +2483,29 @@ func _ai_inner_think() -> void:
 			var d := to_enemy.length()
 			var dir := to_enemy.normalized() if d > 0.01 else Vector3.ZERO
 			var side := Vector3(-dir.z, 0, dir.x)
-			if d > 10.0:
+			var state := _ai_range_state
+			if state == "far":
+				if d <= 8.0:
+					state = "mid"
+			elif state == "close":
+				if d >= 6.0:
+					state = "mid"
+			else:
+				if d > 10.0:
+					state = "far"
+				elif d < 3.5:
+					state = "close"
+			_ai_range_state = state
+			if state == "far":
 				_ai_dir = dir
-			elif d < 5.0:
+			elif state == "close":
 				_ai_dir = -dir * 0.8 + side * _ai_strafe * 0.5
 			else:
 				_ai_dir = side * _ai_strafe * 0.8
 			if randf() < 0.04:
+				_ai_strafe *= -1.0
+			# Nao circula contra a muralha: se o strafe empurra para fora da faixa, inverte.
+			if absf(global_position.z) > game.COURT_HZ - 1.6 and signf(side.z * _ai_strafe) == signf(global_position.z):
 				_ai_strafe *= -1.0
 			# Passe intencional sob pressao: procura um interno livre em vez
 			# de arriscar o arremesso com o inimigo colado.
@@ -1519,9 +2550,28 @@ func _ai_inner_think() -> void:
 		diff.y = 0.0
 		var dist := diff.length()
 		if dist > 0.01 and dist < 1.6:
-			_ai_dir += diff.normalized() * (1.6 - dist)
+			_ai_dir += diff.normalized() * (1.6 - dist) * 1.35
+			if dist < 0.95 and int(p.index) < int(index):
+				_ai_dir += diff.normalized() * 0.8
+	for p in game.outer_team[team]:
+		if not is_instance_valid(p) or not p.alive:
+			continue
+		var diff_o: Vector3 = global_position - p.global_position
+		diff_o.y = 0.0
+		var dist_o := diff_o.length()
+		if dist_o > 0.01 and dist_o < 1.1:
+			_ai_dir += diff_o.normalized() * (1.1 - dist_o) * 1.2
+	for p in game.inner_team[1 - team]:
+		if not is_instance_valid(p) or not p.alive:
+			continue
+		var diff_e: Vector3 = global_position - p.global_position
+		diff_e.y = 0.0
+		var dist_e := diff_e.length()
+		if dist_e > 0.01 and dist_e < 1.35:
+			_ai_dir += diff_e.normalized() * (1.35 - dist_e) * (1.3 if _is_crossed_center() else 1.1)
 	if _ai_dir.length_squared() > 1.0:
 		_ai_dir = _ai_dir.normalized()
+
 
 	# Voleio: intercepta passe aliado ou ricochete do próprio time no ar.
 	if not has_ball and _ai_volley_cd <= 0.0 and throw_cd <= 0.0 and _throw_phase == 0:
@@ -1533,11 +2583,12 @@ func _ai_inner_think() -> void:
 				return
 
 	# Invasão aérea: cruza a linha central no pulo para atacar por cima.
-	if is_on_floor() and _ai_jump_cd <= 0.0 and not is_knocked() and game != null:
+	if is_on_floor() and _ai_jump_cd <= 0.0 and not is_incapacitated() and game != null:
 		var near_center := (team == 0 and global_position.x < (3.0 if has_ball else 2.4)) or (team == 1 and global_position.x > (-3.0 if has_ball else -2.4))
 		var enemy_near = game.get_nearest_enemy(self)
 		if near_center and enemy_near != null and is_instance_valid(enemy_near):
 			var chance := 0.35 if has_ball else 0.12
+
 			if enemy_near.global_position.distance_to(global_position) < 10.0 and randf() < chance:
 				_ai_jump_want = true
 				var toward: Vector3 = enemy_near.global_position - global_position
@@ -1551,6 +2602,12 @@ func _ai_outer_think() -> void:
 	if not alive or not game:
 		_ai_dir = Vector3.ZERO
 		return
+	if not has_ball and _pass_incoming_until > _ai_time:
+		var incoming := _incoming_pass_dir()
+		if incoming.length_squared() > 0.001:
+			_ai_dir = incoming
+			_ai_target = game.get_nearest_enemy(self)
+			return
 	if has_ball:
 		var target = game.get_nearest_enemy(self)
 		_ai_target = target
@@ -1580,11 +2637,25 @@ func _ai_outer_think() -> void:
 			_ai_dir += separation.normalized() * (1.1 - dist)
 	_ai_dir = _ai_dir.limit_length(1.0)
 
+## O destino de uma esquiva (~2,6 m) ainda fica dentro da quadra/territorio do time?
+func _dodge_dest_inside(dir: Vector3) -> bool:
+	if game == null:
+		return true
+	var dest := global_position + dir * 2.6
+	var hz: float = game.COURT_HZ - 0.5 if role == Role.INNER else game.OUTER_Z
+	return absf(dest.z) <= hz and absf(dest.x) <= game.COURT_HX - 0.5
+
+
 func _patrol_dir() -> Vector3:
 	if role == Role.OUTER:
 		return SupportTerritory.direction(global_position, _spawn_pos, team) if global_position.distance_to(_spawn_pos) > 0.5 else Vector3.ZERO
 	var half_x: float = game.COURT_HX * 0.5
-	var center := Vector3(half_x if team == 0 else -half_x, 0.0, _spawn_z)
+	# Cobertura de faixa: na quadra larga, acompanha (parcialmente) a altura de quem tem a bola no rival.
+	var lane_z := _spawn_z
+	var holder = game.get_ball_holder(1 - team) if game.has_method("get_ball_holder") else null
+	if holder != null and is_instance_valid(holder):
+		lane_z = lerpf(_spawn_z, clampf(holder.global_position.z, -game.COURT_HZ + 1.5, game.COURT_HZ - 1.5), 0.4)
+	var center := Vector3(half_x if team == 0 else -half_x, 0.0, lane_z)
 	var to_center: Vector3 = center - global_position
 	to_center.y = 0.0
 	return to_center.normalized() if to_center.length() >= 1.0 else Vector3.ZERO
@@ -1640,7 +2711,7 @@ func _pick_throw_target() -> Node:
 	return best if best != null else game.get_nearest_enemy(self)
 
 func _begin_ai_throw(enemy: Node, _dmg: float) -> void:
-	if is_knocked() or stat_dodge_active():
+	if is_incapacitated() or stat_dodge_active():
 		return
 	if not has_ball or enemy == null or not is_instance_valid(enemy):
 		return
@@ -1650,20 +2721,23 @@ func _begin_ai_throw(enemy: Node, _dmg: float) -> void:
 	var d := global_position.distance_to(enemy.global_position)
 	var aim: Vector3 = enemy.global_position + Vector3(0, 1.0, 0)
 	_throw_lead_velocity = enemy.velocity
-	var err := randf_range(0.3, 1.2)
+	var base_err := float(ai_difficulty.get("aim_error")) if ai_difficulty != null else 0.75
+	var err := randf_range(base_err * 0.4, base_err * 1.6) / maxf(ai_skill, 0.4)
 	aim += Vector3(randf_range(-err, err), 0, randf_range(-err, err))
 	_throw_target = aim
 	# Approaching the target while winding up lets the AI inherit momentum,
 	# exactly like a human sprint-throw.
 	_ai_sprint_throw = d > 5.0
+	_pick_throw_variant()
 	_throw_phase = 1
 	_throw_timer = 0.35 if _ai_sprint_throw else 0.30
-	_ai_throw_cd = randf_range(1.3, 2.5)
+	_ai_throw_cd = randf_range(0.8, 1.7) / maxf(ai_skill, 0.5)
+	_ai_dmg_override = _dmg
 	var bus := _hud_bus()
 	if bus: bus.throw_prepared(self, held_ball)
 
 func _release_throw() -> void:
-	if is_knocked():
+	if is_incapacitated():
 		_throw_phase = 0
 		_cancel_throw_charge()
 		return
@@ -1698,7 +2772,7 @@ func _release_throw() -> void:
 	_throw_phase = 2
 	_throw_timer = 0.2
 	throw_cd = 0.35
-	game.play_sfx("power_throw" if is_power else "throw")
+	game.play_sfx("power_throw" if is_power else "throw", -1.0, global_position)
 	if is_human and game.has_method("spawn_combat_popup"):
 		if is_power:
 			game.spawn_combat_popup(origin, "POWER!", Color("#ff8a3d"), 1.05)
@@ -1716,18 +2790,43 @@ func _release_throw() -> void:
 	if game.has_method("on_player_ball_changed"):
 		game.on_player_ball_changed(self)
 	if not is_human:
-		_ai_throw_cd = randf_range(1.4, 2.6)
+		_ai_throw_cd = randf_range(0.8, 1.7) / maxf(ai_skill, 0.5)
+
+func _incoming_pass_dir() -> Vector3:
+	var ball := _pass_incoming_ball
+	if ball == null or not is_instance_valid(ball) or not bool(ball.is_pass):
+		_pass_incoming_until = 0.0
+		return Vector3.ZERO
+	var bpos: Vector3 = ball.global_position
+	var bvel: Vector3 = ball.linear_velocity
+	var t := 0.0
+	if bvel.length_squared() > 0.01:
+		t = clampf((global_position - bpos).dot(bvel) / bvel.length_squared(), 0.0, 0.45)
+	var land: Vector3 = bpos + bvel * t
+	land.y = global_position.y
+	if role == Role.OUTER:
+		return SupportTerritory.direction(global_position, land, team)
+	var to_land: Vector3 = land - global_position
+	to_land.y = 0.0
+	if to_land.length_squared() < 0.04:
+		return Vector3.ZERO
+	return to_land.normalized()
 
 func _launch_pass(target: Node) -> void:
-	if stat_dodge_active() or is_knocked():
+	if stat_dodge_active() or is_incapacitated():
 		return
 	if not has_ball or held_ball == null or not is_instance_valid(held_ball):
 		return
+	if target.get("_pass_lock_until") != null:
+		target.set("_pass_lock_until", float(target._ai_time) + 1.2)
 	var origin: Vector3 = _held_mesh.global_position if _held_mesh else global_position + Vector3(0, 1.32, 0.7)
 	var aim: Vector3 = target.global_position + Vector3(0, 1.0, 0)
 	var launch_vel: Vector3 = game.compute_launch_velocity_lead(origin, aim, PASS_SPEED, Vector3.ZERO, target.velocity)
 	var passed_ball := held_ball
 	passed_ball.launch(origin, launch_vel, self, team, 0.0, true, target)
+	if target.get("_pass_incoming_until") != null:
+		target.set("_pass_incoming_until", float(target._ai_time) + 1.6)
+		target.set("_pass_incoming_ball", passed_ball)
 	held_ball = null
 	has_ball = false
 	# Um passe cancela o windup: sem isso, o timer antigo arremessava
@@ -1739,14 +2838,14 @@ func _launch_pass(target: Node) -> void:
 	if _held_mesh:
 		_held_mesh.visible = false
 	throw_cd = 0.3
-	game.play_sfx("pass")
+	game.play_sfx("pass", -1.0, global_position)
 	var bus := _hud_bus()
 	if bus: bus.pass_launched(self, target, passed_ball)
 	if game.has_method("on_player_ball_changed"):
 		game.on_player_ball_changed(self)
 
 func catch_ball(ball: Node) -> bool:
-	if is_knocked():
+	if is_incapacitated():
 		return false
 	if not alive or role != Role.INNER or has_ball:
 		return false
@@ -1769,10 +2868,11 @@ func catch_ball(ball: Node) -> bool:
 	_catch_pulse = 1.0
 	if _held_mesh:
 		_held_mesh.visible = true
+		_sync_held_ball_skin()
 	_held_pop = 1.0
 	var bus := _hud_bus()
 	if bus: bus.capture_confirmed(self, ball, hp_before, hp, charges_before, special_points)
-	game.play_sfx("catch")
+	game.play_sfx("catch", -1.0, global_position)
 	if game.has_method("on_camera_event"):
 		game.on_camera_event("catch", 0.8, {"position": global_position})
 	if game.has_method("on_player_ball_changed"):
@@ -1780,7 +2880,7 @@ func catch_ball(ball: Node) -> bool:
 	return true
 
 func receive_pass(ball: Node) -> bool:
-	if is_knocked():
+	if is_incapacitated():
 		return false
 	if not alive or has_ball or (held_ball != null and is_instance_valid(held_ball)):
 		var bus_fail := _hud_bus()
@@ -1800,6 +2900,7 @@ func receive_pass(ball: Node) -> bool:
 	parry_timer = 0.0
 	if _held_mesh:
 		_held_mesh.visible = true
+		_sync_held_ball_skin()
 	_held_pop = 1.0
 	var bus := _hud_bus()
 	if bus: bus.pass_received(self, ball)
@@ -1818,10 +2919,42 @@ func take_damage(amount: float, source: Node = null, ball: Node = null, impact_i
 	if _mummy_ap != null:
 		_mummy_hit_timer = 0.8
 	if amount > 0.0:
+		_start_hitstun()
+	if amount > 0.0:
 		var bus := _hud_bus()
 		if bus: bus.damage_applied(self, hp_before, hp, hp_before - hp, source, ball)
+		if ball != null and game != null and game.has_method("spawn_damage_number"):
+			game.call("spawn_damage_number", self, hp_before - hp, ball)
 	if hp <= 0.0:
 		knock_out(impact_impulse)
+
+## Hitstun (decisao do criador, 2026-12-10): todo dano sofrido tira o controle por HITSTUN_TIME,
+## contado so depois que o knockback/queda terminam.
+func _start_hitstun() -> void:
+	_hitstun_timer = hitstun_time
+	_run_momentum = 0.0
+	sprinting = false
+	_throw_phase = 0
+	_throw_timer = 0.0
+	_cancel_throw_charge()
+	if sky_counter != null:
+		sky_counter.cancel("hitstun")
+	if dodge != null:
+		dodge.cancel_all(true)
+	_ai_jump_want = false
+	_catch_pending = false
+	catch_timer = 0.0
+	parry_timer = 0.0
+
+
+func is_hitstunned() -> bool:
+	return _hitstun_timer > 0.0
+
+
+## Sem controle: deslizando/caido (knockback) ou em hitstun.
+func is_incapacitated() -> bool:
+	return is_knocked() or _hitstun_timer > 0.0
+
 
 func is_knocked() -> bool:
 	return _knockback_vel.length_squared() > 0.01 or _airborne_knockback or _knockdown_timer > 0.0
@@ -1948,14 +3081,19 @@ func knock_out(impact_impulse: Vector3 = Vector3.ZERO) -> void:
 	air_invading = false
 	if dodge != null:
 		dodge.cancel_all(true)
+	if _anim_ctrl != null and _mummy_model != null:
+		_mummy_model.scale = _module_base_scale()
 	if _mummy_ap != null and _mummy_dead != "":
 		_mummy_result = ""
 		_mummy_anim = ""
-		var dead_anim := _mummy_ap.get_animation(_mummy_dead)
-		if dead_anim:
-			dead_anim.loop_mode = Animation.LOOP_NONE
-		_mummy_ap.speed_scale = 1.0
-		_mummy_ap.play(_mummy_dead)
+		if _anim_ctrl != null:
+			_mummy_play(_mummy_dead, 1.0, false)
+		else:
+			var dead_anim := _mummy_ap.get_animation(_mummy_dead)
+			if dead_anim:
+				dead_anim.loop_mode = Animation.LOOP_NONE
+			_mummy_ap.speed_scale = 1.0
+			_mummy_ap.play(_mummy_dead)
 	if _marker_top:
 		_set_marker_visible(false)
 	if _held_mesh:
@@ -1970,7 +3108,7 @@ func knock_out(impact_impulse: Vector3 = Vector3.ZERO) -> void:
 	_catch_pending = false
 	var bus := _hud_bus()
 	if bus: bus.knockout(self)
-	game.play_sfx("hit")
+	game.play_sfx("hit", -1.0, global_position)
 	game.on_inner_knocked_out(self)
 
 func _step_ko_flight(delta: float) -> void:
@@ -2026,7 +3164,7 @@ func _has_los_to_point(p: Vector3) -> bool:
 	return space.intersect_ray(q).is_empty()
 
 func _try_catch_scan_ai() -> void:
-	if is_human or not alive or not game or not game.is_playing() or stat_dodge_active() or is_knocked():
+	if is_human or not alive or not game or not game.is_playing() or stat_dodge_active() or is_incapacitated():
 		return
 	if has_ball or dodge == null or dodge.reaction_blocked():
 		return
@@ -2039,6 +3177,8 @@ func _try_catch_scan_ai() -> void:
 		if not is_instance_valid(b) or not b.is_flying() or b.team == team:
 			continue
 		if b.get("is_pass"):
+			continue
+		if b.has_method("is_clashing") and b.is_clashing():
 			continue
 		if dodge.is_reacted_ball(b):
 			continue
@@ -2070,10 +3210,13 @@ func _try_catch_scan_ai() -> void:
 	var frontal: bool = facing.length_squared() < 0.01 or (flat_to.length_squared() > 0.0001 and flat_to.normalized().dot(facing) > -0.1)
 	var has_los: bool = _has_los_to_point(predicted)
 	dodge.mark_reacted(threat_ball)
-	if frontal and has_los and threat_t <= PARRY_WINDOW and special_points >= PARRY_COST and parry_cd <= 0.0 and randf() < 0.55:
+	var p_chance := float(ai_difficulty.get("parry_chance")) if ai_difficulty != null else 0.75
+	var c_chance := float(ai_difficulty.get("catch_chance")) if ai_difficulty != null else _catch_skill
+	var d_chance := float(ai_difficulty.get("dodge_chance")) if ai_difficulty != null else 0.50
+	if frontal and has_los and threat_t <= PARRY_WINDOW and special_points >= PARRY_COST and parry_cd <= 0.0 and randf() < clampf(p_chance * ai_skill, 0.2, 0.97):
 		if request_parry():
 			return
-	if threat_t <= CATCH_WINDOW and catch_cd <= 0.0 and randf() < _catch_skill:
+	if threat_t <= CATCH_WINDOW and catch_cd <= 0.0 and randf() < clampf(c_chance * ai_skill, 0.1, 0.95):
 		catch_timer = CATCH_WINDOW
 		catch_cd = CATCH_COOLDOWN
 		_catch_pending = true
@@ -2081,7 +3224,7 @@ func _try_catch_scan_ai() -> void:
 		var bus := _hud_bus()
 		if bus: bus.capture_attempted(self, CATCH_WINDOW)
 		return
-	if threat_t <= 0.40 and randf() < 0.35:
+	if threat_t <= 0.40 and randf() < clampf(d_chance * ai_skill, 0.15, 0.85):
 		var vel: Vector3 = threat_ball.linear_velocity
 		var side := Vector3(-vel.z, 0, vel.x).normalized()
 		var closest := _predict_ball_pos(threat_ball, threat_t)
@@ -2091,21 +3234,35 @@ func _try_catch_scan_ai() -> void:
 		if away.length_squared() > 0.0001:
 			away = away.normalized()
 		var d_dir := (side + away * 0.4).normalized()
+		# Quadra larga: esquiva para o lado com espaco, nunca de cara na muralha.
+		if not _dodge_dest_inside(d_dir):
+			var alt := (-side + away * 0.4).normalized()
+			if _dodge_dest_inside(alt):
+				d_dir = alt
+			else:
+				d_dir = (away + Vector3(0.0, 0.0, -signf(global_position.z)) * 0.6).normalized()
 		if _mummy_ap != null:
 			dodge.start_mummy(d_dir)
 		else:
 			dodge.begin_block(d_dir)
 
 func _update_marker() -> void:
+	var show_marker := false  # marcadores amarelos ocultos (atrapalhavam a visao)
 	if _marker_top:
-		_marker_top.visible = is_human and alive
+		_marker_top.visible = show_marker
 		_marker_top.position.y = 2.02 + sin(Time.get_ticks_msec() * 0.004) * 0.04
 	if _marker_floor:
-		_marker_floor.visible = is_human and alive
+		_marker_floor.visible = show_marker
 
 
 func _exit_tree() -> void:
 	if dodge != null:
 		dodge.clear()
+
+
+
+
+
+
 
 

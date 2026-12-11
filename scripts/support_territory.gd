@@ -2,9 +2,12 @@ extends RefCounted
 ## Continuous U-shaped support territory around the opposing half.
 ## All distances describe player centers; world markings use court boundaries.
 const COURT_HX := 18.0
-const COURT_HZ := 9.0
+## Largura da quadra +30% (era 9.0 / 10.5 / 13.0).
+const COURT_HZ := 11.7
+const FLOOR_HX := 22.0
+const FLOOR_HZ := 15.7
 const OUTER_X := 19.5
-const OUTER_Z := 10.5
+const OUTER_Z := 13.2
 const MARGIN := 0.7
 const PICKUP_REACH := 1.35
 const EPS := 0.0001

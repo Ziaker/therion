@@ -1,0 +1,14 @@
+[gd_resource type="Resource" script_class="AiDifficulty" load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://scripts/ai/ai_difficulty.gd" id="1"]
+
+[resource]
+script = ExtResource("1")
+id = &"legend"
+reaction_delay = 0.06
+aim_error = 0.14
+feint_chance = 0.45
+parry_chance = 0.94
+catch_chance = 0.88
+dodge_chance = 0.85
+skill_multiplier = 1.5

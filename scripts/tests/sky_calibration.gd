@@ -167,7 +167,7 @@ func sprivate_bounce(prev_y: float, y: float) -> bool:
 
 
 func _measure_bounce_high() -> void:
-	for hz in [60, 120, 240, 360]:
+	for hz in [60, 120, 240, 360, 480]:
 		Engine.physics_ticks_per_second = hz
 		await physics_frame
 		await _bounce_high_once(hz)

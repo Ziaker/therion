@@ -26,6 +26,8 @@ const SLOW_TICKS := 360
 const SHOT_TICKS := 480
 const JUMP_WINDOW_MIN := 0.24
 const JUMP_WINDOW_MAX := 0.94
+const JUMP_BUFFER_TIME := 0.16
+const BLINK_CLEAR_RADIUS := 0.36
 const LIFT_SPEED := 14.0
 const SKY_GRAVITY := 16.0
 const HAND_OFFSET := 1.42
@@ -39,6 +41,7 @@ const BALL_FLYING := 1
 var player: CharacterBody3D = null
 var state: int = State.IDLE
 var session_id := 0
+var match_id := 0
 var ball: Node = null
 var ball_id := 0
 var v_in := 0.0
@@ -56,6 +59,8 @@ var lock_camera_for_capture := false
 var _blink_start := Vector3.ZERO
 var _blink_target := Vector3.ZERO
 var _blink_velocity := Vector3.ZERO
+var _jump_buffered := false
+var _jump_buffer_timer := 0.0
 var _snapshots: Array[Dictionary] = []
 var _slow_ok := false
 var _fallback_scale := 1.0
@@ -63,6 +68,7 @@ var _shot_boost_ok := false
 var _camera_active := false
 var _camera_engine_was := false
 var _camera_saved_fov := 72.0
+var _camera_saved_transform := Transform3D.IDENTITY
 
 var _preview_root: Node3D = null
 var _preview_key := ""
@@ -74,7 +80,9 @@ var _hud_layer: CanvasLayer = null
 var _hud_fill: ColorRect = null
 var _hud_label: Label = null
 var _hud_sub: Label = null
+var _hud_energy: Label = null
 var _hud_bg: ColorRect = null
+var _vignette: TextureRect = null
 
 var _last_plan_time := -1.0
 
@@ -107,6 +115,7 @@ func begin_armed() -> void:
 		return
 	_reset_visual_state()
 	session_id += 1
+	match_id = _current_match_id()
 	state = State.ARMED
 	ball = null
 	ball_id = 0
@@ -114,6 +123,8 @@ func begin_armed() -> void:
 	lift_elapsed = 0.0
 	blink_elapsed = 0.0
 	air_elapsed = 0.0
+	_jump_buffered = false
+	_jump_buffer_timer = 0.0
 	plan = null
 	aim_valid = false
 	last_error = ""
@@ -133,7 +144,8 @@ func begin_lift(b: Node, in_speed: float) -> bool:
 	if bool(b.get("_clash_active")) or bool(b.get("_clash_pending")):
 		return false
 	if state == State.ARMED:
-		pass
+		if match_id != _current_match_id():
+			begin_armed()
 	elif state in [State.IDLE, State.CANCELLED, State.RELEASED]:
 		begin_armed()
 	else:
@@ -144,6 +156,8 @@ func begin_lift(b: Node, in_speed: float) -> bool:
 	lift_elapsed = 0.0
 	blink_elapsed = 0.0
 	air_elapsed = 0.0
+	_jump_buffered = false
+	_jump_buffer_timer = 0.0
 	plan = null
 	aim_valid = false
 	last_error = ""
@@ -152,7 +166,7 @@ func begin_lift(b: Node, in_speed: float) -> bool:
 	var drift := flat.normalized() if flat.length_squared() > 0.01 else Vector3(-1.0 if int(player.get("team")) == 0 else 1.0, 0.0, 0.0)
 	b.call("sky_lift", player, session_id, v_in, LIFT_SPEED, SKY_GRAVITY, drift)
 	state = State.LIFT
-	FXScript.parry_crown(_host(), b.global_position, Vector3.UP)
+	FXScript.parry_crown(_host(), b.global_position, Vector3.UP, session_id)
 	_announce("APARO! −1 ENERGIA · ESPAÇO PARA SUBIR", 0.75)
 	_build_hud()
 	_update_hud()
@@ -160,6 +174,26 @@ func begin_lift(b: Node, in_speed: float) -> bool:
 
 
 func request_jump() -> bool:
+	if state != State.LIFT:
+		return false
+	if player == null or not is_instance_valid(player) or not bool(player.get("alive")):
+		return false
+	if lift_elapsed > JUMP_WINDOW_MAX:
+		last_error = "jump_window"
+		return false
+	if lift_elapsed < JUMP_WINDOW_MIN:
+		# Buffer curto: apertar um pouco antes da janela não perde o input.
+		if lift_elapsed >= JUMP_WINDOW_MIN - JUMP_BUFFER_TIME:
+			_jump_buffered = true
+			_jump_buffer_timer = JUMP_BUFFER_TIME
+			last_error = ""
+		else:
+			last_error = "jump_window"
+		return false
+	return _try_begin_blink()
+
+
+func _try_begin_blink() -> bool:
 	if state != State.LIFT:
 		return false
 	if player == null or not is_instance_valid(player) or not bool(player.get("alive")):
@@ -179,6 +213,10 @@ func request_jump() -> bool:
 		last_error = "unreachable"
 		return false
 	var start := player.global_position
+	var hand_at_target := Vector3(start.x, target_feet + HAND_OFFSET, start.z)
+	if hand_at_target.distance_to(predicted) > REACH:
+		last_error = "unreachable"
+		return false
 	_blink_start = start
 	_blink_target = Vector3(start.x, target_feet, start.z)
 	var delta := _blink_target - _blink_start
@@ -186,7 +224,7 @@ func request_jump() -> bool:
 	if speed > MAX_BLINK_SPEED:
 		last_error = "unreachable"
 		return false
-	if not _path_clear_point(start + Vector3(0.0, 0.9, 0.0), _blink_target + Vector3(0.0, 0.9, 0.0)):
+	if not _path_clear_capsule(_blink_start, _blink_target):
 		last_error = "blink_blocked"
 		return false
 	var meshes := _meshes()
@@ -199,11 +237,13 @@ func request_jump() -> bool:
 		return false
 	_blink_velocity = delta / BLINK_TIME
 	blink_elapsed = 0.0
+	_jump_buffered = false
+	_jump_buffer_timer = 0.0
 	state = State.BLINK
 	var vis = player.get("visual")
 	if vis is Node3D:
 		(vis as Node3D).visible = false
-	FXScript.vertical_departure(_host(), _blink_start, _blink_target, _snapshots, _base_color())
+	FXScript.vertical_departure(_host(), _blink_start, _blink_target, _snapshots, _base_color(), session_id)
 	_announce("SALTO!", 0.45)
 	return true
 
@@ -241,7 +281,7 @@ func request_strike() -> bool:
 	plan = final_plan
 	last_release_speed = final_plan.speed
 	state = State.RELEASED
-	FXScript.release_crown(_host(), ball.global_position, final_plan.launch_velocity().normalized())
+	FXScript.release_crown(_host(), ball.global_position, final_plan.launch_velocity().normalized(), session_id)
 	_release_slow_motion()
 	_restore_camera()
 	_clear_hud()
@@ -321,7 +361,14 @@ func get_state_name() -> String:
 
 
 func cancel(reason: String = "") -> void:
-	if state == State.IDLE or state == State.RELEASED or state == State.CANCELLED:
+	if state == State.RELEASED:
+		# O ataque já foi lançado: não cancela a bola, mas descarta a referência
+		# para KO/troca não segurarem uma sessão viva.
+		ball = null
+		ball_id = 0
+		last_error = reason
+		return
+	if state == State.IDLE or state == State.CANCELLED:
 		return
 	var b := ball
 	if b != null and is_instance_valid(b) and bool(b.get("sky_prep_active")) and int(b.get("sky_prep_session")) == session_id:
@@ -343,6 +390,7 @@ func cancel(reason: String = "") -> void:
 	_restore_camera()
 	_clear_hud()
 	_clear_preview()
+	FXScript.clear_session(_host(), session_id)
 	if b != null and is_instance_valid(b):
 		last_error = reason
 	ball = null
@@ -365,10 +413,11 @@ func cleanup() -> void:
 	_restore_camera()
 	_clear_hud()
 	_clear_preview()
-	FXScript.clear_all(_host())
+	FXScript.clear_session(_host(), session_id)
 	ball = null
 	ball_id = 0
 	state = State.IDLE
+	match_id = 0
 
 
 func on_ball_interfered(b: Node, reason: String = "interfered") -> void:
@@ -394,6 +443,15 @@ func _physics_process(delta: float) -> void:
 			cancel("ball_invalid")
 			return
 		lift_elapsed += delta
+		if _jump_buffered:
+			_jump_buffer_timer = maxf(0.0, _jump_buffer_timer - delta)
+			if lift_elapsed >= JUMP_WINDOW_MIN:
+				if _try_begin_blink():
+					return
+				if str(last_error) != "not_grounded":
+					_jump_buffered = false
+			if _jump_buffer_timer <= 0.0:
+				_jump_buffered = false
 		if lift_elapsed > JUMP_WINDOW_MAX:
 			cancel("jump_window_expired")
 			return
@@ -433,13 +491,14 @@ func _step_blink(delta: float) -> void:
 	player.velocity = Vector3.ZERO
 	state = State.AIR_LOCK
 	air_elapsed = 0.0
-	FXScript.vertical_arrival(_host(), player.global_position, _meshes())
+	FXScript.vertical_arrival(_host(), player.global_position, _meshes(), session_id)
 	_begin_camera()
 	if not _acquire_slow_motion():
 		cancel("time_unavailable")
 		return
 	_build_hud()
 	_recompute_plan()
+	_show_vignette()
 	_announce("AIR LOCK — MIRE E LMB", 0.9)
 	set_process(true)
 
@@ -502,9 +561,12 @@ func _recompute_plan() -> void:
 		_clear_preview()
 		return
 	plan = SolverScript.solve(ball.global_position, aim_point, strike_speed())
-	aim_valid = plan != null and _path_clear_plan(plan)
-	if plan != null and not aim_valid:
-		last_error = "obstacle"
+	if plan == null:
+		aim_valid = false
+		last_error = "no_solution"
+	else:
+		aim_valid = _path_clear_plan(plan)
+		last_error = "" if aim_valid else "obstacle"
 	_last_plan_time = air_elapsed
 	_update_preview()
 
@@ -526,9 +588,16 @@ func _path_clear_plan(p) -> bool:
 
 func _intended_target_rids() -> Array[RID]:
 	var out: Array[RID] = []
+	var best := _aimed_enemy()
+	if best is CollisionObject3D:
+		out.append((best as CollisionObject3D).get_rid())
+	return out
+
+
+func _aimed_enemy() -> Node:
 	var g := _game()
 	if g == null or player == null:
-		return out
+		return null
 	var enemy_team := 1 - int(player.get("team"))
 	var best = null
 	var best_d := 1.6
@@ -539,9 +608,7 @@ func _intended_target_rids() -> Array[RID]:
 		if d < best_d:
 			best_d = d
 			best = e
-	if best is CollisionObject3D:
-		out.append((best as CollisionObject3D).get_rid())
-	return out
+	return best
 
 
 func _path_clear_point(a: Vector3, b: Vector3, ignore_rids: Array[RID] = [], mask: int = 1 | 2 | 8) -> bool:
@@ -570,6 +637,23 @@ func _path_clear_point(a: Vector3, b: Vector3, ignore_rids: Array[RID] = [], mas
 	return a.distance_to(pos) >= a.distance_to(b) - 0.12
 
 
+func _path_clear_capsule(a: Vector3, b: Vector3) -> bool:
+	var r := BLINK_CLEAR_RADIUS
+	var offsets: Array[Vector3] = [
+		Vector3.ZERO,
+		Vector3(r, 0.0, 0.0), Vector3(-r, 0.0, 0.0),
+		Vector3(0.0, 0.0, r), Vector3(0.0, 0.0, -r),
+		Vector3(r * 0.7071, 0.0, r * 0.7071),
+		Vector3(-r * 0.7071, 0.0, r * 0.7071),
+		Vector3(r * 0.7071, 0.0, -r * 0.7071),
+		Vector3(-r * 0.7071, 0.0, -r * 0.7071),
+	]
+	for off in offsets:
+		if not _path_clear_point(a + off + Vector3(0.0, 0.9, 0.0), b + off + Vector3(0.0, 0.9, 0.0), [], 1):
+			return false
+	return true
+
+
 func _predict_ball(t: float) -> Vector3:
 	if ball == null or not is_instance_valid(ball):
 		return player.global_position
@@ -585,9 +669,12 @@ func _update_preview() -> void:
 		_clear_preview()
 		_build_invalid_reticle()
 		return
-	var key := "%.3f:%.3f:%.3f:%.3f:%.3f:%.3f" % [
+	var aimed := _aimed_enemy()
+	var reticle_pos: Vector3 = aimed.global_position if aimed != null else Vector3.ZERO
+	var key := "%.3f:%.3f:%.3f:%.3f:%.3f:%.3f:%.2f:%.2f:%.2f" % [
 		plan.bounce_pos.x, plan.bounce_pos.y, plan.bounce_pos.z,
-		plan.target.x, plan.target.y, plan.target.z
+		plan.target.x, plan.target.y, plan.target.z,
+		reticle_pos.x, reticle_pos.y, reticle_pos.z
 	]
 	if key == _preview_key and _preview_root != null and is_instance_valid(_preview_root):
 		return
@@ -616,6 +703,8 @@ func _update_preview() -> void:
 	_add_ring_node(root, plan.bounce_pos, yellow, 0.53, 0.035)
 	_add_ring_node(root, plan.bounce_pos, yellow, 0.86, 0.018)
 	_add_cross_node(root, plan.target, yellow, 0.34)
+	if aimed != null:
+		_add_reticle_node(root, aimed.global_position + Vector3(0.0, 1.0, 0.0), yellow, 0.62)
 	var label := Label3D.new()
 	label.text = "QUIQUE"
 	label.font_size = 30
@@ -678,7 +767,8 @@ func _add_ribbon(root: Node3D, pts: Array[Vector3], color: Color, width: float, 
 		return
 	var mesh := ImmediateMesh.new()
 	mesh.surface_begin(Mesh.PRIMITIVE_TRIANGLES)
-	var side_prev := Vector3.ZERO
+	var side_prev := Vector3(width, 0.0, 0.0)
+	var added := false
 	for i in range(pts.size() - 1):
 		if dashed and i % 2 == 1:
 			continue
@@ -691,7 +781,7 @@ func _add_ribbon(root: Node3D, pts: Array[Vector3], color: Color, width: float, 
 			side = Vector3(-flat.z, 0.0, flat.x).normalized() * width
 			side_prev = side
 		if side.length_squared() < 0.0001:
-			continue
+			side = Vector3(width, 0.0, 0.0)
 		mesh.surface_set_color(color)
 		mesh.surface_add_vertex(p0 - side)
 		mesh.surface_set_color(color)
@@ -704,6 +794,9 @@ func _add_ribbon(root: Node3D, pts: Array[Vector3], color: Color, width: float, 
 		mesh.surface_add_vertex(p1 + side)
 		mesh.surface_set_color(color)
 		mesh.surface_add_vertex(p1 - side)
+		added = true
+	if not added:
+		return
 	mesh.surface_end()
 	var mi := MeshInstance3D.new()
 	mi.mesh = mesh
@@ -786,6 +879,52 @@ func _add_cross_node(root: Node3D, pos: Vector3, color: Color, size: float) -> v
 	root.add_child(mi)
 
 
+func _mesh_tri(mesh: ImmediateMesh, a: Vector3, b: Vector3, c: Vector3, color: Color) -> void:
+	mesh.surface_set_color(color)
+	mesh.surface_add_vertex(a)
+	mesh.surface_set_color(color)
+	mesh.surface_add_vertex(b)
+	mesh.surface_set_color(color)
+	mesh.surface_add_vertex(c)
+
+
+## Retículo billboard no adversário mirado (4 cantos + ponto central).
+func _add_reticle_node(root: Node3D, pos: Vector3, color: Color, size: float) -> void:
+	var mesh := ImmediateMesh.new()
+	mesh.surface_begin(Mesh.PRIMITIVE_TRIANGLES)
+	var t := 0.022
+	for i in range(4):
+		var sx := -1.0 if i % 2 == 0 else 1.0
+		var sy := -1.0 if i < 2 else 1.0
+		var corner := Vector3(sx * size, sy * size, 0.0)
+		var h_end := corner + Vector3(-sx * size * 0.46, 0.0, 0.0)
+		var v_end := corner + Vector3(0.0, -sy * size * 0.46, 0.0)
+		var nh := Vector3(0.0, t, 0.0)
+		var nv := Vector3(t, 0.0, 0.0)
+		_mesh_tri(mesh, corner + nh, h_end + nh, h_end - nh, color)
+		_mesh_tri(mesh, corner + nh, h_end - nh, corner - nh, color)
+		_mesh_tri(mesh, corner + nv, v_end + nv, v_end - nv, color)
+		_mesh_tri(mesh, corner + nv, v_end - nv, corner - nv, color)
+	var dot := 0.045
+	var dc := Vector3.ZERO
+	_mesh_tri(mesh, dc + Vector3(-dot, 0.0, 0.0), dc + Vector3(dot, 0.0, 0.0), dc + Vector3(0.0, dot, 0.0), color)
+	_mesh_tri(mesh, dc + Vector3(-dot, 0.0, 0.0), dc + Vector3(0.0, -dot, 0.0), dc + Vector3(dot, 0.0, 0.0), color)
+	mesh.surface_end()
+	var mi := MeshInstance3D.new()
+	mi.mesh = mesh
+	var mat := StandardMaterial3D.new()
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.vertex_color_use_as_albedo = true
+	mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	mat.no_depth_test = true
+	mat.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
+	mi.material_override = mat
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	root.add_child(mi)
+	mi.global_position = pos
+
+
 # ============================================================
 # Tempo, câmera e HUD
 # ============================================================
@@ -823,6 +962,8 @@ func _begin_camera() -> void:
 	if not (cam is Camera3D) or not is_instance_valid(cam):
 		return
 	_camera_saved_fov = (cam as Camera3D).fov
+	_camera_saved_transform = (cam as Camera3D).global_transform
+	_camera_engine_was = false
 	var engine = g.get("camera_engine")
 	if engine != null and is_instance_valid(engine) and engine.has_method("is_enabled"):
 		_camera_engine_was = bool(engine.call("is_enabled"))
@@ -884,6 +1025,9 @@ func _restore_camera() -> void:
 	var cam = g.get("camera")
 	if cam is Camera3D and is_instance_valid(cam):
 		(cam as Camera3D).fov = _camera_saved_fov
+		if not _camera_engine_was:
+			# Sem engine ativa, a câmera foi movida por nós: devolve a pose original.
+			(cam as Camera3D).global_transform = _camera_saved_transform
 	var engine = g.get("camera_engine")
 	if engine != null and is_instance_valid(engine):
 		if _camera_engine_was and engine.has_method("set_enabled"):
@@ -915,6 +1059,27 @@ func _build_hud() -> void:
 	root.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	_hud_layer.add_child(root)
+	# Vinheta discreta de Air Lock (não cobre o alvo nem captura mouse).
+	var grad := Gradient.new()
+	grad.set_color(0, Color(0.0, 0.0, 0.0, 0.0))
+	grad.set_color(1, Color(0.01, 0.02, 0.03, 0.55))
+	grad.add_point(0.55, Color(0.01, 0.02, 0.03, 0.07))
+	var vtex := GradientTexture2D.new()
+	vtex.gradient = grad
+	vtex.width = 256
+	vtex.height = 256
+	vtex.fill = GradientTexture2D.FILL_RADIAL
+	vtex.fill_from = Vector2(0.5, 0.5)
+	vtex.fill_to = Vector2(0.5, 0.0)
+	_vignette = TextureRect.new()
+	_vignette.texture = vtex
+	_vignette.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	_vignette.stretch_mode = TextureRect.STRETCH_SCALE
+	_vignette.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_vignette.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_vignette.modulate.a = 0.0
+	root.add_child(_vignette)
+	root.move_child(_vignette, 0)
 	_hud_bg = ColorRect.new()
 	_hud_bg.color = Color(0.03, 0.05, 0.06, 0.82)
 	_hud_bg.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -948,6 +1113,21 @@ func _build_hud() -> void:
 	_hud_label.offset_top = -130.0
 	_hud_label.offset_bottom = -100.0
 	root.add_child(_hud_label)
+	_hud_energy = Label.new()
+	_hud_energy.text = "−1 ENERGIA"
+	_hud_energy.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_hud_energy.add_theme_font_size_override("font_size", 14)
+	_hud_energy.add_theme_color_override("font_color", Color("#ffcf8a"))
+	_hud_energy.add_theme_color_override("font_shadow_color", Color(0.02, 0.03, 0.04, 0.95))
+	_hud_energy.add_theme_constant_override("shadow_offset_x", 2)
+	_hud_energy.add_theme_constant_override("shadow_offset_y", 2)
+	_hud_energy.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_hud_energy.set_anchors_preset(Control.PRESET_CENTER_BOTTOM)
+	_hud_energy.offset_left = -232.0
+	_hud_energy.offset_right = 232.0
+	_hud_energy.offset_top = -162.0
+	_hud_energy.offset_bottom = -142.0
+	root.add_child(_hud_energy)
 	_hud_sub = Label.new()
 	_hud_sub.text = "LMB — VOLEIO   ·   ESPAÇO NÃO"
 	_hud_sub.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
@@ -962,6 +1142,13 @@ func _build_hud() -> void:
 	root.add_child(_hud_sub)
 
 
+func _show_vignette() -> void:
+	if _vignette == null or not is_instance_valid(_vignette) or _hud_layer == null:
+		return
+	var vtw := _hud_layer.create_tween()
+	vtw.tween_property(_vignette, "modulate:a", 1.0, 0.18)
+
+
 func _update_hud() -> void:
 	if _hud_layer == null or not is_instance_valid(_hud_layer):
 		return
@@ -969,8 +1156,14 @@ func _update_hud() -> void:
 		_hud_fill.visible = true
 	if state == State.LIFT:
 		if _hud_label != null:
-			_hud_label.text = "APARO — ESPAÇO (0.24–0.94 s)"
+			_hud_label.text = "APARO OK — ESPAÇO (0.24–0.94 s)"
+			_hud_label.add_theme_color_override("font_color", Color("#fff4df"))
+		if _hud_energy != null:
+			_hud_energy.text = "−1 ENERGIA · ESPECIAL %d/%d" % [_special_points(), _special_max()]
+		if _hud_sub != null:
+			_hud_sub.text = "F — APARO   ·   ESPAÇO — SUBIR"
 		if _hud_fill != null:
+			_hud_fill.color = Color("#ffe066")
 			_hud_fill.offset_right = _hud_fill.offset_left + 460.0 * clampf((lift_elapsed - JUMP_WINDOW_MIN) / (JUMP_WINDOW_MAX - JUMP_WINDOW_MIN), 0.0, 1.0)
 		return
 	if state != State.AIR_LOCK:
@@ -978,7 +1171,17 @@ func _update_hud() -> void:
 	var left := get_window_left()
 	if _hud_label != null:
 		_hud_label.text = "AIR LOCK  %.2f s" % left
+		_hud_label.add_theme_color_override("font_color", Color("#ffe066") if left > 0.35 else Color("#ff8a3d"))
+	if _hud_energy != null:
+		_hud_energy.text = "ESPECIAL %d/%d" % [_special_points(), _special_max()]
+	if _hud_sub != null:
+		if not aim_valid:
+			var why := "SEM SOLUÇÃO" if str(last_error) == "no_solution" else ("OBSTÁCULO" if str(last_error) == "obstacle" else "MIRA INVÁLIDA")
+			_hud_sub.text = "MIRA INVÁLIDA — %s" % why
+		else:
+			_hud_sub.text = "LMB — VOLEIO   ·   ESPAÇO BLOQUEADO"
 	if _hud_fill != null:
+		_hud_fill.color = Color("#ffe066") if left > 0.35 else Color("#ff8a3d")
 		_hud_fill.offset_right = _hud_fill.offset_left + 460.0 * clampf(left / AIR_LOCK_TIME, 0.0, 1.0)
 
 
@@ -991,6 +1194,8 @@ func _clear_hud() -> void:
 	_hud_fill = null
 	_hud_label = null
 	_hud_sub = null
+	_hud_energy = null
+	_vignette = null
 
 
 # ============================================================
@@ -1012,6 +1217,8 @@ func _ball_valid() -> bool:
 		return false
 	if ball.get_instance_id() != ball_id:
 		return false
+	if match_id != _current_match_id():
+		return false
 	if not bool(ball.get("sky_prep_active")):
 		return false
 	if int(ball.get("sky_prep_session")) != session_id:
@@ -1031,6 +1238,14 @@ func _game() -> Node:
 	if player == null or not is_instance_valid(player):
 		return null
 	return player.get("game")
+
+
+func _current_match_id() -> int:
+	var g := _game()
+	if g == null or not is_instance_valid(g):
+		return 0
+	var raw = g.get("_match_id")
+	return int(raw) if raw != null else 0
 
 
 func _game_playing() -> bool:
@@ -1073,6 +1288,24 @@ func _base_color() -> Color:
 	if block is MeshInstance3D and block.material_override is StandardMaterial3D:
 		return (block.material_override as StandardMaterial3D).albedo_color
 	return Color("#62c4b5")
+
+
+func _special_points() -> int:
+	if player == null or not is_instance_valid(player):
+		return 0
+	return int(player.get("special_points"))
+
+
+func _special_max() -> int:
+	if player == null or not is_instance_valid(player):
+		return 4
+	var direct = player.get("SPECIAL_MAX")
+	if direct != null:
+		return int(direct)
+	var alt = player.get("special_max")
+	if alt != null:
+		return int(alt)
+	return 4
 
 
 func _announce(text: String, seconds: float) -> void:

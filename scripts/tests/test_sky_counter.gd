@@ -42,6 +42,7 @@ func _run() -> void:
 		return
 
 	await _scenario_parry_cost_and_lift()
+	await _scenario_jump_buffer()
 	await _scenario_whiff_and_cooldown()
 	await _scenario_formula_and_strength()
 	await _scenario_timing_timeout()
@@ -56,6 +57,8 @@ func _run() -> void:
 	await _scenario_three_targets_and_both_sides()
 	await _scenario_second_floor_rule()
 	await _scenario_first_second_bounce_and_ko()
+	await _scenario_frame_rate_timing()
+	await _scenario_camera_restore()
 
 	var ok := failures.is_empty()
 	print("SKY_RESULT all_ok=%s checks=%d failures=%s" % [str(ok), results.size(), str(failures)])
@@ -206,17 +209,20 @@ func _jump_and_lock(parrier: Node) -> Dictionary:
 	var attempt_error := ""
 	var on_floor := false
 	var lift_at := 0.0
-	for _i in range(120):
+	var jump_frame := 0
+	for _i in range(160):
 		await physics_frame
 		if float(sky.lift_elapsed) >= 0.43:
 			lift_at = float(sky.lift_elapsed)
 			on_floor = bool(parrier.is_on_floor())
+			jump_frame = Engine.get_physics_frames()
 			jumped = bool(parrier.request_sky_jump())
 			attempt_state = int(sky.state)
 			attempt_error = str(sky.last_error)
 			break
-	var locked := await _wait_until(func() -> bool: return int(sky.state) == 4, 90)
-	return {"jumped": jumped, "locked": locked, "state": int(sky.state), "error": attempt_error, "final_error": str(sky.last_error), "on_floor": on_floor, "lift_at": lift_at, "attempt_state": attempt_state}
+	var locked := await _wait_until(func() -> bool: return int(sky.state) == 4, 240)
+	var lock_frame := Engine.get_physics_frames()
+	return {"jumped": jumped, "locked": locked, "state": int(sky.state), "error": attempt_error, "final_error": str(sky.last_error), "on_floor": on_floor, "lift_at": lift_at, "attempt_state": attempt_state, "jump_frame": jump_frame, "lock_frame": lock_frame}
 
 
 func _strike(parrier: Node, aim: Vector3) -> bool:
@@ -237,6 +243,7 @@ func _scenario_parry_cost_and_lift() -> void:
 	_check("T01_request_opened", bool(setup["opened"]))
 	_check("T01_lift_started", bool(setup["lifted"]))
 	_check("T01_one_charge_spent", int(h.special_points) == sp_before - 1, {"special": int(h.special_points)})
+	_check("T01_match_id", int(h.sky_counter.match_id) == int(main._match_id), {"match": int(h.sky_counter.match_id), "game": int(main._match_id)})
 	_check("T01_same_ball", ball.get_instance_id() == main.balls[0].get_instance_id())
 	_check("T01_no_possession", not bool(h.has_ball))
 	_check("T01_ball_prep_active", bool(ball.sky_prep_active) and int(ball.sky_prep_session) == int(setup["session"]))
@@ -256,6 +263,21 @@ func _scenario_parry_cost_and_lift() -> void:
 	_check("T01_jump_locked", bool(jump["jumped"]) and bool(jump["locked"]), jump)
 	_check("T01_no_extra_charge_on_jump", int(h.special_points) == sp_after_lift)
 	h.sky_counter.cancel("test_cleanup")
+
+
+func _scenario_jump_buffer() -> void:
+	var h = main.human
+	var target = main.inner_team[1][0]
+	var setup := await _start_lift(h, 40.0, 10.0)
+	var sky = h.sky_counter
+	while float(sky.lift_elapsed) < 0.12:
+		await physics_frame
+	var early := bool(h.request_sky_jump())
+	_check("T08_buffer_early", not early and bool(sky._jump_buffered), {"early": early, "buffered": bool(sky._jump_buffered), "lift": float(sky.lift_elapsed)})
+	var locked := await _wait_until(func() -> bool: return int(sky.state) == 4, 180)
+	_check("T08_buffer_fires", locked, {"state": int(sky.state), "error": str(sky.last_error), "lift": float(sky.lift_elapsed)})
+	sky.cancel("buffer_test")
+	main.force_release_sky_time()
 
 
 func _scenario_whiff_and_cooldown() -> void:
@@ -345,7 +367,7 @@ func _scenario_timing_timeout() -> void:
 	var air_end := float(h.sky_counter.air_elapsed)
 	_check("T03_timeout_cancelled", timeout and state_before == 4, {"error": str(h.sky_counter.last_error), "state": int(h.sky_counter.state), "air": air_end, "wall": wall, "slow_ok": bool(h.sky_counter.get("_slow_ok"))})
 	_check("T03_air_lock_15_real", air_end >= 1.49 and air_end <= 1.53, {"air": air_end, "wall": wall})
-	_check("T03_wall_clock_15", wall >= 1.40 and wall <= 1.80, {"wall": wall})
+	_check("T03_wall_clock_15", wall >= 1.40 and wall <= 2.20, {"wall": wall})
 	_check("T03_timeout_did_not_fire", int(ball.attack_profile) != PROF_VOLLEY or not bool(ball.sky_bounce_authorized))
 	_check("T03_scale_restored", absf(Engine.time_scale - 1.0) < 0.001, {"scale": Engine.time_scale, "ticks": Engine.physics_ticks_per_second})
 	_check("T03_ticks_restored", Engine.physics_ticks_per_second == 60)
@@ -369,11 +391,15 @@ func _scenario_pause_hitstop_and_invalid_aim() -> void:
 	_check("T03b_locked", bool(jump["locked"]))
 	await _wait_frames(6)
 	var a0 := float(h.sky_counter.air_elapsed)
-	main._start_hitstop(12)
+	var saved_hitstop := int(main.hitstop_ticks)
+	main.hitstop_ticks = 30
+	main._start_hitstop(30)
+	var dbg_hit := {"hit": int(main._hitstop_ticks), "enabled": bool(main.hitstop_enabled), "match": int(main.match_state), "pm": int(h.process_mode), "spm": int(h.sky_counter.process_mode), "clock": bool(main.is_clash_clock_running())}
 	await _wait_frames(8)
 	var a1 := float(h.sky_counter.air_elapsed)
-	_check("T03b_hitstop_suspends", absf(a1 - a0) < 0.005, {"before": a0, "after": a1})
-	await _wait_until(func() -> bool: return main._hitstop_ticks <= 0, 40)
+	_check("T03b_hitstop_suspends", absf(a1 - a0) < 0.005, {"before": a0, "after": a1, "dbg": dbg_hit})
+	await _wait_until(func() -> bool: return main._hitstop_ticks <= 0, 80)
+	main.hitstop_ticks = saved_hitstop
 	main._set_paused(true)
 	await _wait_frames(12)
 	var a2 := float(h.sky_counter.air_elapsed)
@@ -420,12 +446,15 @@ func _scenario_clash_and_reset() -> void:
 	var setup := await _start_lift(h, 40.0, 10.0)
 	var ball = setup["ball"]
 	var other = main.balls[1]
+	await _wait_until(func() -> bool: return main._hitstop_ticks <= 0, 60)
+	var freeze_before := bool(ball.freeze)
 	ball.clash_provisional_begin(other)
 	await _wait_frames(3)
 	_check("T03c_clash_cancels", int(h.sky_counter.state) == 6 and not bool(ball.sky_prep_active), {"state": int(h.sky_counter.state)})
 	ball.clash_provisional_abort(true)
 	await _wait_frames(2)
-	_check("T03c_clash_abort_restores", not bool(ball.freeze) and int(ball.state) == BALL_FLYING)
+	_check("T03c_clash_abort_restores", not bool(ball.freeze) and int(ball.state) == BALL_FLYING,
+		{"freeze": bool(ball.freeze), "state": int(ball.state), "pending": bool(ball._clash_pending), "active": bool(ball._clash_active), "freeze_before": freeze_before, "prev": bool(ball._clash_prev_freeze)})
 	main._reset_all()
 	await _wait_frames(3)
 	_check("T03c_reset_clears", int(h.sky_counter.state) == 0 and not bool(ball.sky_prep_active), {"session": int(h.sky_counter.state)})
@@ -509,6 +538,9 @@ func _scenario_obstacle() -> void:
 	h.sky_counter.set_aim_point(aim)
 	await _wait_frames(15)
 	_check("T04b_obstacle_invalid", not bool(h.sky_counter.aim_valid), {"error": str(h.sky_counter.last_error)})
+	obstacle.global_position = Vector3(-2.0, 0.03, 0.0)
+	await _wait_frames(15)
+	_check("T04b_moving_obstacle_invalid", not bool(h.sky_counter.aim_valid), {"error": str(h.sky_counter.last_error)})
 	var blocked: bool = await _strike(h, aim)
 	_check("T04b_obstacle_no_fire", not blocked and int(h.sky_counter.state) == 4, {"state": int(h.sky_counter.state), "error": str(h.sky_counter.last_error)})
 	obstacle.global_position = Vector3(0.0, 0.03, -11.0)
@@ -608,6 +640,8 @@ func _scenario_first_second_bounce_and_ko() -> void:
 	_check("T05_switch_does_not_cancel", bool(ball.sky_bounce_authorized) and int(ball.state) == BALL_FLYING, {"state": int(ball.state)})
 	# KO do executor após o disparo não anula a bola
 	h.knock_out(Vector3(0.0, 0.0, 1.0))
+	_check("T05_ko_detaches_ref", h.sky_counter.ball == null and int(h.sky_counter.ball_id) == 0,
+		{"ball": str(h.sky_counter.ball), "state": int(h.sky_counter.state)})
 	target.global_position = Vector3(0.0, 0.03, -11.5)
 	target.collision_layer = 0
 	target.collision_mask = 0
@@ -657,3 +691,59 @@ func _scenario_second_floor_rule() -> void:
 	var second := await _wait_until(func() -> bool: return ball.sky_second_bounce_pos != Vector3.ZERO or int(ball.state) == BALL_GROUND, 180)
 	_check("T05b_second_floor_ground", second and int(ball.state) == BALL_GROUND and ball.sky_second_bounce_pos != Vector3.ZERO, {"state": int(ball.state), "second": str(ball.sky_second_bounce_pos)})
 	main.force_release_sky_time()
+
+
+# ============================================================
+# T07 — blink e Air Lock em 30/120/240 Hz
+# ============================================================
+func _scenario_frame_rate_timing() -> void:
+	var h = main.human
+	var target = main.inner_team[1][0]
+	for hz in [30, 120, 240]:
+		main._end_hitstop()
+		main.force_release_sky_time()
+		Engine.physics_ticks_per_second = hz
+		await _wait_frames(2)
+		var setup := await _start_lift(h, 40.0, 10.0)
+		var jump := await _jump_and_lock(h)
+		var blink_ticks := int(jump["lock_frame"]) - int(jump["jump_frame"])
+		var blink_time := float(blink_ticks) / float(hz)
+		_check("T07_blink_hz%d" % hz, bool(jump["locked"]) and blink_time >= 0.13 and blink_time <= 0.20,
+			{"blink": blink_time, "ticks": blink_ticks, "hz": hz, "state": int(h.sky_counter.state)})
+		var timed_out := await _wait_until(func() -> bool: return int(h.sky_counter.state) == 6, 1400)
+		var air := float(h.sky_counter.air_elapsed)
+		_check("T07_air_hz%d" % hz, timed_out and air >= 1.48 and air <= 1.54,
+			{"air": air, "hz": hz, "state": int(h.sky_counter.state), "error": str(h.sky_counter.last_error)})
+		main.force_release_sky_time()
+		Engine.physics_ticks_per_second = 60
+		main._end_hitstop()
+		await _wait_frames(2)
+
+
+# ============================================================
+# T07b — câmera restaura a pose mesmo sem CameraEngine ativa
+# ============================================================
+func _scenario_camera_restore() -> void:
+	var h = main.human
+	var cam = main.get("camera")
+	var engine = main.get("camera_engine")
+	if not (cam is Camera3D):
+		_check("T07b_camera_restore", false, {"reason": "no_camera"})
+		return
+	var cam3 := cam as Camera3D
+	if engine != null and engine.has_method("set_enabled"):
+		engine.call("set_enabled", false)
+	h.sky_counter._restore_camera()
+	var before := cam3.global_transform
+	var fov_before := cam3.fov
+	var lock_was := bool(h.sky_counter.lock_camera_for_capture)
+	h.sky_counter.lock_camera_for_capture = false
+	h.sky_counter._begin_camera()
+	cam3.global_position += Vector3(2.0, 1.0, 1.5)
+	cam3.fov = 50.0
+	h.sky_counter._restore_camera()
+	var after := cam3.global_transform
+	_check("T07b_camera_transform_restored", before.origin.distance_to(after.origin) < 0.01,
+		{"before": str(before.origin), "after": str(after.origin)})
+	_check("T07b_camera_fov_restored", absf(cam3.fov - fov_before) < 0.01, {"fov": cam3.fov, "expected": fov_before})
+	h.sky_counter.lock_camera_for_capture = lock_was

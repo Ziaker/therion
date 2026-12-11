@@ -31,6 +31,8 @@ enum RootMotionPolicy {
 @export var target_mechanical_duration: float = 0.0
 ## Curva opcional de time warping (eixo X = progresso [0..1], eixo Y = multiplicador de velocidade).
 @export var time_warp_curve: Curve
+## Ao terminar o clipe, segura o ultimo quadro (acao continua travada ate cancel_action/outra acao).
+@export var hold_last_frame: bool = false
 @export_range(0.0, 1.0, 0.01) var blend_in: float = 0.10
 @export_range(0.0, 1.0, 0.01) var blend_out: float = 0.10
 ## Grupo de ossos do AnimSkeletonProfile para bone masking (vazio = corpo inteiro).

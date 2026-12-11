@@ -1,0 +1,45 @@
+{
+  "source": "revisão do criador em 2026-12-09",
+  "characters": {
+    "ronin_raccoon": {
+      "display_name": "Ronin Raccoon",
+      "family": "0295",
+      "model_glb": "res://assets/dq_tact_units/glb/RoninRaccoon.glb",
+      "source_fbx": "asset_sources/dq_tact_units/Mobile - Dragon Quest Tact - Units - Ronin Raccoon/Ronin Raccoon/Ronin Raccoon with anim.fbx",
+      "roles": {
+        "idle": [{"code": "0295_00", "speed": 1.0}],
+        "walk_sprint": [{"code": "0295_01", "speed": 1.25}],
+        "guard_hold_dodge": [{"code": "0295_03", "speed": 1.0}],
+        "hit": [{"code": "0295_10", "speed": 1.0}],
+        "attack": [{"code": "0295_11", "speed": 1.0}, {"code": "0295_12", "speed": 1.0}],
+        "death_knockdown": [{"code": "0295_30", "speed": 1.0}],
+        "parry": [{"code": "0295_32", "speed": 1.0}, {"code": "0295_02", "speed": 1.0}],
+        "victory": [{"code": "0295_50", "speed": 1.0}]
+      },
+      "unused": ["0295_04", "0295_05"],
+      "notes": []
+    },
+    "badboon": {
+      "display_name": "Badboon",
+      "family": "0319",
+      "model_glb": "res://assets/dq_tact_units/glb/Badboon.glb",
+      "source_fbx": "asset_sources/dq_tact_units/Mobile - Dragon Quest Tact - Units - Badboon/Badboon/Badboon with anim.fbx",
+      "roles": {
+        "idle": [{"code": "0319_00", "speed": 1.0}],
+        "walk_sprint": [{"code": "0319_01", "speed": 1.25}],
+        "parry": [{"code": "0319_02", "speed": 1.25}],
+        "hit": [{"code": "0319_10", "speed": 1.0}],
+        "guard_hold_dodge": [{"code": "0319_03", "speed": 1.0}],
+        "attack": [{"code": "0319_11", "speed": 1.0}, {"code": "0319_12", "speed": 1.0}],
+        "death_knockdown": [{"code": "0319_30", "speed": 1.0}],
+        "special": [{"code": "0319_32", "speed": 1.0}],
+        "victory": [{"code": "0319_50", "speed": 1.0}]
+      },
+      "unused": ["0319_04", "0319_05"],
+      "notes": [
+        "Badboon: 02 é parry (1.25×) e 10 é receber dano (1×).",
+        "03 cobre guard/hold/dodge."
+      ]
+    }
+  }
+}

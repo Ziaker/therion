@@ -10,7 +10,7 @@ const CameraSafety = preload("res://scripts/camera/camera_safety.gd")
 const CameraRig = preload("res://scripts/camera/camera_rig.gd")
 
 const BASE_FOV := 72.0
-const BASE_CAMERA_OFFSET := Vector3(4.0, 2.0, 1.0)
+const BASE_CAMERA_OFFSET := Vector3(4.0, 3.6, 1.0)
 const BASE_LOOK_OFFSET := Vector3(-1.8, -0.45, 0.0)
 const CYCLE_PROFILES := ["ACTION", "TACTICAL", "CINEMATIC"]
 

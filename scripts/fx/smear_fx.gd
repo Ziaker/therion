@@ -106,9 +106,24 @@ static func _extract_base_color(mesh: MeshInstance3D) -> Color:
 		orig = mesh.get_surface_override_material(0)
 		if orig == null:
 			orig = mesh.mesh.surface_get_material(0)
-	if orig is StandardMaterial3D:
-		return (orig as StandardMaterial3D).albedo_color
-	return Color(0.85, 0.9, 0.95, 1.0)
+	if orig is BaseMaterial3D:
+		var bm := orig as BaseMaterial3D
+		var col := bm.albedo_color
+		# Modelos com textura tem albedo_color branco: usa a cor media da textura,
+		# senao as lascas saem brancas.
+		var tex := bm.albedo_texture
+		if tex != null:
+			var img := tex.get_image()
+			if img != null and not img.is_empty():
+				if img.is_compressed():
+					img.decompress()
+				img.resize(1, 1, Image.INTERPOLATE_BILINEAR)
+				var avg := img.get_pixel(0, 0)
+				col = Color(avg.r * col.r, avg.g * col.g, avg.b * col.b, 1.0)
+		return col
+	return Color(0.55, 0.5, 0.45, 1.0)
+
+static var _bake_cache := {}
 
 static func _capture_pose_mesh(mesh: MeshInstance3D, bake_pose: bool = true) -> Mesh:
 	if mesh == null or mesh.mesh == null:
@@ -116,9 +131,18 @@ static func _capture_pose_mesh(mesh: MeshInstance3D, bake_pose: bool = true) -> 
 	if not bake_pose:
 		return mesh.mesh
 	var skel := mesh.get_node_or_null(mesh.skeleton) if not mesh.skeleton.is_empty() else null
-	if mesh.skin != null and skel is Skeleton3D and (skel as Skeleton3D).get_bone_count() > 0 and mesh.skin.get_bind_count() > 0 and mesh.has_method("bake_mesh_from_current_skeleton_pose"):
+	if mesh.skin != null and skel is Skeleton3D and (skel as Skeleton3D).get_bone_count() > 0 and mesh.skin.get_bind_count() > 0 \
+			and mesh.is_inside_tree() and mesh.get_skin_reference() != null and mesh.get_skin_reference().get_skeleton().is_valid() and mesh.has_method("bake_mesh_from_current_skeleton_pose"):
+		# bake_mesh_from_current_skeleton_pose custa ~28 ms (leitura de buffers): reaproveita o resultado
+		# quando varios efeitos da mesma esquiva pedem a mesma malha no mesmo quadro.
+		var key := mesh.get_instance_id()
+		var frame := Engine.get_process_frames()
+		var hit = _bake_cache.get(key)
+		if hit != null and int(hit[0]) == frame and hit[1] != null:
+			return hit[1]
 		var baked: ArrayMesh = mesh.bake_mesh_from_current_skeleton_pose()
 		if baked != null and baked.get_surface_count() > 0:
+			_bake_cache[key] = [frame, baked]
 			return baked
 	return mesh.mesh
 
@@ -233,6 +257,13 @@ static func apply_character_smear(
 	strength: float = 1.25,
 	opts: Dictionary = {}
 ) -> void:
+	# Smear/afterimage/echo de personagem REMOVIDO (nunca aprovado pelo criador).
+	return
+	# Smear no corpo do personagem fica DESLIGADO por padrao (nunca aprovado).
+	# So roda quando o chamador pede de proposito (opts.force = true), como os
+	# efeitos por acao configurados no LAB (F7 > ACOES).
+	if not bool(opts.get("force", false)):
+		return
 	if mesh == null or not is_instance_valid(mesh) or mesh.mesh == null:
 		return
 	clear_character_smear(mesh)
@@ -297,6 +328,8 @@ static func spawn_ghost_from_snapshot(
 	var xform: Transform3D = snap.get("transform", Transform3D.IDENTITY)
 	xform.origin += world_offset
 	ghost.global_transform = xform
+	ghost.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
+	ghost.reset_physics_interpolation()
 
 	var aabb := baked.get_aabb()
 	var shaders: Array[ShaderMaterial] = []
@@ -361,6 +394,7 @@ static func spawn_independent_shards(
 	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	mmi.material_override = mat
 	parent_node.add_child(mmi)
+	mmi.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
 
 	var starts: Array[Vector3] = []
 	var vels: Array[Vector3] = []
@@ -523,6 +557,8 @@ static func _spawn_echo_layer_ghost(
 	var xf: Transform3D = snap.get("transform", Transform3D.IDENTITY)
 	xf.origin += offset_world
 	ghost.global_transform = xf
+	ghost.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
+	ghost.reset_physics_interpolation()
 
 	var aabb := baked.get_aabb()
 	var shaders: Array[ShaderMaterial] = []
@@ -752,6 +788,8 @@ static func spawn_ball_afterimage(
 	ghost.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	host.add_child(ghost)
 	ghost.global_transform = ball_mesh.global_transform
+	ghost.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
+	ghost.reset_physics_interpolation()
 
 	var aabb := ball_mesh.mesh.get_aabb()
 	var mat := ShaderMaterial.new()
@@ -1065,6 +1103,8 @@ static func _spawn_echo_layer_ghost_ret(
 	var xf: Transform3D = snap.get("transform", Transform3D.IDENTITY)
 	xf.origin += offset_world
 	ghost.global_transform = xf
+	ghost.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
+	ghost.reset_physics_interpolation()
 
 	var aabb := baked.get_aabb()
 	var shaders: Array[ShaderMaterial] = []

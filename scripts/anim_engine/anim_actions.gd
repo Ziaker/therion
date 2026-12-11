@@ -29,6 +29,8 @@ enum Action {
 	KNOCKBACK,
 	KO,
 	VICTORY,
+	## Carregando a forca do arremesso (pose de preparacao, segura o ultimo quadro).
+	CHARGE,
 }
 
 const NAMES: Dictionary = {
@@ -56,6 +58,7 @@ const NAMES: Dictionary = {
 	Action.KNOCKBACK: "KNOCKBACK",
 	Action.KO: "KO",
 	Action.VICTORY: "VICTORY",
+	Action.CHARGE: "CHARGE",
 }
 
 ## Ações que já possuem mecânica correspondente no gameplay atual (v5).
@@ -88,6 +91,7 @@ const PLANNED_OR_OPTIONAL: Array[int] = [
 	Action.LAND,
 	Action.HIT_HEAVY,
 	Action.VICTORY,
+	Action.CHARGE,
 ]
 
 ## Ações mínimas exigidas para considerar um perfil pronto para partida.
@@ -114,6 +118,7 @@ const DEFAULT_PRIORITY: Dictionary = {
 	Action.PASS: 40,
 	Action.THROW: 45,
 	Action.AIR_THROW: 48,
+	Action.CHARGE: 44,
 	Action.POWER_THROW: 50,
 	Action.VOLLEY: 52,
 	Action.CATCH: 55,
@@ -134,6 +139,7 @@ const FALLBACK_CHAIN: Dictionary = {
 	Action.STRAFE: [Action.RUN, Action.WALK, Action.IDLE],
 	Action.SPRINT: [Action.RUN, Action.WALK],
 	Action.POWER_THROW: [Action.THROW],
+	Action.CHARGE: [Action.THROW],
 	Action.AIR_THROW: [Action.THROW],
 	Action.PASS: [Action.THROW],
 	Action.VOLLEY: [Action.THROW],
